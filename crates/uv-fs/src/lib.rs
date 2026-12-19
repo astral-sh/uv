@@ -594,8 +594,9 @@ pub fn copy_atomic_sync(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io
     let to = to.as_ref();
     let parent = to.parent().expect("Write path must have a parent");
 
-    // On Linux and Android, `io::copy` can use `copy_file_range` without reopening the temporary file.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // On Linux, Android and FreeBSD, `fs::copy` delegates to `io::copy` after opening the destination.
+    // Pass the open files directly so Linux and Android can still use `copy_file_range`.
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     let temp_file = copy_to_tempfile(from, parent).map_err(|source| {
         #[derive(Debug, thiserror::Error)]
         #[error("failed to copy file from {} to {}", from.display(), to.display())]
@@ -616,7 +617,7 @@ pub fn copy_atomic_sync(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io
     })?;
 
     // Keep `fs::copy` for native operations like `fcopyfile` on macOS and `CopyFileEx` on Windows.
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
     let temp_file = {
         let temp_file = tempfile_in(parent)?;
         fs_err::copy(from, &temp_file)?;
@@ -627,7 +628,7 @@ pub fn copy_atomic_sync(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io
 }
 
 /// Copy a regular file into a new temporary file in `parent` with the source permissions.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 fn copy_to_tempfile(from: &Path, parent: &Path) -> io::Result<NamedTempFile> {
     let source = fs_err::File::open(from)?;
     let metadata = source.metadata()?;
