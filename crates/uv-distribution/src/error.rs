@@ -291,7 +291,7 @@ impl uv_errors::Hinted for Error {
         match self {
             Self::Extract(_, uv_extract::Error::CachedFileMismatch { .. }) => {
                 uv_errors::Hints::from(
-                    "Run `uv cache clean` to clear the shared file store, then retry.",
+                    "Retry with `--no-cache` to bypass the damaged file. To remove the entire cache, run `uv cache clean` with the same cache settings, including `--cache-dir` if specified.",
                 )
             }
             Self::Build(err) => err.hints(),

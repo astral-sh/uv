@@ -41,6 +41,14 @@ struct LocalHeaderEntry {
     compressed_size: u64,
 }
 
+/// Hashed extraction always creates a new file. Unhashed extraction can
+/// accept duplicate entries after comparing their contents.
+#[derive(Clone, Copy)]
+enum WriteMode {
+    Hashed,
+    Unhashed { skip_validation: bool },
+}
+
 /// The payload is either already on disk or awaiting local header and descriptor validation.
 enum Payload<'a> {
     Directory,
@@ -191,6 +199,11 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
 ) -> Result<UnzipOutput, Error> {
     // Determine whether ZIP validation is disabled.
     let skip_validation = insecure_no_validate();
+    let mode = if hash_contents {
+        WriteMode::Hashed
+    } else {
+        WriteMode::Unhashed { skip_validation }
+    };
     let mut lookup = lookup.filter(|_| hash_contents && !skip_validation);
 
     let mut reader = futures::io::BufReader::with_capacity(DEFAULT_BUF_SIZE, reader.compat());
@@ -319,8 +332,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                     &path,
                     &relpath,
                     expected_uncompressed_size,
-                    hash_contents,
-                    skip_validation,
+                    mode,
                     &mut copy_buffer,
                 )
                 .await?;
@@ -724,15 +736,14 @@ async fn write_entry(
     path: &Path,
     relpath: &SanitizedArchivePath,
     size: u64,
-    hash_contents: bool,
-    skip_validation: bool,
+    mode: WriteMode,
     copy_buffer: &mut Vec<u8>,
 ) -> Result<(u64, Option<blake3::Hash>), Error> {
-    let file = match crate::dirhash::create_new_file(path, relpath) {
-        Ok(file) => file,
+    let file = match (crate::dirhash::create_new_file(path, relpath), mode) {
+        (Ok(file), _) => file,
         // Only unhashed extraction accepts duplicates. Even when their bytes match,
         // two entries may disagree on the executable bit.
-        Err(Error::DuplicateOutputPath { .. }) if !hash_contents => {
+        (Err(Error::DuplicateOutputPath { .. }), WriteMode::Unhashed { skip_validation }) => {
             debug!(
                 "Found duplicate local file header for: {}",
                 relpath.as_path().display()
@@ -750,7 +761,7 @@ async fn write_entry(
             }
             return Ok((bytes.len() as u64, None));
         }
-        Err(err) => return Err(err),
+        (Err(err), _) => return Err(err),
     };
 
     let file = AllowStdIo::new(file).compat_write();
@@ -760,7 +771,7 @@ async fn write_entry(
         tokio::io::BufWriter::new(file)
     };
     let mut reader = reader.compat();
-    if hash_contents {
+    if matches!(mode, WriteMode::Hashed) {
         let (size, digest) = blake3_copy_with_buffer(&mut reader, &mut writer, copy_buffer)
             .await
             .map_err(Error::io_or_zip)?;
