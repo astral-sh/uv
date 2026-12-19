@@ -222,15 +222,28 @@ pub fn reserved_script_name(name: &str) -> Option<&str> {
 
 /// The name of a wheel's top-level metadata directory, including the `.dist-info` suffix.
 #[derive(Debug)]
-pub(crate) struct DistInfoName(PathBuf);
+pub(crate) struct DistInfoName {
+    name: PathBuf,
+    has_case_alias: bool,
+}
 
 impl DistInfoName {
     pub(crate) fn as_path(&self) -> &Path {
-        &self.0
+        &self.name
     }
 
     pub(crate) fn data_dir_name(&self) -> PathBuf {
-        self.0.with_extension("data")
+        self.name.with_extension("data")
+    }
+
+    /// If the wheel held both spellings, a case-insensitive destination
+    /// may have kept the alias. Only expose the selected name once scripts,
+    /// relocated data and the installed RECORD are in place.
+    pub(crate) fn restore_spelling(&self, site_packages: &Path) -> io::Result<()> {
+        if self.has_case_alias {
+            uv_fs::link::restore_directory_spelling(site_packages, self.name.as_os_str())?;
+        }
+        Ok(())
     }
 }
 
@@ -1154,14 +1167,19 @@ fn parse_email_message_file(
 pub(crate) fn find_dist_info(path: impl AsRef<Path>) -> Result<DistInfoName, Error> {
     // Iterate over `path` to find the `.dist-info` directory. It should be at the top-level,
     // and wheels must contain exactly one.
+    let mut aliases = Vec::new();
     let mut dist_info = fs::read_dir(path.as_ref())?
         .filter_map(|entry| {
             let entry = entry.ok()?;
             let file_type = entry.file_type().ok()?;
             if file_type.is_dir() {
                 let path = entry.path();
-                if path.extension().is_some_and(|ext| ext == "dist-info") {
+                let extension = path.extension()?;
+                if extension == "dist-info" {
                     return Some(path);
+                }
+                if extension.eq_ignore_ascii_case("dist-info") {
+                    aliases.push(entry.file_name());
                 }
             }
             None
@@ -1173,7 +1191,10 @@ pub(crate) fn find_dist_info(path: impl AsRef<Path>) -> Result<DistInfoName, Err
         [] => Err(FormatError::MissingDistInfo.into()),
         [path] => {
             let name = path.file_name().ok_or(FormatError::MissingDistInfo)?;
-            Ok(DistInfoName(name.into()))
+            Ok(DistInfoName {
+                name: name.into(),
+                has_case_alias: aliases.iter().any(|alias| alias.eq_ignore_ascii_case(name)),
+            })
         }
         _ => Err(FormatError::MultipleDistInfo(dist_info).into()),
     }

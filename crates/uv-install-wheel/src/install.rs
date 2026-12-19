@@ -171,6 +171,7 @@ pub fn install_wheel<Cache: serde::Serialize, Build: serde::Serialize>(
 
     trace!(?name, "Writing record");
     write_record(site_packages, &dist_info_name, record)?;
+    dist_info_name.restore_spelling(site_packages)?;
 
     Ok(())
 }

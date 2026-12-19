@@ -409,81 +409,48 @@ where
     link_entries(src, dst, state, options, traversal).map(|state| state.mode)
 }
 
-/// A directory to install last. Siblings keep their original traversal order.
-#[derive(Default)]
-struct DeferredDirectory<'a> {
-    name: Option<&'a OsStr>,
-    has_alias: bool,
-}
-
-impl<'a> DeferredDirectory<'a> {
-    fn defer(&mut self, name: &OsStr, selected: Option<&'a OsStr>) -> bool {
-        let Some(selected) = selected else {
-            return false;
-        };
-        if name == selected {
-            self.name = Some(selected);
-            return true;
-        }
-        self.has_alias |= name.eq_ignore_ascii_case(selected);
-        false
+/// Restore the spelling of a child directory on a case-insensitive filesystem.
+///
+/// Leave symlinks and names that resolve to separate directories alone. Call
+/// this after populating the directory, since its spelling can make it visible
+/// to software that discovers entries by listing their parent.
+pub fn restore_directory_spelling(dst: &Path, name: &OsStr) -> io::Result<()> {
+    let selected = dst.join(name);
+    if !fs_err::symlink_metadata(&selected)?.is_dir() {
+        return Ok(());
     }
-
-    fn link(
-        self,
-        dst: &Path,
-        link: impl FnOnce(&OsStr) -> Result<(), LinkError>,
-    ) -> Result<(), LinkError> {
-        if let Some(name) = self.name {
-            link(name)?;
-            // A case-insensitive destination can inherit an earlier alias's
-            // spelling. Correct it only after the selected merge succeeds.
-            if self.has_alias {
-                Self::restore_spelling(dst, name)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Correct the stored spelling only if both names refer to one directory.
-    fn restore_spelling(dst: &Path, name: &OsStr) -> Result<(), LinkError> {
-        let selected = dst.join(name);
-        if !fs_err::symlink_metadata(&selected)?.is_dir() {
+    let mut alias = None;
+    for entry in fs_err::read_dir(dst)? {
+        let entry = entry?;
+        let stored = entry.file_name();
+        if stored == name {
             return Ok(());
         }
-        let mut alias = None;
-        for entry in fs_err::read_dir(dst)? {
-            let entry = entry?;
-            let stored = entry.file_name();
-            if stored == name {
-                return Ok(());
-            }
-            if stored.eq_ignore_ascii_case(name) && entry.file_type()?.is_dir() {
-                alias = Some(entry.path());
-            }
+        if stored.eq_ignore_ascii_case(name) && entry.file_type()?.is_dir() {
+            alias = Some(entry.path());
         }
-        let Some(alias) = alias else {
-            return Ok(());
-        };
-        if !same_file::is_same_file(&alias, &selected)? {
-            return Ok(());
-        }
-
-        // A rename to the same inode can succeed without changing its
-        // spelling on Linux. Go through a unique name on the same volume.
-        let tmp = tempfile::tempdir_in(dst)?;
-        let intermediate = tmp.path().join("metadata");
-        fs_err::rename(&alias, &intermediate)?;
-        if let Err(err) = fs_err::rename(&intermediate, &selected) {
-            if let Err(restore) = fs_err::rename(&intermediate, &alias) {
-                // Leave the files at the path reported by the rename error.
-                let _ = tmp.keep();
-                return Err(restore.into());
-            }
-            return Err(err.into());
-        }
-        Ok(())
     }
+    let Some(alias) = alias else {
+        return Ok(());
+    };
+    if !same_file::is_same_file(&alias, &selected)? {
+        return Ok(());
+    }
+
+    // A rename to the same inode can succeed without changing its
+    // spelling on Linux. Go through a unique name on the same volume.
+    let tmp = tempfile::tempdir_in(dst)?;
+    let intermediate = tmp.path().join("metadata");
+    fs_err::rename(&alias, &intermediate)?;
+    if let Err(err) = fs_err::rename(&intermediate, &selected) {
+        if let Err(restore) = fs_err::rename(&intermediate, &alias) {
+            // Leave the files at the path reported by the rename error.
+            let _ = tmp.keep();
+            return Err(restore);
+        }
+        return Err(err);
+    }
+    Ok(())
 }
 
 type Subtrees = Vec<(PathBuf, PathBuf)>;
@@ -529,7 +496,7 @@ where
     };
     // Workers start in a fresh directory. The root decides anew for each top-level directory.
     let mut split_directory = kind == WalkKind::Worker;
-    let mut deferred = DeferredDirectory::default();
+    let mut deferred = None;
     let mut entries = entries.into_iter();
     while let Some(entry) = entries.next() {
         let entry = entry.map_err(|err| LinkError::WalkDir {
@@ -537,7 +504,8 @@ where
             err,
         })?;
         if root && entry.depth() == 1 && entry.file_type().is_dir() {
-            if deferred.defer(entry.file_name(), options.deferred_directory) {
+            if Some(entry.file_name()) == options.deferred_directory {
+                deferred = options.deferred_directory;
                 entries.skip_current_dir();
                 continue;
             }
@@ -587,10 +555,9 @@ where
     if root {
         state = link_subtrees(pending, state, options)?;
     }
-    deferred.link(dst, |name| {
+    if let Some(name) = deferred {
         state = link_serial(&src.join(name), &dst.join(name), state, options)?;
-        Ok(())
-    })?;
+    }
     Ok(state)
 }
 
@@ -846,12 +813,13 @@ fn clone_dir_merge(
     dst: &Path,
     deferred_directory: Option<&OsStr>,
 ) -> Result<(), LinkError> {
-    let mut deferred = DeferredDirectory::default();
+    let mut skipped = false;
     for entry in fs_err::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name();
         let is_dir = entry.file_type()?.is_dir();
-        if is_dir && deferred.defer(&name, deferred_directory) {
+        if is_dir && deferred_directory == Some(name.as_os_str()) {
+            skipped = true;
             continue;
         }
         let src_path = entry.path();
@@ -883,14 +851,17 @@ fn clone_dir_merge(
             }
         }
     }
-    deferred.link(dst, |name| {
+    if let Some(name) = deferred_directory
+        && skipped
+    {
         try_clone_dir_recursive(
             &src.join(name),
             &dst.join(name),
             OnExistingDirectory::Merge,
             None,
-        )
-    })
+        )?;
+    }
+    Ok(())
 }
 
 /// Attempt to hard link a single file, falling back via [`link_file`] on failure.
