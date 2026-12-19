@@ -171,6 +171,11 @@ impl Deref for CacheShard {
 #[derive(Debug, Clone)]
 pub struct ArchiveFiles {
     root: PathBuf,
+    // A blocking task can outlive the cache that started it. Keep the store
+    // locked until its temporary hardlinks are gone. As in Cache, release the
+    // lock before dropping the temporary cache directory on Windows.
+    _lock_file: Option<Arc<LockedFile>>,
+    _temp_dir: Option<Arc<tempfile::TempDir>>,
 }
 
 impl ArchiveFiles {
@@ -364,6 +369,8 @@ impl Cache {
     pub fn archive_files(&self) -> ArchiveFiles {
         ArchiveFiles {
             root: self.bucket(CacheBucket::Files),
+            _lock_file: self.lock_file.clone(),
+            _temp_dir: self.temp_dir.clone(),
         }
     }
 
