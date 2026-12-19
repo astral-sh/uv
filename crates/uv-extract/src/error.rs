@@ -141,6 +141,13 @@ impl From<async_zip::error::ZipError> for Error {
 }
 
 impl Error {
+    pub(crate) fn write_entry(path: &std::path::Path, source: std::io::Error) -> Self {
+        Self::WriteEntry {
+            path: path.to_owned(),
+            source,
+        }
+    }
+
     /// A local write failure takes precedence over a concurrent download failure.
     pub fn is_output_error(&self) -> bool {
         matches!(

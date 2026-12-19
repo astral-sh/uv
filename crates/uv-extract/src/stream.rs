@@ -23,8 +23,8 @@ use uv_distribution_filename::{LegacySourceDistExtension, SourceDistExtension};
 
 use crate::archive_path::SanitizedArchivePath;
 use crate::dirhash::{
-    CopyError, DirhashError, DirhashTree, HashedFile, UnhashedFile, UnzipOutput,
-    blake3_copy_with_buffer, directory_tree_from_extracted,
+    DirhashError, DirhashTree, HashedFile, UnhashedFile, UnzipOutput, blake3_copy_with_buffer,
+    directory_tree_from_extracted,
 };
 use crate::{Error, insecure_no_validate};
 
@@ -218,6 +218,9 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
         };
         let Some(relpath) = relpath else {
             warn!("Skipping unsafe file name: {path}");
+            if let Some(writes) = &mut writes {
+                writes.submit()?;
+            }
 
             // Close current file prior to proceeding, as per:
             // https://docs.rs/async_zip/0.0.16/async_zip/base/read/stream/
@@ -246,6 +249,11 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
         let is_dir = zip_entry.dir()?;
         output_paths.prepare(target, &relpath, is_dir)?;
         let computed = if is_dir {
+            if (expected_compressed_size != 0 || expected_data_descriptor)
+                && let Some(writes) = &mut writes
+            {
+                writes.submit()?;
+            }
             // If this is a directory, we expect the CRC32 to be 0.
             if zip_entry.crc32() != 0 {
                 if !skip_validation {
@@ -588,9 +596,6 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                 // which indicates the first entry in the central directory. So we continue reading from there.
                 #[cfg(unix)]
                 {
-                    use std::fs::Permissions;
-                    use std::os::unix::fs::PermissionsExt;
-
                     if is_dir {
                         continue;
                     }
@@ -615,21 +620,9 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                         }
                     }
 
-                    // The executable bit is the only permission we preserve, otherwise we use the OS defaults.
-                    // https://github.com/pypa/pip/blob/3898741e29b7279e7bffe044ecfbe20f6a438b1e/src/pip/_internal/utils/unpacking.py#L88-L100
-                    let has_any_executable_bit = mode & 0o111;
-                    if has_any_executable_bit != 0 {
-                        let path = target.join(relpath.as_path());
-                        let permissions = fs_err::metadata(&path)
-                            .map_err(|err| write_error(&relpath, err))?
-                            .permissions();
-                        if permissions.mode() & 0o111 != 0o111 {
-                            fs_err::set_permissions(
-                                &path,
-                                Permissions::from_mode(permissions.mode() | 0o111),
-                            )
-                            .map_err(|err| write_error(&relpath, err))?;
-                        }
+                    if mode & 0o111 != 0 {
+                        crate::dirhash::make_executable(&target.join(relpath.as_path()))
+                            .map_err(|err| Error::write_entry(relpath.as_path(), err))?;
                     }
                 }
             }
@@ -780,10 +773,7 @@ impl OutputPaths {
         }
         if self.directories.len() != count {
             // The first entry determines the spelling on a case-insensitive volume.
-            fs_err::create_dir_all(target.join(dir)).map_err(|source| Error::WriteEntry {
-                path: dir.to_owned(),
-                source,
-            })?;
+            fs_err::create_dir_all(target.join(dir)).map_err(|err| Error::write_entry(dir, err))?;
         }
 
         if self.reject_duplicates {
@@ -836,7 +826,7 @@ async fn write_entry(
                 relpath.as_path().display()
             );
             let existing = fs_err::read(target.join(relpath.as_path()))
-                .map_err(|err| write_error(relpath, err))?;
+                .map_err(|err| Error::write_entry(relpath.as_path(), err))?;
             let mut bytes = Vec::with_capacity(existing.len());
             reader
                 .read_to_end(&mut bytes)
@@ -859,14 +849,11 @@ async fn write_entry(
         tokio::io::BufWriter::new(file)
     };
     let mut reader = reader.compat();
-    let write_error = |source| write_error(relpath, source);
+    let write_error = |source| Error::write_entry(relpath.as_path(), source);
     if hash_contents {
         let (size, digest) = blake3_copy_with_buffer(&mut reader, &mut writer, copy_buffer)
             .await
-            .map_err(|err| match err {
-                CopyError::Read(err) => Error::io_or_zip(err),
-                CopyError::Write(err) => write_error(err),
-            })?;
+            .map_err(|err| err.into_extract_error(relpath.as_path()))?;
         return Ok((size, Some(digest)));
     }
     let mut bytes_read = 0;
@@ -895,15 +882,8 @@ fn create_new_file(target: &Path, relpath: &SanitizedArchivePath) -> Result<fs_e
             io::ErrorKind::AlreadyExists => Error::DuplicateOutputPath {
                 path: relpath.to_path_buf(),
             },
-            _ => write_error(relpath, err),
+            _ => Error::write_entry(relpath.as_path(), err),
         })
-}
-
-fn write_error(path: &SanitizedArchivePath, source: io::Error) -> Error {
-    Error::WriteEntry {
-        path: path.to_path_buf(),
-        source,
-    }
 }
 
 /// The tar decoding policy for archive extraction and source distribution metadata reads.

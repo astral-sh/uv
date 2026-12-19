@@ -203,7 +203,7 @@ fn create_directory_once(
 ) -> Result<(), Error> {
     let mut directories = directories.lock().map_err(|_| directory_lock_error())?;
     if directories.insert(path.to_path_buf()) {
-        fs_err::create_dir_all(path).map_err(Error::Io)?;
+        fs_err::create_dir_all(path).map_err(|err| Error::write_entry(path, err))?;
     }
 
     Ok(())
@@ -246,18 +246,27 @@ fn extract_file_entry(
     } else {
         fs_err::File::create(path)
     }
-    .map_err(Error::Io)?;
+    .map_err(|err| Error::write_entry(enclosed_name.as_path(), err))?;
     let size = entry.uncompressed_size();
     let writer = buffered_file_writer(outfile, size);
 
     // Keep the hashing state out of ordinary extraction, and pin both futures here to avoid
     // moving their large state into `block_on`.
     let (copied, computed_crc32, digest) = if job.hash_contents {
-        let (copied, computed_crc32, digest) =
-            block_on(pin!(copy_and_hash_entry(job, file_number, writer)))?;
+        let (copied, computed_crc32, digest) = block_on(pin!(copy_and_hash_entry(
+            job,
+            file_number,
+            writer,
+            enclosed_name.as_path()
+        )))?;
         (copied, computed_crc32, Some(digest))
     } else {
-        let (copied, computed_crc32) = block_on(pin!(copy_entry(job, file_number, writer)))?;
+        let (copied, computed_crc32) = block_on(pin!(copy_entry(
+            job,
+            file_number,
+            writer,
+            enclosed_name.as_path()
+        )))?;
         (copied, computed_crc32, None)
     };
     if !job.skip_validation {
@@ -274,7 +283,8 @@ fn extract_file_entry(
         .is_some_and(|mode| mode & 0o111 != 0);
     #[cfg(unix)]
     if executable {
-        super::make_executable(path)?;
+        super::make_executable(path)
+            .map_err(|err| Error::write_entry(enclosed_name.as_path(), err))?;
     }
 
     Ok(if let Some(digest) = digest {
@@ -307,6 +317,7 @@ async fn copy_entry(
     job: &mut ExtractionJob,
     file_number: usize,
     writer: std::io::BufWriter<fs_err::File>,
+    name: &Path,
 ) -> Result<(u64, u32), Error> {
     let mut file = job.archive.reader_with_entry(file_number).await?;
     let mut writer = AllowStdIo::new(writer);
@@ -319,10 +330,16 @@ async fn copy_entry(
         if read == 0 {
             break;
         }
-        writer.write_all(&buffer[..read]).await.map_err(Error::Io)?;
+        writer
+            .write_all(&buffer[..read])
+            .await
+            .map_err(|err| Error::write_entry(name, err))?;
         copied += read as u64;
     }
-    writer.flush().await.map_err(Error::Io)?;
+    writer
+        .flush()
+        .await
+        .map_err(|err| Error::write_entry(name, err))?;
     Ok((copied, file.compute_hash()))
 }
 
@@ -331,6 +348,7 @@ async fn copy_and_hash_entry(
     job: &mut ExtractionJob,
     file_number: usize,
     writer: std::io::BufWriter<fs_err::File>,
+    name: &Path,
 ) -> Result<(u64, u32, blake3::Hash), Error> {
     let mut file = job.archive.reader_with_entry(file_number).await?;
     let mut writer = AllowStdIo::new(writer);
@@ -340,6 +358,6 @@ async fn copy_and_hash_entry(
         &mut job.buffer,
     )
     .await
-    .map_err(|err| Error::io_or_zip(err.into()))?;
+    .map_err(|err| err.into_extract_error(name))?;
     Ok((copied, file.compute_hash(), digest))
 }

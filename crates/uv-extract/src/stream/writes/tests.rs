@@ -130,12 +130,26 @@ async fn interrupted_download(target: tempfile::TempDir) -> anyhow::Result<Error
 
 #[tokio::test]
 async fn failed_download_preserves_a_local_conflict() -> anyhow::Result<()> {
-    for name in ["complete", "partial"] {
-        let target = tempfile::tempdir()?;
-        fs_err::write(target.path().join(name), b"original")?;
-        let error = interrupted_download(target).await?;
-        assert_matches!(error, Error::DuplicateOutputPath { path } if path == Path::new(name));
-    }
+    let target = tempfile::tempdir()?;
+    fs_err::write(target.path().join("complete"), b"original")?;
+    let error = interrupted_download(target).await?;
+    assert_matches!(error, Error::DuplicateOutputPath { path } if path == Path::new("complete"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_buffered_entry_preserves_a_local_conflict() -> anyhow::Result<()> {
+    let mut zip = archive().await?;
+    let entry = ZipEntryBuilder::new("partial".into(), Compression::Stored);
+    zip.write_entry_whole(entry, b"ab").await?;
+    let bytes = zip.inner_mut();
+    bytes.pop();
+    let target = tempfile::tempdir()?;
+    fs_err::write(target.path().join("partial"), b"original")?;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+    let error = pool.install(|| unzip(bytes.as_slice(), target.path()).err());
+    assert_matches!(error, Some(Error::DuplicateOutputPath { path }) if path == Path::new("partial"));
+    assert_eq!(fs_err::read(target.path().join("partial"))?, b"original");
     Ok(())
 }
 
@@ -148,12 +162,14 @@ async fn truncated_zip_preserves_the_download_error() -> anyhow::Result<()> {
 
 /// The reader must not wait for a large payload with an earlier error
 /// sitting in a partially filled batch.
+#[test_case::test_case("large"; "direct")]
+#[test_case::test_case("../ignored"; "skipped")]
 #[tokio::test]
-async fn submit_before_direct_write() -> anyhow::Result<()> {
+async fn submit_before_unbuffered_entry(name: &str) -> anyhow::Result<()> {
     let mut zip = archive().await?;
     let small = ZipEntryBuilder::new("conflict".into(), Compression::Stored);
     zip.write_entry_whole(small, b"x").await?;
-    let large = ZipEntryBuilder::new("large".into(), Compression::Stored);
+    let large = ZipEntryBuilder::new(name.into(), Compression::Stored);
     zip.write_entry_whole(large, &vec![0; MAX_FILE_SIZE + 1])
         .await?;
     let bytes = zip.inner_mut();

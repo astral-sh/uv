@@ -182,17 +182,16 @@ pub(super) fn validate_file_entry(
 /// Set all executable bits on a private file, as pip does for wheel entries.
 /// See <https://github.com/pypa/pip/blob/3898741e29b7279e7bffe044ecfbe20f6a438b1e/src/pip/_internal/utils/unpacking.py#L88-L100>.
 #[cfg(unix)]
-pub(crate) fn make_executable(path: &Path) -> Result<(), Error> {
+pub(crate) fn make_executable(path: &Path) -> std::io::Result<()> {
     use std::fs::Permissions;
     use std::os::unix::fs::PermissionsExt;
 
-    let permissions = fs_err::metadata(path).map_err(Error::Io)?.permissions();
+    let permissions = fs_err::metadata(path)?.permissions();
     if permissions.mode() & 0o111 == 0o111 {
         return Ok(());
     }
 
     fs_err::set_permissions(path, Permissions::from_mode(permissions.mode() | 0o111))
-        .map_err(Error::Io)
 }
 
 /// Build the shared directory hash tree from extracted file and directory entries.

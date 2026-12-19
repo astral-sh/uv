@@ -126,6 +126,15 @@ pub(crate) enum CopyError {
     Write(io::Error),
 }
 
+impl CopyError {
+    pub(crate) fn into_extract_error(self, path: &Path) -> crate::Error {
+        match self {
+            Self::Read(err) => crate::Error::io_or_zip(err),
+            Self::Write(err) => crate::Error::write_entry(path, err),
+        }
+    }
+}
+
 impl From<CopyError> for io::Error {
     fn from(err: CopyError) -> Self {
         match err {

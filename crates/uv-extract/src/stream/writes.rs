@@ -82,7 +82,7 @@ impl Batch {
         for (path, bytes) in self.files.drain(..) {
             super::create_new_file(target, &path)?
                 .write_all(&self.bytes[bytes])
-                .map_err(|err| super::write_error(&path, err))?;
+                .map_err(|err| Error::write_entry(path.as_path(), err))?;
         }
         Ok(self)
     }
@@ -112,9 +112,7 @@ impl Writes<'_, '_> {
         else {
             // A large entry or one with a data descriptor can take arbitrarily
             // long to download. Start earlier writes before we wait for its bytes.
-            if !self.current.files.is_empty() {
-                self.submit()?;
-            }
+            self.submit()?;
             return Ok(None);
         };
         if size > BATCH_SIZE - self.current.len() {
@@ -158,7 +156,11 @@ impl Writes<'_, '_> {
         Ok(Some(digest))
     }
 
-    fn submit(&mut self) -> Result<(), Error> {
+    /// Start the partial batch before waiting on an unbuffered payload.
+    pub(super) fn submit(&mut self) -> Result<(), Error> {
+        if self.current.files.is_empty() {
+            return Ok(());
+        }
         let batch = std::mem::take(self.current);
         let target = self.target;
         let failure = self.failure;
