@@ -748,6 +748,8 @@ impl HardlinkHandles {
         // Another installer may also be removing a wheel's .data tree.
         // Recursive removal can hold one descriptor per directory, up to
         // PATH_MAX / 2 components with one-byte names and separators.
+        // The filesystem API is also used outside the installer pool, so
+        // conservatively account for all live threads without assuming a pool size.
         const WALK: u64 = 16;
         const OTHER_THREAD: u64 = WALK + (PATH_MAX / 2) as u64;
         // Older kernels may not report these counts. Keep the ordinary walk.
@@ -1193,6 +1195,25 @@ mod tests {
         );
         assert_eq!(roots.link(file), Err(rustix::io::Errno::EXIST));
 
+        // A collision in merge mode disables root handles for the rest of this walk.
+        let mut handles = HardlinkHandles::Open(roots);
+        let state = LinkState::new(LinkMode::Hardlink).mode_working();
+        let options = LinkOptions::new(LinkMode::Hardlink)
+            .with_on_existing_directory(OnExistingDirectory::Merge);
+        handles
+            .link(
+                src.path(),
+                dst.path(),
+                &src.path().join(file),
+                file,
+                state,
+                &options,
+            )
+            .unwrap();
+        assert_matches!(handles, HardlinkHandles::Disabled);
+        handles.release();
+        assert_matches!(handles, HardlinkHandles::Disabled);
+
         // The relative file fits, but with a parent just short of PATH_MAX
         // a full-path unlink would fail. Simulate that without creating a deep tree.
         let leaf = "x".repeat(200);
@@ -1216,9 +1237,6 @@ mod tests {
         assert!(HardlinkHandles::can_open(6336, 128, 4));
         assert!(!HardlinkHandles::can_open(16384, 0, 4));
         assert!(!HardlinkHandles::can_open(16384, 128, 0));
-        let mut handles = HardlinkHandles::Disabled;
-        handles.release();
-        assert_matches!(handles, HardlinkHandles::Disabled);
     }
 
     #[cfg(target_os = "linux")]
