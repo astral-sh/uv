@@ -40,6 +40,7 @@ use uv_metadata::read_archive_wheel_variant;
 use uv_normalize::PackageName;
 use uv_pep440::Version;
 use uv_platform_tags::Tags;
+use uv_preview::PreviewFeature;
 use uv_pypi_types::{HashAlgorithm, HashDigest, HashDigests, PyProjectToml, ResolutionMetadata};
 use uv_python_types::PythonVariant;
 use uv_redacted::SafeUrl;
@@ -1601,11 +1602,35 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         Ok(id)
     }
 
-    /// Persist an extracted wheel into the archive store.
-    ///
-    /// A hash tree makes identical extracted trees converge on one archive entry. Without one,
-    /// persistence retains the existing behavior of assigning a unique archive ID.
+    /// Persist the wheel and store its metadata under the resulting archive ID.
     async fn persist_extracted_wheel(
+        &self,
+        extracted: ExtractedWheel,
+        target: &Path,
+    ) -> Result<ArchiveId, Error> {
+        if !uv_preview::is_enabled(PreviewFeature::HardlinkBinaries) {
+            return self.persist_wheel_archive(extracted, target).await;
+        }
+
+        let metadata = extracted.archive_file_metadata();
+        let id = self.persist_wheel_archive(extracted, target).await?;
+        if !metadata.is_empty() {
+            let entry = self
+                .build_context
+                .cache()
+                .entry(CacheBucket::ArchiveMetadata, "", &id);
+            fs_err::create_dir_all(entry.dir()).map_err(Error::CacheWrite)?;
+            metadata
+                .write_to(entry.path())
+                .await
+                .map_err(Error::CacheWrite)?;
+        }
+        Ok(id)
+    }
+
+    /// A hash tree makes identical extracted trees converge on one archive entry. Without one,
+    /// assign a unique archive ID.
+    async fn persist_wheel_archive(
         &self,
         extracted: ExtractedWheel,
         target: &Path,

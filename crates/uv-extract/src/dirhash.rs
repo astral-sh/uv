@@ -76,9 +76,11 @@ use uv_threads::initialize_rayon_once;
 mod archive;
 mod seek;
 
-pub(crate) use archive::UnzipOutput;
 pub(crate) use archive::directory_tree_from_extracted;
+#[cfg(unix)]
+pub(crate) use archive::make_executable;
 pub use archive::{ArchiveDigest, HashedFile, UnhashedFile};
+pub(crate) use archive::{ExtractedEntry, UnzipOutput};
 pub(crate) use seek::{unzip, unzip_and_hash};
 
 // Read repeatedly until the whole buffer is full, similar to `read_exact`. But if EOF is
@@ -115,6 +117,8 @@ where
     blake3_copy_with_buffer(reader, writer, &mut Vec::new()).await
 }
 
+const HASH_BUFFER_SIZE: usize = 64 * 1024;
+
 /// Copy and hash bytes with a reusable 64 KiB buffer, allocating it on the first call.
 pub(crate) async fn blake3_copy_with_buffer<R, W>(
     reader: R,
@@ -128,7 +132,7 @@ where
     let mut reader = pin!(reader);
     let mut writer = pin!(writer);
     let mut hasher = blake3::Hasher::new();
-    buffer.resize(1 << 16, 0); // 64 KiB
+    buffer.resize(HASH_BUFFER_SIZE, 0);
     let mut total = 0u64;
     // BLAKE3 is fastest when hashing power-of-two sized buffers. That maximizes the time we spend
     // in the wide SIMD part of the implementation (which wants between 4 and 16 KiB at a time
