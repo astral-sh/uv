@@ -216,6 +216,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
 
     let mut directories = FxHashSet::default();
     let mut local_headers: FxHashMap<_, LocalHeaderEntry> = FxHashMap::default();
+    let mut num_files = 0;
     let mut output_paths = FxHashSet::default();
     let mut files = Vec::new();
     let mut hashed_files = Vec::new();
@@ -456,6 +457,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
         // Only a validated local entry may link a shared object into the wheel.
         match local_headers.entry(file_offset) {
             std::collections::hash_map::Entry::Vacant(header) => {
+                num_files += usize::from(!is_dir);
                 header.insert(LocalHeaderEntry {
                     entry: computed
                         .payload
@@ -484,9 +486,9 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
     drop(output_paths);
     drop(directories);
     if hash_contents {
-        hashed_files.reserve(local_headers.len());
+        hashed_files.reserve(num_files);
     } else {
-        files.reserve(local_headers.len());
+        files.reserve(num_files);
     }
 
     // Record the actual number of entries in the central directory.
@@ -496,9 +498,8 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
     // matching local header for every central entry. Only unhashed extractions
     // need to check permissions across duplicates.
     #[cfg(unix)]
-    let mut modes = (!hash_contents && !skip_validation).then(|| {
-        FxHashMap::with_capacity_and_hasher(local_headers.len(), rustc_hash::FxBuildHasher)
-    });
+    let mut modes = (!hash_contents && !skip_validation)
+        .then(|| FxHashMap::with_capacity_and_hasher(num_files, rustc_hash::FxBuildHasher));
 
     let mut directory = async_zip::base::read::cd::CentralDirectoryReader::new(&mut reader, offset);
     loop {
