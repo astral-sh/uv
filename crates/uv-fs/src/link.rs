@@ -441,9 +441,12 @@ pub fn restore_directory_spelling(dst: &Path, name: &OsStr) -> io::Result<()> {
     // spelling on Linux. Go through a unique name on the same volume.
     let tmp = tempfile::tempdir_in(dst)?;
     let intermediate = tmp.path().join("metadata");
-    fs_err::rename(&alias, &intermediate)?;
-    if let Err(err) = fs_err::rename(&intermediate, &selected) {
-        if let Err(restore) = fs_err::rename(&intermediate, &alias) {
+    let rename = |from: &Path, to: &Path| {
+        crate::with_retry_sync(from, to, "renaming", || fs_err::rename(from, to))
+    };
+    rename(&alias, &intermediate)?;
+    if let Err(err) = rename(&intermediate, &selected) {
+        if let Err(restore) = rename(&intermediate, &alias) {
             // Leave the files at the path reported by the rename error.
             let _ = tmp.keep();
             return Err(restore);

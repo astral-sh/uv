@@ -236,14 +236,10 @@ impl DistInfoName {
         self.name.with_extension("data")
     }
 
-    /// If the wheel held both spellings, a case-insensitive destination
-    /// may have kept the alias. Only expose the selected name once scripts,
-    /// relocated data and the installed RECORD are in place.
-    pub(crate) fn restore_spelling(&self, site_packages: &Path) -> io::Result<()> {
-        if self.has_case_alias {
-            uv_fs::link::restore_directory_spelling(site_packages, self.name.as_os_str())?;
-        }
-        Ok(())
+    /// A case-insensitive destination can retain the spelling of either a
+    /// sibling from the wheel or an existing directory from an earlier install.
+    pub(crate) fn needs_spelling_check(&self, site_packages: &Path) -> bool {
+        self.has_case_alias || site_packages.join(&self.name).is_dir()
     }
 }
 
