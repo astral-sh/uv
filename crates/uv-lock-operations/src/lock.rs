@@ -1075,7 +1075,7 @@ async fn do_lock(
                 &groups,
                 preferences,
                 None,
-                &hasher,
+                hasher,
                 &Reinstall::default(),
                 upgrade,
                 None,

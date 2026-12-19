@@ -288,7 +288,7 @@ impl HashStrategy {
         marker_env: Option<&ResolverMarkerEnvironment>,
         mode: HashCheckingMode,
     ) -> Result<Self, HashStrategyError> {
-        let mut constraint_hashes = FxHashMap::<VersionId, Vec<HashDigest>>::default();
+        let mut declarations = FxHashMap::<VersionId, DeclarationHashes>::default();
 
         // First, index the constraints by name.
         for (requirement, digests) in constraints {
@@ -316,11 +316,14 @@ impl HashStrategy {
                 continue;
             }
 
-            merge_hashes(&mut constraint_hashes, id, digests, requirement)?;
+            declarations.entry(id.clone()).or_default().add_constraint(
+                &id,
+                digests,
+                requirement,
+            )?;
         }
 
         // For each requirement, map from hash identity to allowed hashes.
-        let mut requirement_hashes = FxHashMap::<VersionId, Vec<HashDigest>>::default();
         for (requirement, digests) in requirements {
             if !requirement
                 .evaluate_markers(marker_env.map(ResolverMarkerEnvironment::markers), &[])
@@ -352,21 +355,14 @@ impl HashStrategy {
             let (digests, rejected_algorithm) =
                 parse_declared_hashes(digests, requirement.hashes(), requirement, mode)?;
 
-            let digests = if let Some(constraint) = constraint_hashes.get(&id) {
-                // A hashless duplicate must not replace earlier requirement hashes with the
-                // constraint's hashes.
-                if digests.is_empty() && requirement_hashes.contains_key(&id) {
-                    continue;
-                }
-                combine_constraint_hashes(&id, digests, constraint, requirement, mode)?
-            } else {
-                digests
-            };
-
             // Under `--require-hashes`, every requirement needs a hash from the requirement or a
             // constraint.
             if digests.is_empty() {
-                if mode.is_require() {
+                if mode.is_require()
+                    && !declarations
+                        .get(&id)
+                        .is_some_and(DeclarationHashes::has_constraint)
+                {
                     if let Some(algorithm) = rejected_algorithm {
                         return Err(HashStrategyError::InsecureHashAlgorithm(
                             requirement.to_string(),
@@ -382,13 +378,15 @@ impl HashStrategy {
                 continue;
             }
 
-            merge_hashes(&mut requirement_hashes, id, digests, requirement)?;
+            declarations
+                .entry(id.clone())
+                .or_default()
+                .add_requirement(&id, digests, requirement, mode)?;
         }
 
-        // Requirements take precedence because each matching constraint is already applied.
-        let hashes: FxHashMap<VersionId, Vec<HashDigest>> = constraint_hashes
+        let hashes = declarations
             .into_iter()
-            .chain(requirement_hashes)
+            .map(|(id, hashes)| (id, hashes.into_digests()))
             .collect();
         match mode {
             HashCheckingMode::Verify => Ok(Self::verify(Arc::new(hashes))),
@@ -619,29 +617,61 @@ fn parse_declared_hashes(
     Ok((digests, rejected))
 }
 
-/// Merge repeated hashes for a requirement or constraint into the hash map.
+/// Hashes declared by constraints and requirements for a single distribution.
+#[derive(Default)]
+struct DeclarationHashes {
+    constraint: Vec<HashDigest>,
+    requirement: Vec<HashDigest>,
+}
+
+impl DeclarationHashes {
+    fn has_constraint(&self) -> bool {
+        !self.constraint.is_empty()
+    }
+
+    fn add_constraint(
+        &mut self,
+        id: &VersionId,
+        digests: Vec<HashDigest>,
+        constraint: impl Display,
+    ) -> Result<(), HashStrategyError> {
+        merge_hashes(&mut self.constraint, id, digests, constraint)
+    }
+
+    fn add_requirement(
+        &mut self,
+        id: &VersionId,
+        mut digests: Vec<HashDigest>,
+        requirement: impl Display,
+        mode: HashCheckingMode,
+    ) -> Result<(), HashStrategyError> {
+        if self.has_constraint() {
+            digests = combine_constraint_hashes(id, digests, &self.constraint, &requirement, mode)?;
+        }
+        merge_hashes(&mut self.requirement, id, digests, requirement)
+    }
+
+    fn into_digests(self) -> Vec<HashDigest> {
+        if self.requirement.is_empty() {
+            self.constraint
+        } else {
+            self.requirement
+        }
+    }
+}
+
+/// Merge repeated declarations of the same kind for one distribution.
 fn merge_hashes(
-    hashes: &mut FxHashMap<VersionId, Vec<HashDigest>>,
-    id: VersionId,
+    existing: &mut Vec<HashDigest>,
+    id: &VersionId,
     incoming: Vec<HashDigest>,
     requirement: impl Display,
 ) -> Result<(), HashStrategyError> {
-    if incoming.is_empty() {
-        return Ok(());
+    if matches!(id, VersionId::ArchiveUrl { .. }) {
+        merge_digests(existing, &incoming, requirement)?;
+    } else if !incoming.is_empty() {
+        *existing = incoming;
     }
-
-    if !matches!(&id, VersionId::ArchiveUrl { .. }) {
-        hashes.insert(id, incoming);
-        return Ok(());
-    }
-
-    if let Some(existing) = hashes.get_mut(&id) {
-        return merge_digests(existing, &incoming, requirement);
-    }
-
-    let mut merged = Vec::new();
-    merge_digests(&mut merged, &incoming, requirement)?;
-    hashes.insert(id, merged);
     Ok(())
 }
 

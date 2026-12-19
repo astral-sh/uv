@@ -116,7 +116,7 @@ pub async fn resolve(
     groups: &BTreeMap<PathBuf, DependencyGroups>,
     preferences: Vec<Preference>,
     installed_packages: Option<SitePackages>,
-    hasher: &HashStrategy,
+    hasher: HashStrategy,
     reinstall: &Reinstall,
     upgrade: &Upgrade,
     tags: Option<&Tags>,
@@ -165,7 +165,7 @@ pub async fn resolve(
         // Resolve any unnamed requirements.
         if !unnamed.is_empty() {
             requirements.extend(
-                NamedRequirementsResolver::new(hasher, index, database.clone())
+                NamedRequirementsResolver::new(&hasher, index, database.clone())
                     .with_reporter(Arc::new(ResolverReporter::from(printer)))
                     .resolve(unnamed.into_iter())
                     .await?,
@@ -174,7 +174,7 @@ pub async fn resolve(
 
         // Resolve any source trees into requirements.
         if !source_trees.is_empty() {
-            let resolutions = SourceTreeResolver::new(extras, hasher, index, database.clone())
+            let resolutions = SourceTreeResolver::new(extras, &hasher, index, database.clone())
                 .with_reporter(Arc::new(ResolverReporter::from(printer)))
                 .resolve(source_trees.iter())
                 .await?;
@@ -268,9 +268,7 @@ pub async fn resolve(
     };
 
     // Incorporate hashes from requirements discovered while resolving source trees and groups.
-    let mut hasher = hasher
-        .clone()
-        .augment_with_requirements(requirements.iter())?;
+    let mut hasher = hasher.augment_with_requirements(requirements.iter())?;
 
     // Resolve the overrides from the provided sources.
     let overrides = {
