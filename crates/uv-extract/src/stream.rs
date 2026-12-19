@@ -149,14 +149,18 @@ async fn unzip_streaming_inner<R: tokio::io::AsyncRead + Unpin>(
 
     // Allow the download to get ahead while the worker decompresses and writes files.
     let (sender, receiver) = tokio::io::duplex(PIPE_BUFFER_SIZE);
+    // The lookup can own the cache lock. On failure or cancellation, remove
+    // temporary hardlinks before dropping it, even if the result goes unread.
+    let pending = (target, lookup);
     let mut extraction = tokio::task::spawn_blocking(move || {
+        let (target, lookup) = &pending;
         let extracted = block_on(Box::pin(unzip_inner(
             receiver,
             target.path(),
             hash_contents,
             lookup.as_deref(),
         )))?;
-        Ok::<_, Error>((target, extracted))
+        Ok::<_, Error>((pending, extracted))
     });
     let download = async {
         // Own the write end so EOF, errors and cancellation all close the pipe.
@@ -188,7 +192,8 @@ async fn unzip_streaming_inner<R: tokio::io::AsyncRead + Unpin>(
         // Stop reading even if the server stalls after sending an invalid ZIP entry.
         extraction = &mut extraction => extraction,
     };
-    extraction.map_err(|err| Error::Io(io::Error::other(err)))?
+    let ((target, _), extracted) = extraction.map_err(|err| Error::Io(io::Error::other(err)))??;
+    Ok((target, extracted))
 }
 
 async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
@@ -275,11 +280,18 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
         // Either create the directory or write the file to disk.
         let path = target.join(relpath.as_path());
         let is_dir = zip_entry.dir()?;
+        let directory = if is_dir {
+            Some(path.as_path())
+        } else {
+            path.parent()
+        };
+        if let Some(directory) = directory
+            && !directories.contains(directory)
+        {
+            fs_err::create_dir_all(directory).map_err(Error::Io)?;
+            directories.insert(directory.to_path_buf());
+        }
         let computed = if is_dir {
-            if directories.insert(path.clone()) {
-                fs_err::create_dir_all(&path).map_err(Error::Io)?;
-            }
-
             // If this is a directory, we expect the CRC32 to be 0.
             if zip_entry.crc32() != 0 {
                 if !skip_validation {
@@ -309,13 +321,6 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                 payload: Payload::Directory,
             }
         } else {
-            if let Some(parent) = path.parent()
-                && !directories.contains(parent)
-            {
-                fs_err::create_dir_all(parent).map_err(Error::Io)?;
-                directories.insert(parent.to_path_buf());
-            }
-
             let (actual_uncompressed_size, actual_crc32, payload) = if let Some(lookup) = lookup
                 && !expected_data_descriptor
                 && let Some(entry) =
