@@ -251,13 +251,13 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
 
         // Either create the directory or write the file to disk.
         let is_dir = zip_entry.dir()?;
+        // Explicit directories do not fill a batch. Don't let a long run
+        // of them delay a pending write or hide an earlier output error.
+        if is_dir && let Some(writes) = &mut writes {
+            writes.flush()?;
+        }
         output_paths.prepare(target, &relpath, is_dir)?;
         let computed = if is_dir {
-            if (expected_compressed_size != 0 || expected_data_descriptor)
-                && let Some(writes) = &mut writes
-            {
-                writes.flush()?;
-            }
             // If this is a directory, we expect the CRC32 to be 0.
             if zip_entry.crc32() != 0 {
                 if !skip_validation {

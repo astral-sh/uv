@@ -170,21 +170,25 @@ async fn distinguish_download_and_write_errors() -> anyhow::Result<()> {
     assert_matches!(error, Error::Io(err) if err.kind() == std::io::ErrorKind::TimedOut);
 
     // A broken output must not be mistaken for a failed download.
-    let (mut writer, receiver) = tokio::io::duplex(1);
-    drop(receiver);
-    let mut buffer = Vec::new();
-    let errors = [
-        crate::dirhash::copy_with_buffer(&b"x"[..], &mut writer, &mut buffer)
-            .await
-            .unwrap_err(),
-        crate::dirhash::blake3_copy_with_buffer(&b"x"[..], &mut writer, &mut buffer)
-            .await
-            .unwrap_err(),
-    ];
-    for err in errors {
-        let err = err.into_extract_error(Path::new("output"));
-        assert!(!err.is_http_streaming_failed());
-        assert_matches!(err, Error::WriteEntry { path, source } if path == Path::new("output") && source.kind() == std::io::ErrorKind::BrokenPipe);
+    // One byte bypasses the first buffer and only reaches the second on flush.
+    for capacity in [0, 2] {
+        let (writer, receiver) = tokio::io::duplex(1);
+        drop(receiver);
+        let mut writer = tokio::io::BufWriter::with_capacity(capacity, writer);
+        let mut buffer = Vec::new();
+        let errors = [
+            crate::dirhash::copy_with_buffer(&b"x"[..], &mut writer, &mut buffer)
+                .await
+                .unwrap_err(),
+            crate::dirhash::blake3_copy_with_buffer(&b"x"[..], &mut writer, &mut buffer)
+                .await
+                .unwrap_err(),
+        ];
+        for err in errors {
+            let err = err.into_extract_error(Path::new("output"));
+            assert!(!err.is_http_streaming_failed());
+            assert_matches!(err, Error::WriteEntry { path, source } if path == Path::new("output") && source.kind() == std::io::ErrorKind::BrokenPipe);
+        }
     }
     Ok(())
 }
@@ -216,7 +220,17 @@ async fn flush_before_ready_direct_write() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn flush_before_stalled_skipped_entry() -> anyhow::Result<()> {
+async fn flush_before_stalled_non_file_entries() -> anyhow::Result<()> {
+    let mut zip = archive().await?;
+    let entry = ZipEntryBuilder::new("conflict".into(), Compression::Stored);
+    zip.write_entry_whole(entry, b"x").await?;
+    let directory = ZipEntryBuilder::new("explicit/".into(), Compression::Stored);
+    zip.write_entry_whole(directory, b"").await?;
+    let target = tempfile::tempdir()?;
+    fs_err::write(target.path().join("conflict"), b"original")?;
+    let err = stalled_error(zip, target).await?;
+    assert_matches!(err, Error::DuplicateOutputPath { path } if path == Path::new("conflict"));
+
     let (mut zip, target) = conflict_before("../ignored").await?;
     let bytes = zip.inner_mut();
     bytes.truncate(bytes.len() - MAX_FILE_SIZE);
@@ -245,6 +259,9 @@ async fn first_directory_spelling_wins() -> anyhow::Result<()> {
     let mut zip = archive().await?;
     let small = ZipEntryBuilder::new("demo.dist-info/METADATA".into(), Compression::Stored);
     zip.write_entry_whole(small, b"Name: demo").await?;
+    // An explicit directory can follow a file that created it implicitly.
+    let directory = ZipEntryBuilder::new("demo.dist-info/".into(), Compression::Stored);
+    zip.write_entry_whole(directory, b"").await?;
     let large = ZipEntryBuilder::new("demo.DIST-INFO/license".into(), Compression::Deflate);
     zip.write_entry_whole(large, &vec![0; MAX_FILE_SIZE + 1])
         .await?;
