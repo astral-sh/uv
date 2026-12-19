@@ -1160,6 +1160,19 @@ mod tests {
 
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn copy_atomic_rejects_non_regular_source() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dest = dir.path().join("dest");
+        fs_err::write(&dest, "keep")?;
+
+        let err = copy_atomic_sync("/dev/null", &dest).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs_err::read_to_string(&dest)?, "keep");
+        Ok(())
+    }
+
     #[cfg(all(unix, feature = "tokio"))]
     #[tokio::test]
     async fn write_atomic_preserve_rejects_special_file() -> io::Result<()> {
