@@ -654,19 +654,8 @@ fn binary_payloads_stay_in_archive_without_zip_validation_local() -> Result<()> 
      + binary-payload==0.1.0 (from file://[TEMP_DIR]/binary_payload-0.1.0-py3-none-any.whl)
     ");
 
-    assert!(!context.cache_bucket(CacheBucket::Files).exists());
     assert_archive_metadata(&context)?;
-    let archive_files = context.cache_files(CacheBucket::Archive)?;
-    let archive_binary = archive_files
-        .iter()
-        .find(|path| path.ends_with("binary_payload/native.so"))
-        .context("binary payload is missing from the archive")?;
-    assert_eq!(context.read_bytes(archive_binary), BINARY_PAYLOAD_CONTENTS);
-    assert_eq!(
-        context.read_bytes(context.site_packages().join("binary_payload/native.so")),
-        BINARY_PAYLOAD_CONTENTS,
-    );
-    Ok(())
+    assert_payload_without_file_store(&context)
 }
 
 #[tokio::test]
@@ -691,19 +680,8 @@ async fn binary_payloads_stay_in_archive_without_zip_validation_streaming() -> R
      + binary-payload==0.1.0 (from http://[LOCALHOST]/binary_payload-0.1.0-py3-none-any.whl)
     ");
 
-    assert!(!context.cache_bucket(CacheBucket::Files).exists());
     assert_archive_metadata(&context)?;
-    let archive_files = context.cache_files(CacheBucket::Archive)?;
-    let archive_binary = archive_files
-        .iter()
-        .find(|path| path.ends_with("binary_payload/native.so"))
-        .context("binary payload is missing from the archive")?;
-    assert_eq!(context.read_bytes(archive_binary), BINARY_PAYLOAD_CONTENTS);
-    assert_eq!(
-        context.read_bytes(context.site_packages().join("binary_payload/native.so")),
-        BINARY_PAYLOAD_CONTENTS,
-    );
-    Ok(())
+    assert_payload_without_file_store(&context)
 }
 
 #[test]
@@ -719,6 +697,9 @@ fn only_payload_files_use_archive_file_store_local_serial() -> Result<()> {
      + binary-payload==0.1.0 (from file://[TEMP_DIR]/binary_payload-0.1.0-py3-none-any.whl)
     ");
 
+    if uv_fs::is_wsl1() {
+        return assert_payload_without_file_store(&context);
+    }
     let objects = context.cache_files(CacheBucket::Files)?;
     // Identical contents still need separate executable and non-executable objects.
     let mut snapshot = String::new();
@@ -746,6 +727,9 @@ fn only_payload_files_use_archive_file_store_local_concurrent() -> Result<()> {
      + binary-payload==0.1.0 (from file://[TEMP_DIR]/binary_payload-0.1.0-py3-none-any.whl)
     ");
 
+    if uv_fs::is_wsl1() {
+        return assert_payload_without_file_store(&context);
+    }
     let objects = context.cache_files(CacheBucket::Files)?;
     // Identical contents still need separate executable and non-executable objects.
     let mut snapshot = String::new();
@@ -778,6 +762,9 @@ async fn only_payload_files_use_archive_file_store_streaming_serial() -> Result<
      + binary-payload==0.1.0 (from http://[LOCALHOST]/binary_payload-0.1.0-py3-none-any.whl)
     ");
 
+    if uv_fs::is_wsl1() {
+        return assert_payload_without_file_store(&context);
+    }
     let objects = context.cache_files(CacheBucket::Files)?;
     // Identical contents still need separate executable and non-executable objects.
     let mut snapshot = String::new();
@@ -810,6 +797,9 @@ async fn only_payload_files_use_archive_file_store_streaming_concurrent() -> Res
      + binary-payload==0.1.0 (from http://[LOCALHOST]/binary_payload-0.1.0-py3-none-any.whl)
     ");
 
+    if uv_fs::is_wsl1() {
+        return assert_payload_without_file_store(&context);
+    }
     let objects = context.cache_files(CacheBucket::Files)?;
     // Identical contents still need separate executable and non-executable objects.
     let mut snapshot = String::new();
@@ -840,7 +830,9 @@ fn reuse_archive_without_relinking_files() -> Result<()> {
     ");
 
     context.reset_venv();
-    fs_err::remove_dir_all(context.cache_bucket(CacheBucket::Files).path())?;
+    if !uv_fs::is_wsl1() {
+        fs_err::remove_dir_all(context.cache_bucket(CacheBucket::Files).path())?;
+    }
 
     let mirror = context
         .temp_dir
@@ -854,12 +846,11 @@ fn reuse_archive_without_relinking_files() -> Result<()> {
     Installed 1 package in [TIME]
      + binary-payload==0.1.0 (from file://[TEMP_DIR]/mirror/binary_payload-0.1.0-py3-none-any.whl)
     ");
-    assert!(!context.cache_bucket(CacheBucket::Files).exists());
     assert_eq!(
-        context.read_bytes(context.site_packages().join("binary_payload/native.so")),
-        BINARY_PAYLOAD_CONTENTS
+        uv_fs::directories(context.cache_bucket(CacheBucket::Archive))?.count(),
+        1
     );
-    Ok(())
+    assert_payload_without_file_store(&context)
 }
 
 /// Installing the same wheel from another path forces a fresh extraction. If the cached
@@ -1077,6 +1068,10 @@ fn binary_payloads_use_archive_file_store() -> Result<()> {
     ");
 
     assert!(hardlinked_payload_files(&context)?.is_empty());
+    if uv_fs::is_wsl1() {
+        assert_archive_metadata(&context)?;
+        return assert_payload_without_file_store(&context);
+    }
     let objects = context.cache_files(CacheBucket::Files)?;
     let archive = cached_archive(&context)?;
     let archive_binary = archive.join("binary_payload/native.so");
@@ -1171,8 +1166,11 @@ fn binary_payload_copy_fallback_uses_archive_file_store() -> Result<()> {
      + binary-payload==0.1.0 (from file://[TEMP_DIR]/binary_payload-0.1.0-py3-none-any.whl)
     ");
 
-    let archive_files = context.cache_files(CacheBucket::Files)?;
-    assert_eq!(archive_files.len(), 3);
+    if uv_fs::is_wsl1() {
+        assert_payload_without_file_store(&context)?;
+    } else {
+        assert_eq!(context.cache_files(CacheBucket::Files)?.len(), 3);
+    }
 
     let target = context.temp_dir.child("fallback-target");
     uv_snapshot!(context.filters(), context.pip_install()
@@ -1234,6 +1232,17 @@ fn hardlinked_payload_files(context: &TestContext) -> Result<Vec<PathBuf>> {
         }
     }
     Ok(linked)
+}
+
+fn assert_payload_without_file_store(context: &TestContext) -> Result<()> {
+    assert!(!context.cache_bucket(CacheBucket::Files).exists());
+    let archive_binary = cached_archive(context)?.join("binary_payload/native.so");
+    assert_eq!(context.read_bytes(archive_binary), BINARY_PAYLOAD_CONTENTS);
+    assert_eq!(
+        context.read_bytes(context.site_packages().join("binary_payload/native.so")),
+        BINARY_PAYLOAD_CONTENTS,
+    );
+    Ok(())
 }
 
 fn assert_private_archive_files(context: &TestContext, objects: &[PathBuf]) -> Result<()> {

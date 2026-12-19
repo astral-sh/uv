@@ -1655,9 +1655,10 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                 .is_some_and(|dir| archive.join(dir).join("RECORD").is_file())
         };
 
-        // Avoid relinking a temporary tree we are about to discard. The extraction
-        // remains complete and persist_with_id rechecks before reusing the archive.
-        let temp_dir = if can_reuse(&cache.archive(&id)) {
+        // WSL1 can refuse to rename a directory after a file has been hardlinked out
+        // of it, so skip file sharing there. Also skip it for trees we expect to
+        // discard. `persist_with_id` rechecks before reusing the archive.
+        let temp_dir = if uv_fs::is_wsl1() || can_reuse(&cache.archive(&id)) {
             temp_dir
         } else {
             let file_cache = cache.clone();
@@ -1775,20 +1776,15 @@ fn persist_archive_files(cache: &Cache, archive: &Path, files: &[HashedFile]) ->
     // Start larger shards first so their work can overlap the remaining directory creation.
     shards.sort_unstable_by_key(|(_, files, _)| Reverse(files.len()));
 
-    // WSL1 can refuse to rename a directory after a file inside it has been
-    // hardlinked out of it. Publish new objects by copying on WSL1, then link
-    // from the store into the extracted directory.
-    let copy_first = uv_fs::is_wsl1();
-
     // Creating shards concurrently contends on their shared parent. Keep creation on this
     // thread, while workers link files in the shards that are already available.
     in_place_scope(|scope| -> io::Result<()> {
         for (parent, files, result) in &mut shards {
             fs_err::create_dir_all(parent)?;
             scope.spawn(move |_| {
-                *result = files.iter().try_for_each(|(source, target)| {
-                    persist_archive_file(source, target, copy_first)
-                });
+                *result = files
+                    .iter()
+                    .try_for_each(|(source, target)| persist_archive_file(source, target));
             });
         }
         Ok(())
@@ -1798,33 +1794,13 @@ fn persist_archive_files(cache: &Cache, archive: &Path, files: &[HashedFile]) ->
 }
 
 /// Publish a shared object and retain a hardlink in the archive, with a copy fallback.
-fn persist_archive_file(src: &Path, dst: &Path, copy_first: bool) -> io::Result<()> {
-    if copy_first {
-        if !dst.try_exists()? {
-            let parent = dst.parent().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "archive file path must have a parent directory",
-                )
-            })?;
-            // Copy into the store before linking, so the extracted directory is never the
-            // source of a hardlink. Publish without replacing an object created concurrently.
-            let temporary = uv_fs::tempfile_in(parent)?.into_temp_path();
-            fs_err::copy(src, &temporary)?;
-            match fs_err::hard_link(&temporary, dst) {
-                Ok(()) => {}
-                Err(_) if dst.try_exists()? => {}
-                Err(_) => return uv_fs::persist_path_with_retry_sync(temporary, dst),
-            }
-        }
-    } else {
-        // The shard already exists, and most objects are new, so try linking before checking for an
-        // existing object. This avoids an extra filesystem lookup for every new object.
-        match fs_err::hard_link(src, dst) {
-            Ok(()) => return Ok(()),
-            Err(_) if dst.try_exists()? => {}
-            Err(_) => return uv_fs::copy_atomic_sync(src, dst),
-        }
+fn persist_archive_file(src: &Path, dst: &Path) -> io::Result<()> {
+    // The shard already exists, and most objects are new, so try linking before checking for an
+    // existing object. This avoids an extra filesystem lookup for every new object.
+    match fs_err::hard_link(src, dst) {
+        Ok(()) => return Ok(()),
+        Err(_) if dst.try_exists()? => {}
+        Err(_) => return uv_fs::copy_atomic_sync(src, dst),
     }
 
     // This archive is still private, so it is safe to replace its extracted copy before publication.

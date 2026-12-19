@@ -1014,8 +1014,12 @@ jobs:
             --target "$temp_dir/target" test/links/maturin-1.4.0-py3-none-any.whl
           test -s "$temp_dir/target/maturin/__init__.py"
           test -s "$temp_dir/target/maturin/import_hook.py"
-          test "$(find "$temp_dir/cache/files-v0" -type f | wc -l)" -eq 2
-          test "$(find "$temp_dir/cache/files-v0" -type f -links 2 | wc -l)" -eq 2
+          if [[ "${{ matrix.wsl-version }}" == "1" ]]; then
+            test ! -e "$temp_dir/cache/files-v0"
+          else
+            test "$(find "$temp_dir/cache/files-v0" -type f | wc -l)" -eq 2
+            test "$(find "$temp_dir/cache/files-v0" -type f -links 2 | wc -l)" -eq 2
+          fi
 
   integration-test-public-registries:
     name: "public registries"
