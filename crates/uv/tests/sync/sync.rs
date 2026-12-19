@@ -10630,6 +10630,43 @@ fn sync_wheel_path_source_error() -> Result<()> {
 }
 
 #[test]
+fn sync_override_package_wheel() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    fs_err::copy(
+        context
+            .workspace_root
+            .join("test/links/ok-1.0.0-py3-none-any.whl"),
+        context.temp_dir.child("ok-1.0.0-py3-none-any.whl"),
+    )?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "project"
+            version = "0.1.0"
+            requires-python = ">=3.12"
+            dependencies = ["ok"]
+
+            [tool.uv.sources]
+            ok = { path = "ok-1.0.0-py3-none-any.whl", package = false }
+        "#})?;
+
+    uv_snapshot!(context.filters(), context.sync(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    warning: Ignoring `package = false` for `ok-1.0.0-py3-none-any.whl`. This behaviour may change in a future release.
+      hint: Remove `package = false` from this dependency's `[tool.uv.sources]` entry
+    Resolved 2 packages in [TIME]
+    Installed 1 package in [TIME]
+     + ok==1.0.0 (from file://[TEMP_DIR]/ok-1.0.0-py3-none-any.whl)
+    ");
+
+    Ok(())
+}
+
+#[test]
 fn sync_override_package() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 

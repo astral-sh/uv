@@ -25,6 +25,7 @@ use uv_pypi_types::{
 };
 use uv_redacted::policy::Raw;
 use uv_redacted::{SafeUrl, SafeUrlError};
+use uv_warnings::warn_user_once;
 use uv_workspace::pyproject::{PyProjectToml, Source, Sources, WorkspaceReference};
 use uv_workspace::{DiscoveryOptions, Workspace, WorkspaceCache, WorkspaceError};
 
@@ -1049,8 +1050,14 @@ fn path_source(
         if editable == Some(true) {
             return Err(LoweringError::EditableFile(url.to_string()));
         }
-        if package == Some(true) {
-            return Err(LoweringError::PackagedFile(url.to_string()));
+        match package {
+            Some(true) => return Err(LoweringError::PackagedFile(url.to_string())),
+            Some(false) => warn_user_once!(
+                "Ignoring `package = false` for `{}`. This behaviour may change in a future release.",
+                path.simplified_display();
+                hint: "Remove `package = false` from this dependency's `[tool.uv.sources]` entry",
+            ),
+            None => {}
         }
         Ok(RequirementSource::Path {
             ext: DistExtension::from_path(&install_path)
