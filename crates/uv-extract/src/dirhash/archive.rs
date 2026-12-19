@@ -200,31 +200,46 @@ pub(crate) struct BufferedEntry<'a> {
 }
 
 impl<'a> BufferedEntry<'a> {
-    /// Leave room for an extra byte to detect an understated size.
-    pub(crate) fn read_limit(size: u64) -> Option<usize> {
+    /// Keep an extra byte to catch a ZIP header that understates the size.
+    fn buffer(size: u64, scratch: &'a mut Vec<u8>) -> Option<&'a mut [u8]> {
         let size = usize::try_from(size).ok()?;
-        (size < super::HASH_BUFFER_SIZE).then(|| size + 1)
+        if size >= super::HASH_BUFFER_SIZE {
+            return None;
+        }
+        scratch.resize(super::HASH_BUFFER_SIZE, 0);
+        Some(&mut scratch[..=size])
     }
 
-    /// Validate a small entry. Leave the reader untouched if it won't fit.
-    pub(crate) async fn try_read<R: futures::AsyncBufRead + Unpin>(
-        reader: &mut ZipEntryReader<'_, R, WithEntry<'_>>,
+    /// Check the indexed entry before seeking. A large entry will use the
+    /// ordinary copy path and should only open its ZIP reader once.
+    pub(super) fn try_read_indexed<R: futures::AsyncBufRead + futures::AsyncSeek + Unpin>(
+        archive: &mut async_zip::base::read::seek::ZipFileReader<R>,
+        index: usize,
         path: &SanitizedArchivePath,
-        buffer: &'a mut Vec<u8>,
+        scratch: &'a mut Vec<u8>,
     ) -> Result<Option<Self>, Error> {
-        let size = reader.entry().uncompressed_size();
-        let Some(limit) = Self::read_limit(size) else {
+        let size = archive.file().entries()[index].uncompressed_size();
+        let Some(buffer) = Self::buffer(size, scratch) else {
             return Ok(None);
         };
-        buffer.resize(super::HASH_BUFFER_SIZE, 0);
-        let read = super::read_exact_or_eof(
-            std::pin::pin!((&mut *reader).compat()),
-            &mut buffer[..limit],
-        )
-        .await
-        .map_err(Error::io_or_zip)?;
+        futures::executor::block_on(std::pin::pin!(async move {
+            let mut reader = archive.reader_with_entry(index).await?;
+            Self::read(&mut reader, path, buffer).await.map(Some)
+        }))
+    }
+
+    async fn read<R: futures::AsyncBufRead + Unpin>(
+        reader: &mut ZipEntryReader<'_, R, WithEntry<'_>>,
+        path: &SanitizedArchivePath,
+        buffer: &'a mut [u8],
+    ) -> Result<Self, Error> {
+        let size = reader.entry().uncompressed_size();
+        debug_assert_eq!(size, (buffer.len() - 1) as u64);
+        let read = super::read_exact_or_eof(std::pin::pin!((&mut *reader).compat()), buffer)
+            .await
+            .map_err(Error::io_or_zip)?;
         // We stopped one byte past the declared size without measuring the full entry.
-        if read == limit {
+        if read == buffer.len() {
             return Err(Error::UncompressedSizeExceeded {
                 path: path.to_path_buf(),
                 expected: size,
@@ -237,9 +252,9 @@ impl<'a> BufferedEntry<'a> {
             reader.compute_hash(),
             reader.entry().crc32(),
         )?;
-        Ok(Some(Self {
+        Ok(Self {
             bytes: &buffer[..read],
-        }))
+        })
     }
 
     pub(crate) fn size(&self) -> u64 {

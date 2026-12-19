@@ -251,15 +251,16 @@ fn extract_file_entry(
         .unix_permissions()
         .is_some_and(|mode| mode & 0o111 != 0);
     let size = entry.uncompressed_size();
-    // Don't open another ZIP reader for entries too large to buffer.
     if let Some(lookup) = job.lookup
-        && BufferedEntry::read_limit(size).is_some()
+        && let Some(buffered) = BufferedEntry::try_read_indexed(
+            &mut job.archive,
+            file_number,
+            &enclosed_name,
+            &mut job.buffer,
+        )?
     {
-        let buffered = block_on(pin!(read_buffered_entry(job, file_number, &enclosed_name)))?;
-        if let Some(buffered) = buffered {
-            let file = buffered.extract(enclosed_name, path, executable, lookup)?;
-            return Ok(ExtractedEntry::Hashed(file));
-        }
+        let file = buffered.extract(enclosed_name, path, executable, lookup)?;
+        return Ok(ExtractedEntry::Hashed(file));
     }
 
     let outfile = if job.hash_contents {
@@ -316,16 +317,6 @@ fn buffered_file_writer(file: fs_err::File, size: u64) -> std::io::BufWriter<fs_
 /// Return an error for a poisoned directory memoization lock.
 fn directory_lock_error() -> Error {
     Error::Io(std::io::Error::other("directory set lock poisoned"))
-}
-
-/// Read and validate a small file before looking for a shared copy.
-async fn read_buffered_entry<'a>(
-    job: &'a mut ExtractionJob<'_>,
-    file_number: usize,
-    relpath: &SanitizedArchivePath,
-) -> Result<Option<BufferedEntry<'a>>, Error> {
-    let mut reader = job.archive.reader_with_entry(file_number).await?;
-    BufferedEntry::try_read(&mut reader, relpath, &mut job.buffer).await
 }
 
 /// Copy an entry without computing a content digest.
