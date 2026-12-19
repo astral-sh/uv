@@ -1,7 +1,7 @@
 //! Utilities for linking a file or directory with various options and automated fallback (e.g., to
 //! copying) when link methods are unsupported.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 #[cfg(feature = "rayon")]
@@ -211,6 +211,7 @@ impl<'a, F> LinkOptions<'a, F> {
     }
 
     /// Share fresh subdirectories when merging with an existing Rayon pool.
+    #[cfg(feature = "rayon")]
     #[must_use]
     pub fn with_parallel_traversal(self) -> Self {
         Self {
@@ -408,6 +409,50 @@ where
     link_entries(src, dst, state, options, traversal).map(|state| state.mode)
 }
 
+/// A directory to install last, along with any siblings that could alias it.
+#[derive(Default)]
+struct DeferredDirectory<'a> {
+    name: Option<&'a OsStr>,
+    aliases: Vec<OsString>,
+}
+
+impl<'a> DeferredDirectory<'a> {
+    fn defer(&mut self, name: &OsStr, selected: Option<&'a OsStr>) -> bool {
+        let Some(selected) = selected else {
+            return false;
+        };
+        if name == selected {
+            self.name = Some(selected);
+        } else if name.eq_ignore_ascii_case(selected) {
+            self.aliases.push(name.to_owned());
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn link(
+        self,
+        dst: &Path,
+        mut link: impl FnMut(&OsStr) -> Result<(), LinkError>,
+    ) -> Result<(), LinkError> {
+        // If the destination folds case, reserve the selected spelling and let
+        // its files win. A case-sensitive destination keeps all the directories.
+        if let Some(name) = self.name
+            && !self.aliases.is_empty()
+        {
+            fs_err::create_dir_all(dst.join(name))?;
+        }
+        for alias in self.aliases {
+            link(&alias)?;
+        }
+        if let Some(name) = self.name {
+            link(name)?;
+        }
+        Ok(())
+    }
+}
+
 type Subtrees = Vec<(PathBuf, PathBuf)>;
 
 #[derive(PartialEq, Eq)]
@@ -451,7 +496,7 @@ where
     };
     // Workers start in a fresh directory. The root decides anew for each top-level directory.
     let mut split_directory = kind == WalkKind::Worker;
-    let mut deferred = None;
+    let mut deferred = DeferredDirectory::default();
     let mut entries = entries.into_iter();
     while let Some(entry) = entries.next() {
         let entry = entry.map_err(|err| LinkError::WalkDir {
@@ -459,8 +504,7 @@ where
             err,
         })?;
         if root && entry.depth() == 1 && entry.file_type().is_dir() {
-            if Some(entry.file_name()) == options.deferred_directory {
-                deferred = options.deferred_directory;
+            if deferred.defer(entry.file_name(), options.deferred_directory) {
                 entries.skip_current_dir();
                 continue;
             }
@@ -510,9 +554,17 @@ where
     if root {
         state = link_subtrees(pending, state, options)?;
     }
-    if let Some(name) = deferred {
+    deferred.link(dst, |name| {
+        // A symlink can put the package and its metadata on different filesystems.
+        // Probe reflinking again here. Hardlinks already handle late EXDEV errors.
+        if state.mode == LinkMode::Clone
+            && options.on_existing_directory == OnExistingDirectory::Merge
+        {
+            state = LinkState::new(state.mode);
+        }
         state = link_serial(&src.join(name), &dst.join(name), state, options)?;
-    }
+        Ok(())
+    })?;
     Ok(state)
 }
 
@@ -795,13 +847,12 @@ fn clone_dir_merge(
     dst: &Path,
     deferred_directory: Option<&OsStr>,
 ) -> Result<(), LinkError> {
-    let mut skipped = false;
+    let mut deferred = DeferredDirectory::default();
     for entry in fs_err::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name();
         let is_dir = entry.file_type()?.is_dir();
-        if is_dir && deferred_directory == Some(name.as_os_str()) {
-            skipped = true;
+        if is_dir && deferred.defer(&name, deferred_directory) {
             continue;
         }
         let src_path = entry.path();
@@ -833,17 +884,14 @@ fn clone_dir_merge(
             }
         }
     }
-    if let Some(name) = deferred_directory
-        && skipped
-    {
+    deferred.link(dst, |name| {
         try_clone_dir_recursive(
             &src.join(name),
             &dst.join(name),
             OnExistingDirectory::Merge,
             None,
-        )?;
-    }
-    Ok(())
+        )
+    })
 }
 
 /// Attempt to hard link a single file, falling back via [`link_file`] on failure.
@@ -875,7 +923,8 @@ where
         // A package symlink can put the package and its metadata on different filesystems.
         Err(err)
             if state.attempt == LinkAttempt::Initial
-                || err.kind() == io::ErrorKind::CrossesDevices =>
+                || (options.on_existing_directory == OnExistingDirectory::Merge
+                    && err.kind() == io::ErrorKind::CrossesDevices) =>
         {
             debug!(
                 "Failed to hard link `{}` to `{}`: {}, falling back to copy",
@@ -1416,6 +1465,112 @@ mod tests {
             "Expected fallback to Copy for cross-device hardlink, got {result:?}"
         );
         verify_test_tree(dst_dir.path());
+    }
+
+    /// The package symlink puts the first successful link on the cache filesystem.
+    /// Deferred metadata must still be able to fall back on a different filesystem.
+    #[cfg(unix)]
+    #[test_case(LinkMode::Hardlink)]
+    #[test_case(LinkMode::Clone)]
+    fn test_merge_deferred_cross_device(mode: LinkMode) -> Result<(), LinkError> {
+        use std::os::unix::fs::MetadataExt;
+        let Some(dst_dir) = alt_tempdir() else {
+            eprintln!("Skipping: UV_INTERNAL__TEST_ALT_FS not set");
+            return Ok(());
+        };
+        let cow = if mode == LinkMode::Clone {
+            cow_tempdir()
+        } else {
+            None
+        };
+        let expect_clone = cow.is_some();
+        let src_dir = cow.unwrap_or_else(test_tempdir);
+        let src = src_dir.path().join("wheel");
+        let pkg = src_dir.path().join("pkg");
+        let dst = dst_dir.path();
+        let info = OsStr::new("demo-1.0.dist-info");
+        fs_err::create_dir(&pkg)?;
+        fs_err::create_dir_all(src.join("demo"))?;
+        fs_err::create_dir(src.join(info))?;
+        fs_err::write(src.join("demo/file"), b"package")?;
+        fs_err::write(src.join(info).join("METADATA"), b"metadata")?;
+        create_symlink(&pkg, &dst.join("demo"))?;
+
+        // A late cross-device error must not switch a non-merging walk to copy:
+        // that could overwrite an existing file in place.
+        if mode == LinkMode::Hardlink {
+            let result = link_file(
+                &src.join(info).join("METADATA"),
+                &dst.join("probe"),
+                LinkState::new(mode).mode_working(),
+                &LinkOptions::new(mode),
+            );
+            assert_matches!(result, Err(LinkError::Io(err)) if err.kind() == io::ErrorKind::CrossesDevices);
+        }
+
+        let options = LinkOptions::new(mode)
+            .with_on_existing_directory(OnExistingDirectory::Merge)
+            .with_deferred_directory(info);
+        assert_eq!(link_dir(&src, dst, &options)?, LinkMode::Copy);
+        if mode == LinkMode::Hardlink {
+            assert_eq!(
+                fs_err::metadata(src.join("demo/file"))?.ino(),
+                fs_err::metadata(pkg.join("file"))?.ino(),
+            );
+        } else if expect_clone {
+            assert_ne!(
+                fs_err::metadata(src.join("demo/file"))?.ino(),
+                fs_err::metadata(pkg.join("file"))?.ino(),
+            );
+        }
+        assert_eq!(fs_err::read(dst.join(info).join("METADATA"))?, b"metadata");
+        Ok(())
+    }
+
+    #[test]
+    fn test_deferred_directory_preserves_spelling() -> Result<(), LinkError> {
+        let src = test_tempdir();
+        let dst = test_tempdir();
+        let selected = OsStr::new("demo-1.0.dist-info");
+        let alias = OsStr::new("demo-1.0.DIST-INFO");
+        // Check the creation and overwrite order on any filesystem, even
+        // when the source and destination both distinguish case.
+        for names in [[selected, alias], [alias, selected]] {
+            let root = test_tempdir();
+            let mut deferred = DeferredDirectory::default();
+            for name in names {
+                assert!(deferred.defer(name, Some(selected)));
+            }
+            let mut expected = [alias, selected].into_iter();
+            deferred.link(root.path(), |name| {
+                assert!(root.path().join(selected).is_dir());
+                assert_eq!(Some(name), expected.next());
+                Ok(())
+            })?;
+            assert!(expected.next().is_none());
+        }
+        fs_err::create_dir(src.path().join(selected))?;
+        fs_err::write(src.path().join(selected).join("METADATA"), b"canonical")?;
+        fs_err::create_dir_all(src.path().join(alias))?;
+        fs_err::write(src.path().join(alias).join("extra"), b"extra")?;
+
+        let options = LinkOptions::new(LinkMode::Hardlink)
+            .with_on_existing_directory(OnExistingDirectory::Merge)
+            .with_deferred_directory(selected);
+        link_dir(src.path(), dst.path(), &options)?;
+        assert!(
+            fs_err::read_dir(dst.path())?
+                .any(|entry| entry.is_ok_and(|entry| entry.file_name() == selected))
+        );
+        assert_eq!(
+            fs_err::read(dst.path().join(selected).join("METADATA"))?,
+            b"canonical"
+        );
+        assert_eq!(
+            fs_err::read(dst.path().join(alias).join("extra"))?,
+            b"extra"
+        );
+        Ok(())
     }
 
     /// Clone merge across filesystems must fall back to copy.
