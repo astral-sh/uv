@@ -1,8 +1,11 @@
 //! Utilities for linking a file or directory with various options and automated fallback (e.g., to
 //! copying) when link methods are unsupported.
 
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "rayon")]
+use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 
 use rustc_hash::FxHashMap;
@@ -78,7 +81,7 @@ pub fn link_dir<F>(
     options: &LinkOptions<'_, F>,
 ) -> Result<LinkMode, LinkError>
 where
-    F: Fn(&Path) -> bool,
+    F: Fn(&Path) -> bool + Sync,
 {
     match options.mode {
         LinkMode::Clone => clone_dir(src, dst, options),
@@ -141,6 +144,10 @@ pub struct LinkOptions<'a, F = fn(&Path) -> bool> {
     copy_locks: Option<&'a CopyLocks>,
     /// What to do when the destination directory already exists.
     on_existing_directory: OnExistingDirectory,
+    /// Allow workers to share newly created subdirectories.
+    parallel: bool,
+    /// Top-level directory to link serially after the rest of the tree.
+    deferred_directory: Option<&'a OsStr>,
 }
 
 impl LinkOptions<'static> {
@@ -151,6 +158,8 @@ impl LinkOptions<'static> {
             needs_mutable_copy: |_| false,
             copy_locks: None,
             on_existing_directory: OnExistingDirectory::default(),
+            parallel: false,
+            deferred_directory: None,
         }
     }
 }
@@ -175,6 +184,8 @@ impl<'a, F> LinkOptions<'a, F> {
             needs_mutable_copy: f,
             copy_locks: self.copy_locks,
             on_existing_directory: self.on_existing_directory,
+            parallel: self.parallel,
+            deferred_directory: self.deferred_directory,
         }
     }
 
@@ -184,22 +195,37 @@ impl<'a, F> LinkOptions<'a, F> {
     /// lock before writing. This prevents corruption when multiple installations run concurrently.
     #[must_use]
     pub fn with_copy_locks(self, locks: &'a CopyLocks) -> Self {
-        LinkOptions {
-            mode: self.mode,
-            needs_mutable_copy: self.needs_mutable_copy,
+        Self {
             copy_locks: Some(locks),
-            on_existing_directory: self.on_existing_directory,
+            ..self
         }
     }
 
     /// Set the behavior when the destination directory already exists.
     #[must_use]
     pub fn with_on_existing_directory(self, on_existing_directory: OnExistingDirectory) -> Self {
-        LinkOptions {
-            mode: self.mode,
-            needs_mutable_copy: self.needs_mutable_copy,
-            copy_locks: self.copy_locks,
+        Self {
             on_existing_directory,
+            ..self
+        }
+    }
+
+    /// Share fresh subdirectories when merging with an existing Rayon pool.
+    #[must_use]
+    pub fn with_parallel_traversal(self) -> Self {
+        Self {
+            parallel: true,
+            ..self
+        }
+    }
+
+    /// Link the named top-level directory, if present, serially after all
+    /// other entries succeed. This also applies to serial walks.
+    #[must_use]
+    pub fn with_deferred_directory(self, name: &'a OsStr) -> Self {
+        Self {
+            deferred_directory: Some(name),
+            ..self
         }
     }
 
@@ -221,8 +247,7 @@ impl<'a, F> LinkOptions<'a, F> {
 ///
 /// Some linking strategies (reflink, hardlink, symlink) might not be supported on a given
 /// filesystem, but we can't always detect this ahead of time. We try the operation on the
-/// first file — if it succeeds, we know later errors are real failures. If it fails, we
-/// switch to the next fallback strategy for the rest of the operation.
+/// first file. If it fails, we switch to the next fallback strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LinkAttempt {
     /// The strategy has not yet been attempted on any file.
@@ -235,9 +260,8 @@ enum LinkAttempt {
 ///
 /// When the strategy's [`LinkAttempt`] is [`LinkAttempt::Initial`] and the first
 /// file operation fails, [`Self::next_mode`] transitions to the next fallback.
-/// When the attempt is [`LinkAttempt::Subsequent`] and a file fails, it is
-/// either a hard error (the strategy was confirmed to work, so this is a real failure) or,
-/// for reflink, a transition to the next fallback.
+/// Later errors are generally fatal, but a successful hardlink only confirms
+/// that the strategy works on that filesystem.
 #[derive(Debug, Clone, Copy)]
 struct LinkState {
     /// The linking strategy currently in use.
@@ -260,6 +284,16 @@ impl LinkState {
         Self {
             attempt: LinkAttempt::Subsequent,
             ..self
+        }
+    }
+
+    /// Whether workers can inherit the current strategy. A hardlink must have
+    /// succeeded first, while copy is the end of the fallback chain.
+    fn can_split(self) -> bool {
+        match self.mode {
+            LinkMode::Hardlink => self.attempt == LinkAttempt::Subsequent,
+            LinkMode::Copy => true,
+            LinkMode::Clone | LinkMode::Symlink => false,
         }
     }
 
@@ -327,12 +361,17 @@ pub enum LinkError {
 /// automatic fallback.
 fn clone_dir<F>(src: &Path, dst: &Path, options: &LinkOptions<'_, F>) -> Result<LinkMode, LinkError>
 where
-    F: Fn(&Path) -> bool,
+    F: Fn(&Path) -> bool + Sync,
 {
     // On macOS, try to clone the entire directory in one syscall.
     #[cfg(target_os = "macos")]
     {
-        match try_clone_dir_recursive(src, dst, options) {
+        match try_clone_dir_recursive(
+            src,
+            dst,
+            options.on_existing_directory,
+            options.deferred_directory,
+        ) {
             Ok(()) => return Ok(LinkMode::Clone),
             Err(e) => {
                 debug!(
@@ -359,32 +398,201 @@ fn walk_and_link<F>(
     options: &LinkOptions<'_, F>,
 ) -> Result<LinkMode, LinkError>
 where
-    F: Fn(&Path) -> bool,
+    F: Fn(&Path) -> bool + Sync,
 {
-    let mut state = LinkState::new(mode);
+    let state = LinkState::new(mode);
+    let traversal = Traversal {
+        kind: WalkKind::Root,
+        pending: &mut Subtrees::new(),
+    };
+    link_entries(src, dst, state, options, traversal).map(|state| state.mode)
+}
 
-    for entry in WalkDir::new(src) {
+type Subtrees = Vec<(PathBuf, PathBuf)>;
+
+#[derive(PartialEq, Eq)]
+enum WalkKind {
+    Root,
+    Worker,
+    Serial,
+}
+
+struct Traversal<'a> {
+    kind: WalkKind,
+    /// The root drains its own queue. Workers leave new children in the caller's queue.
+    pending: &'a mut Subtrees,
+}
+
+/// Queue independent subtrees for parallel work and leave existing trees in traversal order.
+fn link_entries<F>(
+    src: &Path,
+    dst: &Path,
+    mut state: LinkState,
+    options: &LinkOptions<'_, F>,
+    traversal: Traversal<'_>,
+) -> Result<LinkState, LinkError>
+where
+    F: Fn(&Path) -> bool + Sync,
+{
+    let Traversal { kind, pending } = traversal;
+    let root = kind == WalkKind::Root;
+    #[cfg(feature = "rayon")]
+    let split_top_level = root
+        && options.parallel
+        && options.on_existing_directory == OnExistingDirectory::Merge
+        && !options.mode.is_symlink()
+        && uv_threads::has_rayon_workers();
+
+    // Only follow a symlink at the original root. A worker's destination already exists.
+    let entries = match kind {
+        WalkKind::Root => WalkDir::new(src),
+        WalkKind::Worker => WalkDir::new(src).follow_root_links(false).min_depth(1),
+        WalkKind::Serial => WalkDir::new(src).follow_root_links(false),
+    };
+    // Workers start in a fresh directory. The root decides anew for each top-level directory.
+    let mut split_directory = kind == WalkKind::Worker;
+    let mut deferred = None;
+    let mut entries = entries.into_iter();
+    while let Some(entry) = entries.next() {
         let entry = entry.map_err(|err| LinkError::WalkDir {
             path: src.to_path_buf(),
             err,
         })?;
-
+        if root && entry.depth() == 1 && entry.file_type().is_dir() {
+            if Some(entry.file_name()) == options.deferred_directory {
+                deferred = options.deferred_directory;
+                entries.skip_current_dir();
+                continue;
+            }
+            #[cfg(feature = "rayon")]
+            {
+                split_directory = split_top_level;
+            }
+        }
         let path = entry.path();
         let relative = path.strip_prefix(src).expect("walkdir starts with root");
         let target = dst.join(relative);
 
-        if entry.file_type().is_dir() {
-            fs_err::create_dir_all(&target).map_err(|err| LinkError::CreateDir {
-                path: target.clone(),
-                err,
-            })?;
+        if !entry.file_type().is_dir() {
+            state = link_file(path, &target, state, options)?;
             continue;
         }
 
-        state = link_file(path, &target, state, options)?;
+        // An existing tree could contain a symlink into a queued directory.
+        if split_directory {
+            if fs_err::create_dir(&target).is_ok() {
+                if state.can_split() {
+                    pending.push((entry.into_path(), target));
+                    entries.skip_current_dir();
+                }
+                continue;
+            }
+            // Even in a fresh package, A/ and a/ can name the same directory.
+            // Finish the queue before merging and keep the existing tree serial.
+            #[cfg(feature = "rayon")]
+            if root {
+                state = link_subtrees(pending, state, options)?;
+            } else {
+                // Within a worker, avoid nesting scopes on every collision.
+                for (from, to) in pending.drain(..) {
+                    state = link_serial(&from, &to, state, options)?;
+                }
+            }
+            split_directory = false;
+        }
+        fs_err::create_dir_all(&target).map_err(|err| LinkError::CreateDir {
+            path: target.clone(),
+            err,
+        })?;
     }
 
-    Ok(state.mode)
+    #[cfg(feature = "rayon")]
+    if root {
+        state = link_subtrees(pending, state, options)?;
+    }
+    if let Some(name) = deferred {
+        state = link_serial(&src.join(name), &dst.join(name), state, options)?;
+    }
+    Ok(state)
+}
+
+fn link_serial<F: Fn(&Path) -> bool + Sync>(
+    src: &Path,
+    dst: &Path,
+    state: LinkState,
+    options: &LinkOptions<'_, F>,
+) -> Result<LinkState, LinkError> {
+    let traversal = Traversal {
+        kind: WalkKind::Serial,
+        pending: &mut Subtrees::new(),
+    };
+    link_entries(src, dst, state, options, traversal)
+}
+
+/// Use one scope for queued subtrees so workers can share siblings at any depth
+/// without waiting at every level or growing the stack with the tree.
+#[cfg(feature = "rayon")]
+fn link_subtrees<F: Fn(&Path) -> bool + Sync>(
+    jobs: &mut Subtrees,
+    state: LinkState,
+    options: &LinkOptions<'_, F>,
+) -> Result<LinkState, LinkError> {
+    if jobs.is_empty() {
+        return Ok(state);
+    }
+    let workers = Workers {
+        options,
+        error: OnceLock::new(),
+        fallback: OnceLock::new(),
+    };
+    rayon::scope(|scope| workers.populate(scope, jobs, state));
+    match workers.error.into_inner() {
+        Some(err) => Err(err),
+        None => Ok(workers.fallback.into_inner().unwrap_or(state)),
+    }
+}
+
+/// Only errors and a fallback to copying need to be reported to the main walk.
+#[cfg(feature = "rayon")]
+struct Workers<'a, F> {
+    options: &'a LinkOptions<'a, F>,
+    error: OnceLock<LinkError>,
+    fallback: OnceLock<LinkState>,
+}
+
+#[cfg(feature = "rayon")]
+impl<F: Fn(&Path) -> bool + Sync> Workers<'_, F> {
+    fn populate<'scope>(
+        &'scope self,
+        scope: &rayon::Scope<'scope>,
+        jobs: &mut Subtrees,
+        mut state: LinkState,
+    ) {
+        while let Some((from, to)) = jobs.pop() {
+            if self.error.get().is_some() {
+                return;
+            }
+            // Share siblings and keep one child inline, reusing the empty queue.
+            for sibling in jobs.drain(..) {
+                scope.spawn(move |scope| self.populate(scope, &mut vec![sibling], state));
+            }
+            let traversal = Traversal {
+                kind: WalkKind::Worker,
+                pending: jobs,
+            };
+            match link_entries(&from, &to, state, self.options, traversal) {
+                Ok(next) if next.mode != state.mode => {
+                    let _ = self.fallback.set(next);
+                    state = next;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    let _ = self.error.set(err);
+                    return;
+                }
+            }
+        }
+    }
 }
 
 fn warn_copy_fallback(link: &str) {
@@ -550,14 +758,12 @@ where
 
 /// Try to clone a directory, handling `merge_directories` option.
 #[cfg(target_os = "macos")]
-fn try_clone_dir_recursive<F>(
+fn try_clone_dir_recursive(
     src: &Path,
     dst: &Path,
-    options: &LinkOptions<'_, F>,
-) -> Result<(), LinkError>
-where
-    F: Fn(&Path) -> bool,
-{
+    on_existing_directory: OnExistingDirectory,
+    deferred_directory: Option<&OsStr>,
+) -> Result<(), LinkError> {
     match reflink_copy::reflink(src, dst) {
         Ok(()) => {
             debug!(
@@ -569,10 +775,10 @@ where
         }
         Err(err)
             if err.kind() == io::ErrorKind::AlreadyExists
-                && options.on_existing_directory == OnExistingDirectory::Merge =>
+                && on_existing_directory == OnExistingDirectory::Merge =>
         {
             // Directory exists, need to merge recursively
-            clone_dir_merge(src, dst, options)
+            clone_dir_merge(src, dst, deferred_directory)
         }
         Err(err) => Err(LinkError::Reflink {
             from: src.to_path_buf(),
@@ -584,34 +790,25 @@ where
 
 /// Clone a directory by merging into an existing destination.
 #[cfg(target_os = "macos")]
-fn clone_dir_merge<F>(
+fn clone_dir_merge(
     src: &Path,
     dst: &Path,
-    _options: &LinkOptions<'_, F>,
-) -> Result<(), LinkError>
-where
-    F: Fn(&Path) -> bool,
-{
+    deferred_directory: Option<&OsStr>,
+) -> Result<(), LinkError> {
+    let mut skipped = false;
     for entry in fs_err::read_dir(src)? {
         let entry = entry?;
+        let name = entry.file_name();
+        let is_dir = entry.file_type()?.is_dir();
+        if is_dir && deferred_directory == Some(name.as_os_str()) {
+            skipped = true;
+            continue;
+        }
         let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
+        let dst_path = dst.join(&name);
 
-        if entry.file_type()?.is_dir() {
-            // Try to clone the directory directly first; if it already exists, merge recursively
-            match reflink_copy::reflink(&src_path, &dst_path) {
-                Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    clone_dir_merge(&src_path, &dst_path, _options)?;
-                }
-                Err(err) => {
-                    return Err(LinkError::Reflink {
-                        from: src_path,
-                        to: dst_path,
-                        err,
-                    });
-                }
-            }
+        if is_dir {
+            try_clone_dir_recursive(&src_path, &dst_path, OnExistingDirectory::Merge, None)?;
         } else {
             // Try to clone the file
             match reflink_copy::reflink(&src_path, &dst_path) {
@@ -636,6 +833,16 @@ where
             }
         }
     }
+    if let Some(name) = deferred_directory
+        && skipped
+    {
+        try_clone_dir_recursive(
+            &src.join(name),
+            &dst.join(name),
+            OnExistingDirectory::Merge,
+            None,
+        )?;
+    }
     Ok(())
 }
 
@@ -657,40 +864,29 @@ where
         return Ok(state);
     }
 
-    match state.attempt {
-        LinkAttempt::Initial => {
-            if let Err(err) = try_hardlink_file(path, target) {
-                if err.kind() == io::ErrorKind::AlreadyExists
-                    && options.on_existing_directory == OnExistingDirectory::Merge
-                {
-                    atomic_hardlink_overwrite(path, target, state)
-                } else {
-                    debug!(
-                        "Failed to hard link `{}` to `{}`: {}; falling back to copy",
-                        path.display(),
-                        target.display(),
-                        err
-                    );
-                    warn_copy_fallback("hardlink");
-                    link_file(path, target, state.next_mode(), options)
-                }
-            } else {
-                Ok(state.mode_working())
-            }
+    match try_hardlink_file(path, target) {
+        Ok(()) => Ok(state.mode_working()),
+        Err(err)
+            if err.kind() == io::ErrorKind::AlreadyExists
+                && options.on_existing_directory == OnExistingDirectory::Merge =>
+        {
+            atomic_hardlink_overwrite(path, target, state)
         }
-        LinkAttempt::Subsequent => {
-            if let Err(err) = try_hardlink_file(path, target) {
-                if err.kind() == io::ErrorKind::AlreadyExists
-                    && options.on_existing_directory == OnExistingDirectory::Merge
-                {
-                    atomic_hardlink_overwrite(path, target, state)
-                } else {
-                    Err(LinkError::Io(err))
-                }
-            } else {
-                Ok(state)
-            }
+        // A package symlink can put the package and its metadata on different filesystems.
+        Err(err)
+            if state.attempt == LinkAttempt::Initial
+                || err.kind() == io::ErrorKind::CrossesDevices =>
+        {
+            debug!(
+                "Failed to hard link `{}` to `{}`: {}, falling back to copy",
+                path.display(),
+                target.display(),
+                err
+            );
+            warn_copy_fallback("hardlink");
+            link_file(path, target, state.next_mode(), options)
         }
+        Err(err) => Err(LinkError::Io(err)),
     }
 }
 
