@@ -1494,14 +1494,24 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             CandidateDist::Compatible(dist) => dist,
             CandidateDist::Incompatible {
                 incompatible_dist: incompatibility,
-                prioritized_dist: _,
+                prioritized_dist,
             } => {
+                // A yanked version that also requires an incompatible Python version could not be
+                // used even if it were not yanked, so report the Python requirement instead. This
+                // avoids implying that the yanked version would otherwise be installable.
+                let incompatibility = Self::yanked_requires_python_incompatibility(
+                    incompatibility,
+                    prioritized_dist,
+                    python_requirement,
+                )
+                // TODO(charlie): We can avoid this clone; the candidate is dropped here and
+                // owns the incompatibility.
+                .unwrap_or_else(|| incompatibility.clone());
+
                 // If the version is incompatible because no distributions are compatible, exit early.
                 return Ok(Some(ResolverVersion::Unavailable(
                     candidate.version().clone(),
-                    // TODO(charlie): We can avoid this clone; the candidate is dropped here and
-                    // owns the incompatibility.
-                    UnavailableVersion::IncompatibleDist(incompatibility.clone()),
+                    UnavailableVersion::IncompatibleDist(incompatibility),
                 )));
             }
         };
@@ -1962,6 +1972,49 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             None
         };
         pins.insert(candidate, dist, variants_json, request)
+    }
+
+    /// If a distribution is incompatible because it was yanked, but every one of its files also
+    /// declares a `Requires-Python` that the target Python version does not satisfy, return the
+    /// `Requires-Python` incompatibility instead.
+    ///
+    /// The yank is only worth reporting when it is what prevents the version from being used.
+    fn yanked_requires_python_incompatibility(
+        incompatibility: &IncompatibleDist,
+        prioritized: &PrioritizedDist,
+        python_requirement: &PythonRequirement,
+    ) -> Option<IncompatibleDist> {
+        if !matches!(
+            incompatibility,
+            IncompatibleDist::Source(IncompatibleSource::Yanked(_))
+                | IncompatibleDist::Wheel(IncompatibleWheel::Yanked(_))
+        ) {
+            return None;
+        }
+
+        let mut requires_python = None;
+        for file in prioritized.files() {
+            let specifiers = file.requires_python.as_deref()?;
+            if python_requirement.target().is_contained_by(specifiers) {
+                return None;
+            }
+            requires_python.get_or_insert(specifiers);
+        }
+        let requires_python = requires_python?.clone();
+
+        let kind = if python_requirement.installed() == python_requirement.target() {
+            PythonRequirementKind::Installed
+        } else {
+            PythonRequirementKind::Target
+        };
+        Some(match incompatibility {
+            IncompatibleDist::Wheel(_) => {
+                IncompatibleDist::Wheel(IncompatibleWheel::RequiresPython(requires_python, kind))
+            }
+            _ => {
+                IncompatibleDist::Source(IncompatibleSource::RequiresPython(requires_python, kind))
+            }
+        })
     }
 
     /// Check if the distribution is incompatible with the Python requirement, and if so, return
