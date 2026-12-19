@@ -2,16 +2,6 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::{Error, validate_archive_member_name};
 
-/// Resource forks and alternate streams can modify earlier entries. A literal
-/// DOS short name also affects which aliases the filesystem assigns later.
-pub(crate) fn requires_ordered_writes(name: &str) -> bool {
-    name.contains([':', '~'])
-        || (name.contains("..")
-            && name
-                .split(['/', '\\'])
-                .any(|component| component.eq_ignore_ascii_case("..namedfork")))
-}
-
 /// A normalized, relative path that is safe to extract from an archive.
 #[derive(Debug, Clone, Eq, Hash, PartialEq)]
 pub(crate) struct SanitizedArchivePath(PathBuf);
@@ -59,6 +49,28 @@ impl SanitizedArchivePath {
         }
 
         Ok(Some(Self(path)))
+    }
+
+    /// Resource forks and alternate streams can modify another entry.
+    /// On volumes with DOS short names, a literal 8.3 alias can affect which
+    /// name is assigned to a later entry, even on a Unix host.
+    pub(crate) fn requires_ordered_writes(&self) -> bool {
+        let path = self.0.to_string_lossy();
+        if path.contains(':') {
+            return true;
+        }
+        if !path.contains('~') && !path.contains("..") {
+            return false;
+        }
+        self.0.iter().any(|component| {
+            let name = component.to_string_lossy();
+            let dos_name = name.trim_end_matches([' ', '.']);
+            let (stem, extension) = dos_name.split_once('.').unwrap_or((dos_name, ""));
+            name.eq_ignore_ascii_case("..namedfork")
+                || (stem.contains('~')
+                    && stem.chars().count() <= 8
+                    && extension.chars().count() <= 3)
+        })
     }
 
     /// Return the normalized path.

@@ -43,6 +43,7 @@ pub(super) fn unzip(reader: impl AsyncRead + Unpin, target: &Path) -> Result<Unz
             target,
             failure: &failure,
             current: &mut partial,
+            spare: Batch::default(),
             pending: None,
         };
         block_on(Box::pin(async {
@@ -95,6 +96,8 @@ pub(super) struct Writes<'a, 'scope> {
     target: &'scope Path,
     failure: &'scope tokio::sync::mpsc::Sender<Error>,
     current: &'a mut Batch,
+    /// The second buffer when neither batch is in flight.
+    spare: Batch,
     pending: Option<Receiver<Batch>>,
 }
 
@@ -157,7 +160,7 @@ impl Writes<'_, '_> {
     }
 
     fn submit(&mut self) -> Result<(), Error> {
-        let batch = std::mem::take(self.current);
+        let batch = std::mem::replace(self.current, std::mem::take(&mut self.spare));
         let target = self.target;
         let failure = self.failure;
         let (sender, receiver) = mpsc::channel();
@@ -183,7 +186,7 @@ impl Writes<'_, '_> {
             *self.current = std::mem::take(self.current).write(self.target)?;
         }
         if let Some(receiver) = self.pending.take() {
-            *self.current = wait(&receiver)?;
+            self.spare = std::mem::replace(self.current, wait(&receiver)?);
         }
         Ok(())
     }

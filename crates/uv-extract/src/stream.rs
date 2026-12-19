@@ -237,7 +237,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
         };
         // Drain earlier writes before handling paths that can alias other entries.
         if writes.is_some()
-            && crate::archive_path::requires_ordered_writes(path)
+            && relpath.requires_ordered_writes()
             && let Some(mut writes) = writes.take()
         {
             writes.flush()?;
