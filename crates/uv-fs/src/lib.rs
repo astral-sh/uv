@@ -26,6 +26,8 @@ use windows::Win32::Foundation::HANDLE;
 #[cfg(windows)]
 use windows::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
 
+#[cfg(windows)]
+use crate::copy_windows::copy_to_tempfile;
 pub use crate::locked_file::*;
 pub use crate::named_temp_file::{
     NamedTempFile, PersistError, tempfile_in, tempfile_in_with_permissions,
@@ -35,6 +37,8 @@ pub use crate::read::ValidatedReader;
 pub use crate::space::{PhysicalSpaceError, physical_space, supports_fine_grained_accounting};
 
 pub mod cachedir;
+#[cfg(windows)]
+mod copy_windows;
 #[cfg(target_os = "macos")]
 mod hardlink_macos;
 pub mod link;
@@ -590,13 +594,40 @@ pub fn write_atomic_sync(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> std:
 
 /// Copy `from` to `to` atomically using a temporary file and atomic rename.
 pub fn copy_atomic_sync(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io::Result<()> {
-    let from = from.as_ref();
-    let to = to.as_ref();
+    copy_atomic_sync_inner(
+        from.as_ref(),
+        to.as_ref(),
+        #[cfg(windows)]
+        None,
+    )
+}
+
+fn copy_atomic_sync_inner(
+    from: &Path,
+    to: &Path,
+    #[cfg(windows)] size_hint: Option<u64>,
+) -> io::Result<()> {
     let parent = to.parent().expect("Write path must have a parent");
 
-    // On Linux, `io::copy` can use `copy_file_range` without reopening the temporary file.
-    #[cfg(target_os = "linux")]
-    let temp_file = copy_to_tempfile(from, parent).map_err(|source| {
+    // The final MoveFileExW takes a NUL-terminated path.
+    #[cfg(windows)]
+    if from.as_os_str().as_encoded_bytes().contains(&0)
+        || to.as_os_str().as_encoded_bytes().contains(&0)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "NUL in file path",
+        ));
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    let temp_file = copy_to_tempfile(
+        from,
+        parent,
+        #[cfg(windows)]
+        size_hint,
+    )
+    .map_err(|source| {
         #[derive(Debug, thiserror::Error)]
         #[error("failed to copy file from {} to {}", from.display(), to.display())]
         struct CopyError {
@@ -615,8 +646,8 @@ pub fn copy_atomic_sync(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io
         )
     })?;
 
-    // Keep `fs::copy` for native operations like `fcopyfile` on macOS and `CopyFileEx` on Windows.
-    #[cfg(not(target_os = "linux"))]
+    // Keep `fs::copy` for native operations like `fcopyfile` on macOS.
+    #[cfg(not(any(target_os = "linux", windows)))]
     let temp_file = {
         let temp_file = tempfile_in(parent)?;
         fs_err::copy(from, &temp_file)?;
@@ -1162,6 +1193,20 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+
+    #[test]
+    fn copy_atomic_sync_missing_source_keeps_destination() -> io::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let source = tempdir.path().join("missing");
+        let destination = tempdir.path().join("destination");
+        fs_err::write(&destination, "original")?;
+
+        let error = copy_atomic_sync(&source, &destination).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(fs_err::read_to_string(&destination)?, "original");
+        assert_eq!(fs_err::read_dir(tempdir.path())?.count(), 1);
+        Ok(())
+    }
 
     #[cfg(all(unix, feature = "tokio"))]
     #[tokio::test]

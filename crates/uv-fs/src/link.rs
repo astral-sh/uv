@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use rustc_hash::FxHashMap;
 use tracing::debug;
 use uv_warnings::warn_user_once;
-use walkdir::WalkDir;
+use walkdir::{DirEntry, WalkDir};
 
 /// The method to use when linking.
 ///
@@ -381,7 +381,7 @@ where
             continue;
         }
 
-        state = link_file(path, &target, state, options)?;
+        state = link_file(&entry, &target, state, options)?;
     }
 
     Ok(state.mode)
@@ -401,7 +401,7 @@ fn warn_copy_fallback(link: &str) {
 /// transitions to [`LinkState::next_mode`] and re-dispatches through this function so the
 /// fallback chain is followed automatically.
 fn link_file<F>(
-    path: &Path,
+    entry: &DirEntry,
     target: &Path,
     state: LinkState,
     options: &LinkOptions<'_, F>,
@@ -410,11 +410,11 @@ where
     F: Fn(&Path) -> bool,
 {
     match state.mode {
-        LinkMode::Clone => reflink_file_with_fallback(path, target, state, options),
-        LinkMode::Hardlink => hardlink_file_with_fallback(path, target, state, options),
-        LinkMode::Symlink => symlink_file_with_fallback(path, target, state, options),
+        LinkMode::Clone => reflink_file_with_fallback(entry, target, state, options),
+        LinkMode::Hardlink => hardlink_file_with_fallback(entry, target, state, options),
+        LinkMode::Symlink => symlink_file_with_fallback(entry, target, state, options),
         LinkMode::Copy => {
-            copy_file(path, target, options)?;
+            copy_file(entry, target, options)?;
             Ok(state)
         }
     }
@@ -471,7 +471,7 @@ fn reflink_with_permissions(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Attempt to reflink a single file, falling back via [`link_file`] on failure.
 fn reflink_file_with_fallback<F>(
-    path: &Path,
+    entry: &DirEntry,
     target: &Path,
     state: LinkState,
     options: &LinkOptions<'_, F>,
@@ -479,6 +479,7 @@ fn reflink_file_with_fallback<F>(
 where
     F: Fn(&Path) -> bool,
 {
+    let path = entry.path();
     match state.attempt {
         LinkAttempt::Initial => match reflink_with_permissions(path, target) {
             Ok(()) => Ok(state.mode_working()),
@@ -495,7 +496,7 @@ where
                             "Failed to reflink `{}` to temp location, falling back",
                             path.display()
                         );
-                        link_file(path, target, state.next_mode(), options)
+                        link_file(entry, target, state.next_mode(), options)
                     }
                 } else {
                     Err(LinkError::Reflink {
@@ -512,7 +513,7 @@ where
                     target.display(),
                     err
                 );
-                link_file(path, target, state.next_mode(), options)
+                link_file(entry, target, state.next_mode(), options)
             }
         },
         LinkAttempt::Subsequent => match reflink_with_permissions(path, target) {
@@ -644,7 +645,7 @@ where
 /// Files matching the [`LinkOptions::needs_mutable_copy`] predicate are always copied
 /// to avoid mutating the source through a hard link.
 fn hardlink_file_with_fallback<F>(
-    path: &Path,
+    entry: &DirEntry,
     target: &Path,
     state: LinkState,
     options: &LinkOptions<'_, F>,
@@ -652,8 +653,9 @@ fn hardlink_file_with_fallback<F>(
 where
     F: Fn(&Path) -> bool,
 {
+    let path = entry.path();
     if (options.needs_mutable_copy)(path) {
-        copy_file(path, target, options)?;
+        copy_file(entry, target, options)?;
         return Ok(state);
     }
 
@@ -663,7 +665,7 @@ where
                 if err.kind() == io::ErrorKind::AlreadyExists
                     && options.on_existing_directory == OnExistingDirectory::Merge
                 {
-                    atomic_hardlink_overwrite(path, target, state)
+                    atomic_hardlink_overwrite(entry, target, state)
                 } else {
                     debug!(
                         "Failed to hard link `{}` to `{}`: {}; falling back to copy",
@@ -672,7 +674,7 @@ where
                         err
                     );
                     warn_copy_fallback("hardlink");
-                    link_file(path, target, state.next_mode(), options)
+                    link_file(entry, target, state.next_mode(), options)
                 }
             } else {
                 Ok(state.mode_working())
@@ -683,7 +685,7 @@ where
                 if err.kind() == io::ErrorKind::AlreadyExists
                     && options.on_existing_directory == OnExistingDirectory::Merge
                 {
-                    atomic_hardlink_overwrite(path, target, state)
+                    atomic_hardlink_overwrite(entry, target, state)
                 } else {
                     Err(LinkError::Io(err))
                 }
@@ -699,7 +701,7 @@ where
 /// Files matching the [`LinkOptions::needs_mutable_copy`] predicate are always copied
 /// to avoid mutating the source through a symlink.
 fn symlink_file_with_fallback<F>(
-    path: &Path,
+    entry: &DirEntry,
     target: &Path,
     state: LinkState,
     options: &LinkOptions<'_, F>,
@@ -707,8 +709,9 @@ fn symlink_file_with_fallback<F>(
 where
     F: Fn(&Path) -> bool,
 {
+    let path = entry.path();
     if (options.needs_mutable_copy)(path) {
-        copy_file(path, target, options)?;
+        copy_file(entry, target, options)?;
         return Ok(state);
     }
 
@@ -718,7 +721,7 @@ where
                 if err.kind() == io::ErrorKind::AlreadyExists
                     && options.on_existing_directory == OnExistingDirectory::Merge
                 {
-                    atomic_symlink_overwrite(path, target, state)
+                    atomic_symlink_overwrite(entry, target, state)
                 } else {
                     debug!(
                         "Failed to symlink `{}` to `{}`: {}; falling back to copy",
@@ -727,7 +730,7 @@ where
                         err
                     );
                     warn_copy_fallback("symlink");
-                    link_file(path, target, state.next_mode(), options)
+                    link_file(entry, target, state.next_mode(), options)
                 }
             } else {
                 Ok(state.mode_working())
@@ -738,7 +741,7 @@ where
                 if err.kind() == io::ErrorKind::AlreadyExists
                     && options.on_existing_directory == OnExistingDirectory::Merge
                 {
-                    atomic_symlink_overwrite(path, target, state)
+                    atomic_symlink_overwrite(entry, target, state)
                 } else {
                     Err(LinkError::Symlink {
                         from: path.to_path_buf(),
@@ -754,16 +757,20 @@ where
 }
 
 /// Replace the destination atomically when merging, since it may link to a shared file.
-fn copy_file<F>(path: &Path, target: &Path, options: &LinkOptions<'_, F>) -> Result<(), LinkError>
+fn copy_file<F>(
+    entry: &DirEntry,
+    target: &Path,
+    options: &LinkOptions<'_, F>,
+) -> Result<(), LinkError>
 where
     F: Fn(&Path) -> bool,
 {
     if options.on_existing_directory == OnExistingDirectory::Merge {
-        return atomic_copy_overwrite(path, target);
+        return atomic_copy_overwrite(entry, target);
     }
 
     options
-        .copy_file(path, target)
+        .copy_file(entry.path(), target)
         .map_err(|err| LinkError::Copy {
             to: target.to_path_buf(),
             err,
@@ -823,10 +830,11 @@ fn try_hardlink_atomic_with(
 
 /// Atomically overwrite an existing file with a hard link.
 fn atomic_hardlink_overwrite(
-    src: &Path,
+    entry: &DirEntry,
     dst: &Path,
     state: LinkState,
 ) -> Result<LinkState, LinkError> {
+    let src = entry.path();
     if try_hardlink_atomic_with(dst, |path| try_hardlink_file(src, path))? {
         Ok(state.mode_working())
     } else {
@@ -836,14 +844,23 @@ fn atomic_hardlink_overwrite(
         );
         warn_copy_fallback("hardlink");
         let state = state.next_mode();
-        atomic_copy_overwrite(src, dst)?;
+        atomic_copy_overwrite(entry, dst)?;
         Ok(state)
     }
 }
 
 /// Atomically overwrite an existing file with a copy.
-fn atomic_copy_overwrite(src: &Path, dst: &Path) -> Result<(), LinkError> {
-    crate::copy_atomic_sync(src, dst).map_err(|err| LinkError::Copy {
+fn atomic_copy_overwrite(entry: &DirEntry, dst: &Path) -> Result<(), LinkError> {
+    // WalkDir caches metadata during directory enumeration on Windows.
+    #[cfg(windows)]
+    let size_hint = entry.metadata().ok().map(|metadata| metadata.len());
+    crate::copy_atomic_sync_inner(
+        entry.path(),
+        dst,
+        #[cfg(windows)]
+        size_hint,
+    )
+    .map_err(|err| LinkError::Copy {
         to: dst.to_path_buf(),
         err,
     })
@@ -851,10 +868,11 @@ fn atomic_copy_overwrite(src: &Path, dst: &Path) -> Result<(), LinkError> {
 
 /// Atomically overwrite an existing file with a symlink.
 fn atomic_symlink_overwrite(
-    src: &Path,
+    entry: &DirEntry,
     dst: &Path,
     state: LinkState,
 ) -> Result<LinkState, LinkError> {
+    let src = entry.path();
     // TODO(zanieb): Consider propagating an error instead of panicking if `dst` has no parent.
     if let Ok(temp_file) = tempfile::Builder::new().make_in(
         dst.parent().expect("Link path must have a parent"),
@@ -875,7 +893,7 @@ fn atomic_symlink_overwrite(
         );
         warn_copy_fallback("symlink");
         let state = state.next_mode();
-        atomic_copy_overwrite(src, dst)?;
+        atomic_copy_overwrite(entry, dst)?;
         Ok(state)
     }
 }
