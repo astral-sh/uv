@@ -598,7 +598,7 @@ pub fn copy_atomic_sync(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io
     let to = to.as_ref();
     let parent = to.parent().expect("Write path must have a parent");
 
-    // Both CopyFileExW and the final MoveFileExW take NUL-terminated paths.
+    // The final MoveFileExW takes a NUL-terminated path.
     #[cfg(windows)]
     if from.as_os_str().as_encoded_bytes().contains(&0)
         || to.as_os_str().as_encoded_bytes().contains(&0)

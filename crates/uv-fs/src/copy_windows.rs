@@ -1,77 +1,155 @@
+use std::fs::Metadata;
 use std::io;
+use std::os::windows::fs::MetadataExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
-use windows::Win32::Foundation::WIN32_ERROR;
-use windows::Win32::Storage::FileSystem::{
-    COPY_FILE_COPY_SYMLINK, COPY_FILE_FAIL_IF_EXISTS, CopyFileExW, FILE_ATTRIBUTE_REPARSE_POINT,
-    GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
+use fs_err::os::windows::fs::OpenOptionsExt;
+use windows::Wdk::Storage::FileSystem::{
+    FILE_EA_INFORMATION, FileEaInformation, NtQueryInformationFile,
 };
-use windows::core::HSTRING;
+use windows::Win32::Foundation::{HANDLE, STATUS_SUCCESS};
+use windows::Win32::Security::{
+    ATTRIBUTE_SECURITY_INFORMATION, GetKernelObjectSecurity, PSECURITY_DESCRIPTOR,
+    SECURITY_DESCRIPTOR_RELATIVE,
+};
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_TEMPORARY, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STREAM_INFO, FileStreamInfo,
+    GetFileInformationByHandleEx,
+};
+use windows::Win32::System::IO::IO_STATUS_BLOCK;
 
-use crate::{TempPath, tempfile_in, verbatim_path};
+use crate::{TempPath, verbatim_path};
 
-/// Let Windows create the temporary file as part of the copy, including any NTFS streams.
 pub(super) fn copy_to_tempfile(from: &Path, parent: &Path) -> io::Result<TempPath> {
-    let source = HSTRING::from(verbatim_path(from).as_ref());
-    let copy = tempfile::Builder::new().make_in(verbatim_path(parent), |path| {
-        let name = HSTRING::from(path);
-        copy_new(&source, &name)?;
-        Ok(name)
-    });
-
-    // COPY_FILE_COPY_SYMLINK also affects the source. If Windows copied a link or denied
-    // permission to create one, follow the source link by copying into a file we own.
-    match copy {
-        Ok(file) => {
-            let (name, path) = file.into_parts();
-            // SAFETY: The HSTRING owns a NUL-terminated name for the duration of the call.
-            #[expect(unsafe_code)]
-            let attributes = unsafe { GetFileAttributesW(&name) };
-            if attributes == INVALID_FILE_ATTRIBUTES {
-                return Err(io::Error::last_os_error());
-            }
-            if attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
-                return Ok(path);
-            }
-        }
-        Err(error) if !from.is_symlink() => return Err(error),
-        Err(_) => {}
-    }
-
-    let file = tempfile_in(parent)?;
-    fs_err::copy(from, &file)?;
-    Ok(file.into_temp_path())
+    let (file, path) = tempfile::Builder::new()
+        .make_in(verbatim_path(parent), create_new)?
+        .into_parts();
+    let result = copy_into(from, &file);
+    // Close the handle before the path guard tries to remove a failed copy.
+    drop(file);
+    result?;
+    Ok(path)
 }
 
-fn copy_new(from: &HSTRING, to: &HSTRING) -> io::Result<()> {
-    // FAIL_IF_EXISTS alone follows a dangling symlink at the candidate name.
-    // SAFETY: Both strings are NUL-terminated and live through the synchronous call.
+fn create_new(path: &Path) -> io::Result<fs_err::File> {
+    // CopyFileExW can succeed on a dangling symlink even with COPY_FILE_FAIL_IF_EXISTS.
+    // Reserve the name exclusively and deny deletion while the native fallback reopens it.
+    fs_err::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+        .attributes(FILE_ATTRIBUTE_TEMPORARY.0)
+        .open(path)
+}
+
+fn copy_into(from: &Path, file: &fs_err::File) -> io::Result<()> {
+    let source = fs_err::File::open(from)?;
+    let metadata = source.metadata()?;
+
+    if can_copy_data(&source, &metadata) {
+        io::copy(&mut source.file(), &mut file.file())?;
+        // CopyFileExW preserves the modification time, but leaves creation and
+        // access times to the new file.
+        file.set_modified(metadata.modified()?)?;
+    } else {
+        drop(source);
+        fs_err::copy(from, file.path())?;
+    }
+
+    Ok(())
+}
+
+/// Only bypass `CopyFileExW` when the unnamed data stream and modification time suffice.
+/// Any unsupported query or larger result requires the native copy.
+fn can_copy_data(source: &fs_err::File, metadata: &Metadata) -> bool {
+    // TempPath::persist resets the file attributes to FILE_ATTRIBUTE_NORMAL.
+    let ordinary = FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_READONLY;
+    if !metadata.is_file() || metadata.file_attributes() & !ordinary.0 != 0 {
+        return false;
+    }
+
+    let handle = HANDLE(source.as_raw_handle());
+    // Leave room for the variable-length stream name, aligned as FILE_STREAM_INFO.
+    let mut streams = [FILE_STREAM_INFO::default(); 2];
+    let mut ea = FILE_EA_INFORMATION::default();
+    let mut status = IO_STATUS_BLOCK::default();
+    let mut security = SECURITY_DESCRIPTOR_RELATIVE::default();
+    let mut needed = 0;
+    // SAFETY: The source owns a synchronous handle throughout these calls. Each
+    // output buffer is aligned for its information class and passed with its size.
     #[expect(unsafe_code)]
     unsafe {
-        CopyFileExW(
-            from,
-            to,
-            None,
-            None,
-            None,
-            COPY_FILE_FAIL_IF_EXISTS | COPY_FILE_COPY_SYMLINK,
-        )
+        GetFileInformationByHandleEx(
+            handle,
+            FileStreamInfo,
+            streams.as_mut_ptr().cast(),
+            u32::try_from(size_of_val(&streams)).expect("buffer size fits in u32"),
+        ).is_ok()
+            && streams[0].NextEntryOffset == 0
+            // The unnamed stream is "::$DATA" in UTF-16. Named streams are longer.
+            && streams[0].StreamNameLength == 14
+            && NtQueryInformationFile(
+                handle,
+                &raw mut status,
+                (&raw mut ea).cast(),
+                u32::try_from(size_of_val(&ea)).expect("buffer size fits in u32"),
+                FileEaInformation,
+            ) == STATUS_SUCCESS
+            && ea.EaSize == 0
+            // A resource attribute would require a SACL after the descriptor.
+            && GetKernelObjectSecurity(
+                handle,
+                ATTRIBUTE_SECURITY_INFORMATION.0,
+                Some(PSECURITY_DESCRIPTOR((&raw mut security).cast())),
+                u32::try_from(size_of_val(&security)).expect("buffer size fits in u32"),
+                &raw mut needed,
+            ).is_ok()
+            && security.Sacl == 0
     }
-    .map_err(|error| {
-        // Convert the HRESULT to a Win32 code so tempfile can retry name collisions.
-        match WIN32_ERROR::from_error(&error) {
-            Some(code) => io::Error::from_raw_os_error(code.0.cast_signed()),
-            None => io::Error::other(error),
-        }
-    })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, SystemTime};
+
     use windows::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
 
     use super::*;
     use crate::copy_atomic_sync;
+
+    #[test]
+    fn copy_atomic_sync_normalizes_source_paths() -> io::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let dir = dunce::simplified(tempdir.path());
+        let destination = dir.join("destination");
+        fs_err::write(dir.join("source"), "contents")?;
+
+        // Win32 strips trailing dots and spaces unless the caller opted into a verbatim path.
+        copy_atomic_sync(dir.join("source."), &destination)?;
+        assert_eq!(fs_err::read_to_string(&destination)?, "contents");
+        copy_atomic_sync(dir.join("source "), &destination)?;
+        assert_eq!(fs_err::read_to_string(&destination)?, "contents");
+        Ok(())
+    }
+
+    #[test]
+    fn copy_atomic_sync_preserves_modified_time() -> io::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let source = tempdir.path().join("source");
+        let destination = tempdir.path().join("destination");
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        fs_err::write(&source, "contents")?;
+        fs_err::OpenOptions::new()
+            .write(true)
+            .open(&source)?
+            .set_modified(modified)?;
+
+        copy_atomic_sync(&source, &destination)?;
+        assert_eq!(fs_err::metadata(&destination)?.modified()?, modified);
+        Ok(())
+    }
 
     #[test]
     fn copy_atomic_sync_rejects_embedded_nul() -> io::Result<()> {
@@ -82,6 +160,11 @@ mod tests {
         fs_err::write(&destination, "original")?;
 
         let error =
+            copy_atomic_sync(tempdir.path().join("source\0suffix"), &destination).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs_err::read_to_string(&destination)?, "original");
+
+        let error =
             copy_atomic_sync(&source, tempdir.path().join("destination\0suffix")).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(fs_err::read_to_string(&destination)?, "original");
@@ -89,18 +172,12 @@ mod tests {
     }
 
     #[test]
-    fn copy_new_rejects_existing_file() -> io::Result<()> {
+    fn create_new_rejects_existing_file() -> io::Result<()> {
         let tempdir = tempfile::tempdir()?;
-        let source = tempdir.path().join("source");
         let candidate = tempdir.path().join("candidate");
-        fs_err::write(&source, "contents")?;
         fs_err::write(&candidate, "original")?;
 
-        let error = copy_new(
-            &HSTRING::from(source.as_path()),
-            &HSTRING::from(candidate.as_path()),
-        )
-        .unwrap_err();
+        let error = create_new(&candidate).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs_err::read_to_string(&candidate)?, "original");
         Ok(())
@@ -124,11 +201,7 @@ mod tests {
             return Err(error);
         }
 
-        copy_new(
-            &HSTRING::from(file.as_path()),
-            &HSTRING::from(link.as_path()),
-        )
-        .expect_err("A dangling symlink occupies the candidate path");
+        create_new(&link).expect_err("A dangling symlink occupies the candidate path");
         assert!(link.is_symlink());
         assert!(!target.try_exists()?);
 
