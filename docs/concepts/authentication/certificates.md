@@ -73,6 +73,12 @@ When using the system store, uv relies on
 Windows, it delegates certificate verification to the operating system. On Linux, it loads the
 system roots and verifies certificates with `webpki`.
 
+!!! note
+
+    `--tls-ca-store` applies to uv's HTTP client. When uv runs `git fetch` over HTTPS, Git uses
+    its own certificate settings, such as `http.sslCAInfo`. Cloud credential providers may use
+    a separate HTTP client with its own trusted roots to request access tokens.
+
 ## Custom certificates
 
 To use custom CA certificates, set the
