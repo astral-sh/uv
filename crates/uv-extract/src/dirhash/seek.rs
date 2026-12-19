@@ -73,8 +73,12 @@ fn unzip_inner(
         CloneableSeekableReader::new(reader),
     )))?;
     let skip_validation = insecure_no_validate();
-    let can_link = hash_contents && validate_output_paths(archive.file().entries())?;
-    let lookup = lookup.filter(|_| can_link && !skip_validation);
+    let can_link = hash_contents
+        && validate_output_paths(
+            archive.file().entries(),
+            lookup.is_some() && !skip_validation,
+        )?;
+    let lookup = lookup.filter(|_| can_link);
     let directories = Mutex::new(FxHashSet::default());
     // Initialize the threadpool with the user settings.
     initialize_rayon_once();
@@ -137,14 +141,13 @@ fn unzip_inner(
 ///
 /// Duplicate paths can otherwise race to determine which contents are persisted or hashed.
 /// Return whether the paths are safe for hardlinking.
-fn validate_output_paths(entries: &[StoredZipEntry]) -> Result<bool, Error> {
-    let mut can_link = true;
+fn validate_output_paths(entries: &[StoredZipEntry], mut can_link: bool) -> Result<bool, Error> {
     let mut paths = FxHashSet::default();
     for (file_number, entry) in entries.iter().enumerate() {
         let file_name = entry_file_name(entry, file_number)?;
         // NTFS streams can also be enabled on Unix mounts. Keep extraction
         // private on every platform if an entry could address a shared fork.
-        if crate::archive_path::may_name_stream(file_name) {
+        if can_link && crate::archive_path::may_name_stream(file_name) {
             can_link = false;
         }
         let Ok(Some(path)) = SanitizedArchivePath::from_archive_member(file_name) else {
