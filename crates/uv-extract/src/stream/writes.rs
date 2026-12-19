@@ -57,8 +57,8 @@ fn supports_batching(path: &Path) -> bool {
 
 #[cfg(target_os = "macos")]
 fn supports_batching(path: &Path) -> bool {
-    nix::sys::statfs::statfs(path)
-        .is_ok_and(|fs| matches!(fs.filesystem_type_name(), "apfs" | "hfs"))
+    // HFS+ can resolve aliases by catalog ID, which depends on creation order.
+    nix::sys::statfs::statfs(path).is_ok_and(|fs| fs.filesystem_type_name() == "apfs")
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]

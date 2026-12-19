@@ -61,29 +61,35 @@ async fn stalled_error(
 
 #[tokio::test]
 async fn write_error_interrupts_a_stalled_stream() -> anyhow::Result<()> {
-    let mut zip = archive().await?;
-    let entry = ZipEntryBuilder::new("conflict".into(), Compression::Deflate);
-    let bytes = vec![0; MAX_FILE_SIZE];
-    zip.write_entry_whole(entry, &bytes).await?;
-    // Fill the batch without sending the central directory.
-    for i in 1..BATCH_SIZE / MAX_FILE_SIZE {
-        let entry = ZipEntryBuilder::new(format!("filler{i}").into(), Compression::Deflate);
+    // Either the byte limit or the file count must submit the batch.
+    for (size, count) in [
+        (MAX_FILE_SIZE, BATCH_SIZE / MAX_FILE_SIZE),
+        (0, super::MAX_FILES),
+    ] {
+        let mut zip = archive().await?;
+        let entry = ZipEntryBuilder::new("conflict".into(), Compression::Deflate);
+        let bytes = vec![0; size];
         zip.write_entry_whole(entry, &bytes).await?;
+        // Fill the batch without sending the central directory.
+        for i in 1..count {
+            let entry = ZipEntryBuilder::new(format!("filler{i}").into(), Compression::Deflate);
+            zip.write_entry_whole(entry, &bytes).await?;
+        }
+        let target = tempfile::tempdir()?;
+        fs_err::write(target.path().join("conflict"), b"original")?;
+
+        // The reader occupies the only worker, so the single full batch cannot
+        // run until after the next header has failed and the scope joins.
+        let bytes = zip.inner_mut().as_slice();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
+        let incomplete = tempfile::tempdir()?;
+        fs_err::write(incomplete.path().join("conflict"), b"original")?;
+        let err = pool.install(|| unzip(bytes.chain(&b"PK\x03\x04"[..]), incomplete.path()).err());
+        assert_matches!(err, Some(Error::DuplicateOutputPath { path }) if path == Path::new("conflict"));
+
+        let err = stalled_error(zip, target).await?;
+        assert_matches!(err, Error::DuplicateOutputPath { path } if path == Path::new("conflict"));
     }
-    let target = tempfile::tempdir()?;
-    fs_err::write(target.path().join("conflict"), b"original")?;
-
-    // The reader occupies the only worker, so the single full batch cannot
-    // run until after the next header has failed and the scope joins.
-    let bytes = zip.inner_mut().as_slice();
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
-    let incomplete = tempfile::tempdir()?;
-    fs_err::write(incomplete.path().join("conflict"), b"original")?;
-    let err = pool.install(|| unzip(bytes.chain(&b"PK\x03\x04"[..]), incomplete.path()).err());
-    assert_matches!(err, Some(Error::DuplicateOutputPath { path }) if path == Path::new("conflict"));
-
-    let err = stalled_error(zip, target).await?;
-    assert_matches!(err, Error::DuplicateOutputPath { path } if path == Path::new("conflict"));
     Ok(())
 }
 
