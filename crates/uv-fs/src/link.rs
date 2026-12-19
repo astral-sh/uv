@@ -348,6 +348,9 @@ where
     walk_and_link(src, dst, LinkMode::Clone, options)
 }
 
+/// Keep the Linux descriptor budget in sync with the directory walker.
+const MAX_OPEN_DIRECTORIES: usize = 10;
+
 /// Walk a directory tree and link each file using the given starting [`LinkMode`].
 ///
 /// The [`LinkState`] tracks the active strategy and automatically falls back via
@@ -363,7 +366,9 @@ where
 {
     let mut state = LinkState::new(mode);
 
-    for entry in WalkDir::new(src) {
+    #[cfg(target_os = "linux")]
+    let mut handles = HardlinkHandles::Closed;
+    for entry in WalkDir::new(src).max_open(MAX_OPEN_DIRECTORIES) {
         let entry = entry.map_err(|err| LinkError::WalkDir {
             path: src.to_path_buf(),
             err,
@@ -371,6 +376,19 @@ where
 
         let path = entry.path();
         let relative = path.strip_prefix(src).expect("walkdir starts with root");
+
+        // Wait for confirmation so a cross-device install can switch to
+        // copying without opening the directories.
+        #[cfg(target_os = "linux")]
+        if !matches!(handles, HardlinkHandles::Disabled)
+            && state.mode == LinkMode::Hardlink
+            && state.attempt == LinkAttempt::Subsequent
+            && entry.file_type().is_file()
+        {
+            state = handles.link(src, dst, path, relative, state, options)?;
+            continue;
+        }
+
         let target = dst.join(relative);
 
         if entry.file_type().is_dir() {
@@ -381,9 +399,14 @@ where
             continue;
         }
 
+        // The ordinary path can require descriptors for a copy or link-limit recovery.
+        #[cfg(target_os = "linux")]
+        handles.release(src, dst)?;
         state = link_file(path, &target, state, options)?;
     }
 
+    #[cfg(target_os = "linux")]
+    handles.release(src, dst)?;
     Ok(state.mode)
 }
 
@@ -411,7 +434,10 @@ where
 {
     match state.mode {
         LinkMode::Clone => reflink_file_with_fallback(path, target, state, options),
-        LinkMode::Hardlink => hardlink_file_with_fallback(path, target, state, options),
+        LinkMode::Hardlink => {
+            let needs_copy = (options.needs_mutable_copy)(path);
+            hardlink_file_with_fallback(path, target, state, options, needs_copy)
+        }
         LinkMode::Symlink => symlink_file_with_fallback(path, target, state, options),
         LinkMode::Copy => {
             copy_file(path, target, options)?;
@@ -639,6 +665,165 @@ where
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+const PATH_MAX: usize = 4096;
+
+/// Open lazily after the first successful hardlink. Don't retry a failed
+/// open or link, even if another entry requires a temporary copy.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+enum HardlinkHandles {
+    Closed,
+    Open(HardlinkRoots),
+    Disabled,
+}
+
+#[cfg(target_os = "linux")]
+impl HardlinkHandles {
+    /// Link a regular file after the full-path strategy has succeeded once.
+    fn link<F>(
+        &mut self,
+        src: &Path,
+        dst: &Path,
+        path: &Path,
+        relative: &Path,
+        state: LinkState,
+        options: &LinkOptions<'_, F>,
+    ) -> Result<LinkState, LinkError>
+    where
+        F: Fn(&Path) -> bool,
+    {
+        let needs_copy = (options.needs_mutable_copy)(path);
+        if needs_copy {
+            self.release(src, dst)?;
+        } else if let Some(roots) = self.roots(src, dst) {
+            if roots.link(relative).is_ok() {
+                return Ok(state);
+            }
+            // Release both descriptors and retry once by full path. Keep
+            // merge collisions and link-limit recovery in the ordinary strategy.
+            self.release(src, dst)?;
+            *self = Self::Disabled;
+        }
+        hardlink_file_with_fallback(path, &dst.join(relative), state, options, needs_copy)
+    }
+
+    fn roots(&mut self, src: &Path, dst: &Path) -> Option<&HardlinkRoots> {
+        if matches!(self, Self::Closed) {
+            *self = if Self::has_headroom() {
+                HardlinkRoots::open(src, dst).map_or(Self::Disabled, Self::Open)
+            } else {
+                Self::Disabled
+            };
+        }
+        match self {
+            Self::Open(roots) => Some(roots),
+            Self::Disabled | Self::Closed => None,
+        }
+    }
+
+    /// When a directory is moved, relative links can still succeed at
+    /// the old location. Check both paths before continuing or reporting success.
+    fn release(&mut self, src: &Path, dst: &Path) -> io::Result<()> {
+        if let Self::Open(roots) = self {
+            roots.check_paths(src, dst)?;
+            *self = Self::Closed;
+        }
+        Ok(())
+    }
+
+    fn has_headroom() -> bool {
+        use nix::sys::resource::{Resource, getrlimit};
+        use std::os::unix::fs::MetadataExt;
+        let Ok((limit, _)) = getrlimit(Resource::RLIMIT_NOFILE) else {
+            return false;
+        };
+        // Use stat so the probe itself needs no spare descriptor. Linux
+        // reports the open descriptor count as the size of the fd directory
+        // and each thread adds a link to the task directory.
+        let Ok(fds) = fs_err::metadata("/proc/self/fd") else {
+            return false;
+        };
+        let Ok(tasks) = fs_err::metadata("/proc/self/task") else {
+            return false;
+        };
+        Self::can_open(limit, fds.len(), tasks.nlink().saturating_sub(2))
+    }
+
+    fn can_open(limit: nix::sys::resource::rlim_t, used: u64, threads: u64) -> bool {
+        // Allow for the open directory streams, both roots and an atomic copy.
+        // Another installer may also be removing a wheel's .data tree.
+        // Recursive removal can hold one descriptor per directory, up to
+        // PATH_MAX / 2 components with one-byte names and separators.
+        // The filesystem API is also used outside the installer pool, so
+        // conservatively account for all live threads without assuming a pool size.
+        const WALK: u128 = MAX_OPEN_DIRECTORIES as u128 + 6;
+        const OTHER_THREAD: u128 = WALK + (PATH_MAX / 2) as u128;
+        // Older kernels may not report these counts. Keep the ordinary walk.
+        if used == 0 || threads == 0 {
+            return false;
+        }
+        let required = u128::from(used) + WALK + u128::from(threads - 1) * OTHER_THREAD;
+        u128::from(limit) >= required
+    }
+}
+
+/// Avoid resolving the cache and environment prefixes for every file in a wheel.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct HardlinkRoots {
+    src: std::os::fd::OwnedFd,
+    dst: std::os::fd::OwnedFd,
+    max_relative_len: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl HardlinkRoots {
+    fn open(src: &Path, dst: &Path) -> Option<Self> {
+        use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+        // O_PATH needs no read permission. A prefix like --prefix current
+        // can contain a symlink several levels above site-packages. Keep
+        // resolving full paths in that case, or if openat2 is unavailable.
+        let flags = OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::PATH;
+        let open =
+            |root: &Path| openat2(CWD, root, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS).ok();
+        // Linux limits a path to 4096 bytes, including the NUL terminator.
+        // Allow for the separator so uv can still uninstall by full path.
+        let prefix = src.as_os_str().len().max(dst.as_os_str().len());
+        let max_relative_len = (PATH_MAX - 2).checked_sub(prefix)?;
+        Some(Self {
+            max_relative_len,
+            src: open(src)?,
+            dst: open(dst)?,
+        })
+    }
+
+    fn check_paths(&self, src: &Path, dst: &Path) -> io::Result<()> {
+        use rustix::fs::{AtFlags, CWD, fstat, statat};
+
+        for (fd, path) in [(&self.dst, dst), (&self.src, src)] {
+            let opened = fstat(fd)?;
+            let current = statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW)?;
+            if opened.st_dev != current.st_dev || opened.st_ino != current.st_ino {
+                return Err(io::Error::other(format!(
+                    "Directory `{}` was replaced while hardlinking files",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn link(&self, relative: &Path) -> rustix::io::Result<()> {
+        use rustix::fs::{AtFlags, linkat};
+        if relative.as_os_str().len() > self.max_relative_len {
+            // Let the original full-path call decide on borderline lengths.
+            return Err(rustix::io::Errno::NAMETOOLONG);
+        }
+        linkat(&self.src, relative, &self.dst, relative, AtFlags::empty())
+    }
+}
+
 /// Attempt to hard link a single file, falling back via [`link_file`] on failure.
 ///
 /// Files matching the [`LinkOptions::needs_mutable_copy`] predicate are always copied
@@ -648,11 +833,12 @@ fn hardlink_file_with_fallback<F>(
     target: &Path,
     state: LinkState,
     options: &LinkOptions<'_, F>,
+    needs_copy: bool,
 ) -> Result<LinkState, LinkError>
 where
     F: Fn(&Path) -> bool,
 {
-    if (options.needs_mutable_copy)(path) {
+    if needs_copy {
         copy_file(path, target, options)?;
         return Ok(state);
     }
@@ -994,14 +1180,166 @@ mod tests {
         assert!(result == LinkMode::Hardlink || result == LinkMode::Copy);
         verify_test_tree(dst_dir.path());
 
-        // If hardlink succeeded, verify files share the same inode
+        // Check every file so this covers both the initial link and the rest of the walk.
         #[cfg(unix)]
         if result == LinkMode::Hardlink {
             use std::os::unix::fs::MetadataExt;
-            let src_meta = fs_err::metadata(src_dir.path().join("file1.txt")).unwrap();
-            let dst_meta = fs_err::metadata(dst_dir.path().join("file1.txt")).unwrap();
-            assert_eq!(src_meta.ino(), dst_meta.ino());
+            for file in ["file1.txt", "file2.txt", "subdir/nested.txt"] {
+                let src_meta = fs_err::metadata(src_dir.path().join(file)).unwrap();
+                let dst_meta = fs_err::metadata(dst_dir.path().join(file)).unwrap();
+                assert_eq!(src_meta.ino(), dst_meta.ino());
+            }
         }
+    }
+
+    /// Probe the syscall independently. Once it works, opening a known
+    /// directory with the production flags must succeed too.
+    #[cfg(target_os = "linux")]
+    fn hardlink_directories() -> Option<(TempDir, TempDir)> {
+        use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+        use rustix::io::Errno;
+        let tmp = fs_err::canonicalize(std::env::temp_dir()).unwrap();
+        match openat2(
+            CWD,
+            &tmp,
+            OFlags::PATH,
+            Mode::empty(),
+            ResolveFlags::empty(),
+        ) {
+            Ok(_) => Some((
+                TempDir::new_in(&tmp).unwrap(),
+                TempDir::new_in(&tmp).unwrap(),
+            )),
+            Err(Errno::NOSYS | Errno::PERM | Errno::ACCESS) => {
+                eprintln!("Skipping: openat2 is unavailable");
+                None
+            }
+            Err(err) => panic!("Unexpected openat2 failure: {err}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_hardlink_relative() {
+        use std::os::unix::fs::MetadataExt;
+
+        let Some((src, dst)) = hardlink_directories() else {
+            return;
+        };
+        create_test_tree(src.path());
+        fs_err::create_dir(dst.path().join("subdir")).unwrap();
+        let roots = HardlinkRoots::open(src.path(), dst.path()).unwrap();
+        let file = Path::new("subdir/nested.txt");
+        let mut handles = HardlinkHandles::Open(roots);
+        let state = LinkState::new(LinkMode::Hardlink).mode_working();
+        let options = LinkOptions::new(LinkMode::Hardlink)
+            .with_on_existing_directory(OnExistingDirectory::Merge);
+        let link = |handles: &mut HardlinkHandles| {
+            handles
+                .link(
+                    src.path(),
+                    dst.path(),
+                    &src.path().join(file),
+                    file,
+                    state,
+                    &options,
+                )
+                .unwrap();
+        };
+        link(&mut handles);
+        let HardlinkHandles::Open(roots) = &handles else {
+            panic!("Successful links should keep the directories open");
+        };
+        assert_eq!(
+            fs_err::metadata(src.path().join(file)).unwrap().ino(),
+            fs_err::metadata(dst.path().join(file)).unwrap().ino()
+        );
+        assert_eq!(roots.link(file), Err(rustix::io::Errno::EXIST));
+
+        // A collision in merge mode disables root handles for the rest of this walk.
+        fs_err::remove_file(dst.path().join(file)).unwrap();
+        fs_err::write(dst.path().join(file), b"existing").unwrap();
+        link(&mut handles);
+        assert_matches!(handles, HardlinkHandles::Disabled);
+        handles.release(src.path(), dst.path()).unwrap();
+        assert_matches!(handles, HardlinkHandles::Disabled);
+        assert!(same_file::is_same_file(src.path().join(file), dst.path().join(file)).unwrap());
+
+        // linkat can succeed inside a directory even after it was renamed.
+        let current = dst.path().join("current");
+        let moved = dst.path().join("moved");
+        fs_err::create_dir(&current).unwrap();
+        let roots = HardlinkRoots::open(src.path(), &current).unwrap();
+        fs_err::rename(&current, &moved).unwrap();
+        fs_err::create_dir(&current).unwrap();
+        fs_err::create_dir(moved.join("subdir")).unwrap();
+        roots.link(file).unwrap();
+        let mut handles = HardlinkHandles::Open(roots);
+        assert!(handles.release(src.path(), &current).is_err());
+
+        let alias = dst.path().join("alias");
+        create_symlink(src.path(), &alias).unwrap();
+        assert!(HardlinkRoots::open(&alias.join("."), dst.path()).is_none());
+        assert!(HardlinkRoots::open(src.path(), &alias.join("")).is_none());
+        assert!(HardlinkRoots::open(src.path(), &alias.join("subdir")).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_hardlink_path_limit() {
+        let Some((src, dst)) = hardlink_directories() else {
+            return;
+        };
+        // Pad the path without creating a deep tree. Leave a short leaf so
+        // only the total path length can hit a filesystem limit.
+        fs_err::create_dir(dst.path().join("dir")).unwrap();
+        let padding = "./".repeat(4000_usize.saturating_sub(dst.path().as_os_str().len()) / 2);
+        let long = dst.path().join(padding).join("dir");
+        let roots = HardlinkRoots::open(src.path(), &long).unwrap();
+        let mut leaf = "x".repeat(4095 - long.as_os_str().len() - 1);
+        fs_err::write(src.path().join(&leaf), b"valid").unwrap();
+        roots.link(Path::new(&leaf)).unwrap();
+        fs_err::remove_file(long.join(&leaf)).unwrap();
+        leaf.push('x');
+        fs_err::write(src.path().join(&leaf), b"too long").unwrap();
+        assert_eq!(
+            roots.link(Path::new(&leaf)),
+            Err(rustix::io::Errno::NAMETOOLONG)
+        );
+        assert!(!dst.path().join("dir").join(leaf).exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_hardlink_headroom() {
+        assert!(!HardlinkHandles::can_open(40, 6, 2));
+        assert!(!HardlinkHandles::can_open(6335, 128, 4));
+        assert!(HardlinkHandles::can_open(6336, 128, 4));
+        assert!(!HardlinkHandles::can_open(16384, 0, 4));
+        assert!(!HardlinkHandles::can_open(16384, 128, 0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mutable_copy_releases_hardlink_handles() -> Result<(), LinkError> {
+        let Some((src, dst)) = hardlink_directories() else {
+            return Ok(());
+        };
+        let record = Path::new("RECORD");
+        let path = src.path().join(record);
+        fs_err::write(&path, b"original")?;
+        let roots = HardlinkRoots::open(src.path(), dst.path()).unwrap();
+        let mut handles = HardlinkHandles::Open(roots);
+        let options = LinkOptions::new(LinkMode::Hardlink)
+            .with_on_existing_directory(OnExistingDirectory::Merge)
+            .with_mutable_copy_filter(|path: &Path| path.ends_with("RECORD"));
+        let state = LinkState::new(LinkMode::Hardlink).mode_working();
+        handles.link(src.path(), dst.path(), &path, record, state, &options)?;
+        assert_matches!(handles, HardlinkHandles::Closed);
+        assert_eq!(fs_err::read(dst.path().join(record))?, b"original");
+        fs_err::write(dst.path().join(record), b"modified")?;
+        assert_eq!(fs_err::read(&path)?, b"original");
+        Ok(())
     }
 
     #[test]
