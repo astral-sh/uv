@@ -22,6 +22,9 @@ use windows::Win32::System::IO::IO_STATUS_BLOCK;
 
 use crate::{TempPath, verbatim_path};
 
+// For large files, CopyFileExW's higher throughput outweighs the cost of reopening the file.
+const NATIVE_COPY_MIN_SIZE: u64 = 1024 * 1024;
+
 pub(super) fn copy_to_tempfile(from: &Path, parent: &Path) -> io::Result<TempPath> {
     let (file, path) = tempfile::Builder::new()
         .make_in(verbatim_path(parent), create_new)?
@@ -47,6 +50,7 @@ fn create_new(path: &Path) -> io::Result<fs_err::File> {
 fn copy_into(from: &Path, file: &fs_err::File) -> io::Result<()> {
     let source = fs_err::File::open(from)?;
     if let Ok(metadata) = source.metadata()
+        && metadata.len() < NATIVE_COPY_MIN_SIZE
         && can_set_write_time(metadata.last_write_time())
         && let Ok(modified) = metadata.modified()
         && can_copy_data(&source, &metadata)
@@ -120,8 +124,10 @@ fn can_copy_data(source: &fs_err::File, metadata: &Metadata) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Seek;
     use std::time::{Duration, SystemTime};
 
+    use test_case::test_case;
     use windows::Wdk::Storage::FileSystem::{NtQueryEaFile, NtSetEaFile};
     use windows::Win32::Foundation::{
         ERROR_PRIVILEGE_NOT_HELD, STATUS_EAS_NOT_SUPPORTED, STATUS_INVALID_DEVICE_REQUEST,
@@ -130,6 +136,37 @@ mod tests {
 
     use super::*;
     use crate::copy_atomic_sync;
+
+    #[test_case(NATIVE_COPY_MIN_SIZE - 1, false; "below cutoff")]
+    #[test_case(NATIVE_COPY_MIN_SIZE, true; "at cutoff")]
+    fn copy_into_selects_native_copy_by_size(size: u64, native: bool) -> io::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let source = tempdir.path().join("source");
+        let destination = tempdir.path().join("destination");
+        let contents = vec![0xab; usize::try_from(size).expect("test file size fits in usize")];
+        fs_err::write(&source, &contents)?;
+
+        // Some filesystems require a native copy even for small files.
+        if !native {
+            let input = fs_err::File::open(&source)?;
+            let Ok(metadata) = input.metadata() else {
+                return Ok(());
+            };
+            if !can_set_write_time(metadata.last_write_time()) || !can_copy_data(&input, &metadata)
+            {
+                return Ok(());
+            }
+        }
+
+        let mut file = create_new(&destination)?;
+        copy_into(&source, &file)?;
+        // Only writing through the reserved handle advances its file pointer.
+        // CopyFileExW opens a separate handle to the same destination.
+        assert_eq!(file.stream_position()?, if native { 0 } else { size });
+        drop(file);
+        assert_eq!(fs_err::read(&destination)?, contents);
+        Ok(())
+    }
 
     #[test]
     fn write_time_must_be_positive() {
