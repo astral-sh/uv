@@ -157,6 +157,8 @@ struct ResolverState<InstalledPackages: InstalledPackagesProvider> {
     unavailable_packages: Box<HashMap<PackageName, UnavailablePackage>>,
     /// Incompatibilities for packages that are unavailable at specific versions.
     incomplete_packages: Box<HashMap<PackageName, HashMap<Version, MetadataUnavailable>>>,
+    /// Distributions built from URL requirements, keyed by URL.
+    url_dists: Box<HashMap<VerbatimParsedUrl, Arc<Dist>>>,
     /// The options that were used to configure this resolver.
     options: Options,
     /// The reporter to use for this resolver.
@@ -301,6 +303,7 @@ impl<Provider: ResolverProvider, InstalledPackages: InstalledPackagesProvider>
             installed_packages,
             unavailable_packages: Box::default(),
             incomplete_packages: Box::default(),
+            url_dists: Box::default(),
             options,
             reporter: None,
         };
@@ -1115,8 +1118,8 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                 }
 
                 // Emit a request to fetch the metadata for this distribution.
-                let dist = Dist::from_url(name.clone(), url.clone())?;
-                requests.enqueue_metadata(MetadataRequest::Dist(dist))?;
+                let dist = self.url_dist(name, url)?;
+                requests.enqueue_metadata(MetadataRequest::Dist(&dist))?;
             }
             PackageSource::Registry(index) => {
                 requests.enqueue_package(name, index)?;
@@ -1247,6 +1250,35 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         }
     }
 
+    /// Build the [`Dist`] for a URL requirement, reusing the one built earlier in this resolution.
+    ///
+    /// Building a [`Dist`] for a local path makes the path absolute, normalizes it, and checks that
+    /// it exists. Every fork revisits the same URL requirements, so in a workspace with many
+    /// members that filesystem work would otherwise repeat for each dependency edge in each fork.
+    ///
+    /// [`VerbatimUrl`](uv_pep508::VerbatimUrl) equality ignores how a URL was spelled, so a cached
+    /// distribution may carry a different spelling than `url`. The spelling is only observable in
+    /// the metadata request that [`Self::request_package`] sends on first registration of the
+    /// distribution's ID, and an entry is only cached once that ID is registered:
+    /// [`Self::choose_version_url`] fails the resolution if it is not.
+    fn url_dist(
+        &self,
+        name: &PackageName,
+        url: &VerbatimParsedUrl,
+    ) -> Result<Arc<Dist>, ResolveError> {
+        let url_dists = self.url_dists.pin();
+        // The distribution embeds the package name, and wheel URLs are validated against it, so
+        // only reuse a distribution that was built for the same name.
+        if let Some(dist) = url_dists.get(url)
+            && dist.name() == name
+        {
+            return Ok(Arc::clone(dist));
+        }
+        let dist = Arc::new(Dist::from_url(name.clone(), url.clone())?);
+        let _ = url_dists.try_insert(url.clone(), Arc::clone(&dist));
+        Ok(dist)
+    }
+
     /// Select a version for a URL requirement. Since there is only one version per URL, we return
     /// that version if it is in range and `None` otherwise.
     fn choose_version_url<'index>(
@@ -1266,7 +1298,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             url.verbatim
         );
 
-        let dist = Dist::from_url(name.clone(), url.clone())?;
+        let dist = self.url_dist(name, url)?;
         let registered = requests.metadata(&dist)?;
         let response = registered.wait();
 
@@ -1299,7 +1331,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         }
 
         // Check whether a wheel at a direct URL is compatible with the target environment.
-        if let Dist::Built(dist) = &dist {
+        if let Dist::Built(dist) = &*dist {
             let filename = dist.wheel_filename();
 
             // If the wheel does not cover a required environment, it is incompatible.
@@ -1371,10 +1403,10 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             }
         }
 
-        if let Dist::Built(wheel) = dist
+        if let Dist::Built(wheel) = &*dist
             && let Some(label) = wheel.wheel_filename().variant().cloned()
             && let Some(tags) = &self.tags
-            && let Some(variant) = requests.read_wheel_variant(wheel)?
+            && let Some(variant) = requests.read_wheel_variant(wheel.clone())?
         {
             let unavailable = match variant {
                 Ok(variant) => {
