@@ -1,7 +1,7 @@
 //! Utilities for linking a file or directory with various options and automated fallback (e.g., to
 //! copying) when link methods are unsupported.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 #[cfg(feature = "rayon")]
@@ -409,11 +409,11 @@ where
     link_entries(src, dst, state, options, traversal).map(|state| state.mode)
 }
 
-/// A directory to install last, along with any siblings that could alias it.
+/// A directory to install last. Siblings keep their original traversal order.
 #[derive(Default)]
 struct DeferredDirectory<'a> {
     name: Option<&'a OsStr>,
-    aliases: Vec<OsString>,
+    has_alias: bool,
 }
 
 impl<'a> DeferredDirectory<'a> {
@@ -423,28 +423,22 @@ impl<'a> DeferredDirectory<'a> {
         };
         if name == selected {
             self.name = Some(selected);
-        } else if name.eq_ignore_ascii_case(selected) {
-            self.aliases.push(name.to_owned());
-        } else {
-            return false;
+            return true;
         }
-        true
+        self.has_alias |= name.eq_ignore_ascii_case(selected);
+        false
     }
 
     fn link(
         self,
         dst: &Path,
-        mut link: impl FnMut(&OsStr) -> Result<(), LinkError>,
+        link: impl FnOnce(&OsStr) -> Result<(), LinkError>,
     ) -> Result<(), LinkError> {
-        // A case-insensitive destination inherits the first directory's
-        // spelling. Keep the canonical name out of view until the merge
-        // succeeds, so a partial alias cannot look like an installed wheel.
-        for alias in &self.aliases {
-            link(alias)?;
-        }
         if let Some(name) = self.name {
             link(name)?;
-            if !self.aliases.is_empty() {
+            // A case-insensitive destination can inherit an earlier alias's
+            // spelling. Correct it only after the selected merge succeeds.
+            if self.has_alias {
                 Self::restore_spelling(dst, name)?;
             }
         }
@@ -594,13 +588,6 @@ where
         state = link_subtrees(pending, state, options)?;
     }
     deferred.link(dst, |name| {
-        // A symlink can put the package and its metadata on different filesystems.
-        // Probe reflinking again here. Hardlinks already handle late EXDEV errors.
-        if state.mode == LinkMode::Clone
-            && options.on_existing_directory == OnExistingDirectory::Merge
-        {
-            state = LinkState::new(state.mode);
-        }
         state = link_serial(&src.join(name), &dst.join(name), state, options)?;
         Ok(())
     })?;
@@ -778,73 +765,46 @@ fn reflink_file_with_fallback<F>(
 where
     F: Fn(&Path) -> bool,
 {
-    match state.attempt {
-        LinkAttempt::Initial => match reflink_with_permissions(path, target) {
-            Ok(()) => Ok(state.mode_working()),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                if options.on_existing_directory == OnExistingDirectory::Merge {
-                    if let Ok(temp_file) = tempfile::Builder::new().make_in(
-                        target.parent().expect("Link path must have a parent"),
-                        |temp_path| reflink_with_permissions(path, temp_path),
-                    ) {
-                        fs_err::rename(temp_file.path(), target)?;
-                        Ok(state.mode_working())
-                    } else {
-                        debug!(
-                            "Failed to reflink `{}` to temp location, falling back",
-                            path.display()
-                        );
-                        link_file(path, target, state.next_mode(), options)
-                    }
-                } else {
-                    Err(LinkError::Reflink {
-                        from: path.to_path_buf(),
-                        to: target.to_path_buf(),
-                        err,
-                    })
+    let merge = options.on_existing_directory == OnExistingDirectory::Merge;
+    let err = match reflink_with_permissions(path, target) {
+        Ok(()) => return Ok(state.mode_working()),
+        Err(err) if merge && err.kind() == io::ErrorKind::AlreadyExists => {
+            // Never truncate a destination that could be linked to another archive.
+            match tempfile::Builder::new().make_in(
+                target.parent().expect("Link path must have a parent"),
+                |temp_path| reflink_with_permissions(path, temp_path),
+            ) {
+                Ok(temp) => {
+                    fs_err::rename(temp.path(), target)?;
+                    return Ok(state.mode_working());
                 }
+                Err(err) => err,
             }
-            Err(err) => {
-                debug!(
-                    "Failed to reflink `{}` to `{}`: {}, falling back",
-                    path.display(),
-                    target.display(),
-                    err
-                );
-                link_file(path, target, state.next_mode(), options)
-            }
-        },
-        LinkAttempt::Subsequent => match reflink_with_permissions(path, target) {
-            Ok(()) => Ok(state),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                if options.on_existing_directory == OnExistingDirectory::Merge {
-                    let temp_file = tempfile::Builder::new()
-                        .make_in(
-                            target.parent().expect("Link path must have a parent"),
-                            |temp_path| reflink_with_permissions(path, temp_path),
-                        )
-                        .map_err(|err| LinkError::Reflink {
-                            from: path.to_path_buf(),
-                            to: target.to_path_buf(),
-                            err,
-                        })?;
-                    fs_err::rename(temp_file.path(), target)?;
-                    Ok(state)
-                } else {
-                    Err(LinkError::Reflink {
-                        from: path.to_path_buf(),
-                        to: target.to_path_buf(),
-                        err,
-                    })
-                }
-            }
-            Err(err) => Err(LinkError::Reflink {
-                from: path.to_path_buf(),
-                to: target.to_path_buf(),
-                err,
-            }),
-        },
+        }
+        Err(err) => err,
+    };
+
+    // An existing package or a directory inside its metadata can be a
+    // symlink to a different filesystem. This can happen on any entry,
+    // including a temporary reflink for an atomic overwrite.
+    let can_fall_back = match state.attempt {
+        LinkAttempt::Initial => merge || err.kind() != io::ErrorKind::AlreadyExists,
+        LinkAttempt::Subsequent => merge && err.kind() == io::ErrorKind::CrossesDevices,
+    };
+    if can_fall_back {
+        debug!(
+            "Failed to reflink `{}` to `{}`: {}, falling back",
+            path.display(),
+            target.display(),
+            err
+        );
+        return link_file(path, target, state.next_mode(), options);
     }
+    Err(LinkError::Reflink {
+        from: path.to_path_buf(),
+        to: target.to_path_buf(),
+        err,
+    })
 }
 
 /// Try to clone a directory, handling `merge_directories` option.
