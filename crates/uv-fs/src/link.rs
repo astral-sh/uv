@@ -363,19 +363,9 @@ where
 {
     let mut state = LinkState::new(mode);
 
-    let entries = WalkDir::new(src);
-    // Keep one directory stream open when we might hold hardlink handles.
-    // Descending the tree then needs no extra file descriptors. WalkDir
-    // buffers the remaining siblings before closing the parent's stream.
     #[cfg(target_os = "linux")]
-    let entries = if matches!(mode, LinkMode::Hardlink | LinkMode::Clone) {
-        entries.max_open(1)
-    } else {
-        entries
-    };
-    #[cfg(target_os = "linux")]
-    let mut handles = std::cell::OnceCell::new();
-    for entry in entries {
+    let mut handles = HardlinkHandles::Closed;
+    for entry in WalkDir::new(src) {
         let entry = entry.map_err(|err| LinkError::WalkDir {
             path: src.to_path_buf(),
             err,
@@ -413,7 +403,7 @@ where
 
         // The ordinary path can require descriptors for a copy or link-limit recovery.
         #[cfg(target_os = "linux")]
-        handles.take();
+        handles.release();
         state = link_file(path, &target, state, options)?;
     }
 
@@ -674,21 +664,92 @@ where
     Ok(())
 }
 
+/// Open lazily after the first successful hardlink. Don't retry a failed
+/// open or link, even if another entry requires a temporary copy.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+enum HardlinkHandles {
+    Closed,
+    Open(HardlinkRoots),
+    Disabled,
+}
+
+#[cfg(target_os = "linux")]
+impl HardlinkHandles {
+    fn roots(&mut self, src: &Path, dst: &Path) -> Option<&HardlinkRoots> {
+        if matches!(self, Self::Closed) {
+            *self = if Self::has_headroom() {
+                HardlinkRoots::open(src, dst).map_or(Self::Disabled, Self::Open)
+            } else {
+                Self::Disabled
+            };
+        }
+        match self {
+            Self::Open(roots) => Some(roots),
+            Self::Disabled | Self::Closed => None,
+        }
+    }
+
+    fn release(&mut self) {
+        if matches!(self, Self::Open(_)) {
+            *self = Self::Closed;
+        }
+    }
+
+    fn has_headroom() -> bool {
+        use rustix::process::{Resource, getrlimit};
+        let Some(limit) = getrlimit(Resource::Nofile).current else {
+            return true;
+        };
+        let Ok(status) = fs_err::read_to_string("/proc/self/status") else {
+            return false;
+        };
+        Self::can_open(limit, &status)
+    }
+
+    fn can_open(limit: u64, status: &str) -> bool {
+        let field = |key: &str| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix(key))?
+                .trim()
+                .parse::<u64>()
+                .ok()
+        };
+        let (Some(slots), Some(threads)) = (field("FDSize:"), field("Threads:")) else {
+            return false;
+        };
+        // FDSize includes every allocated slot, even holes below an inherited
+        // descriptor. Leave space above it for every thread to open ten
+        // directory streams, both roots and the files needed for an atomic copy.
+        threads > 0 && limit.saturating_sub(slots) / 16 >= threads
+    }
+}
+
 /// Avoid resolving the cache and environment prefixes for every file in a wheel.
 #[cfg(target_os = "linux")]
+#[derive(Debug)]
 struct HardlinkRoots {
     src: std::os::fd::OwnedFd,
     dst: std::os::fd::OwnedFd,
+    max_relative_len: usize,
 }
 
 #[cfg(target_os = "linux")]
 impl HardlinkRoots {
     fn open(src: &Path, dst: &Path) -> Option<Self> {
         use rustix::fs::{Mode, OFlags, open};
+        const PATH_MAX: usize = 4096;
+
         // O_PATH does not require read access. If a root is a symlink or the
         // descriptors are unavailable, keep using the full paths.
         let flags = OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::PATH | OFlags::NOFOLLOW;
+        // Linux limits a path to 4096 bytes, including the NUL terminator.
+        // Allow for the separator so uv can still uninstall by full path.
+        let prefix = src.as_os_str().len().max(dst.as_os_str().len());
+        let max_relative_len = (PATH_MAX - 2).checked_sub(prefix)?;
         Some(Self {
+            max_relative_len,
             src: open(src, flags, Mode::empty()).ok()?,
             dst: open(dst, flags, Mode::empty()).ok()?,
         })
@@ -696,6 +757,10 @@ impl HardlinkRoots {
 
     fn link(&self, relative: &Path) -> rustix::io::Result<()> {
         use rustix::fs::{AtFlags, linkat};
+        if relative.as_os_str().len() > self.max_relative_len {
+            // Let the original full-path call decide on borderline lengths.
+            return Err(rustix::io::Errno::NAMETOOLONG);
+        }
         linkat(&self.src, relative, &self.dst, relative, AtFlags::empty())
     }
 }
@@ -707,7 +772,7 @@ enum HardlinkTarget<'a> {
         src: &'a Path,
         dst: &'a Path,
         relative: &'a Path,
-        handles: &'a mut std::cell::OnceCell<Option<HardlinkRoots>>,
+        handles: &'a mut HardlinkHandles,
     },
 }
 
@@ -738,14 +803,14 @@ where
             let mut collision = false;
             if mutable {
                 // Give back the two descriptors before opening the files for the copy.
-                handles.take();
-            } else if let Some(roots) = handles.get_or_init(|| HardlinkRoots::open(src, dst)) {
+                handles.release();
+            } else if let Some(roots) = handles.roots(src, dst) {
                 let Err(err) = roots.link(relative) else {
                     return Ok(state.mode_working());
                 };
                 // A failed link can also fall back to copying. Keep using full paths
                 // for this walk so we don't repeatedly reopen the directories.
-                *handles = std::cell::OnceCell::from(None);
+                *handles = HardlinkHandles::Disabled;
                 collision = err == rustix::io::Errno::EXIST;
             }
             full_path = dst.join(relative);
@@ -1108,6 +1173,32 @@ mod tests {
             fs_err::metadata(dst.path().join(file)).unwrap().ino()
         );
         assert_eq!(roots.link(file), Err(rustix::io::Errno::EXIST));
+
+        // The relative file fits, but with a parent just short of PATH_MAX
+        // a full-path unlink would fail. Simulate that without creating a deep tree.
+        let leaf = "x".repeat(200);
+        fs_err::write(src.path().join(&leaf), b"uninstallable").unwrap();
+        let long = dst
+            .path()
+            .join("./".repeat(4000_usize.saturating_sub(dst.path().as_os_str().len()) / 2));
+        let roots = HardlinkRoots::open(src.path(), &long).unwrap();
+        assert_eq!(
+            roots.link(Path::new(&leaf)),
+            Err(rustix::io::Errno::NAMETOOLONG)
+        );
+        assert!(!dst.path().join(leaf).exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_hardlink_headroom() {
+        let status = "FDSize:\t128\nThreads:\t4\n";
+        assert!(!HardlinkHandles::can_open(139, status));
+        assert!(HardlinkHandles::can_open(192, status));
+        assert!(!HardlinkHandles::can_open(1024, "Threads:\t4\n"));
+        let mut handles = HardlinkHandles::Disabled;
+        handles.release();
+        assert_matches!(handles, HardlinkHandles::Disabled);
     }
 
     #[test]
