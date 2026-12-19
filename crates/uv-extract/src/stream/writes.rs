@@ -3,87 +3,104 @@
 use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
 
+use futures::executor::block_on;
 use rayon::ScopeFifo;
-use rustc_hash::FxHashSet;
 use tokio::io::AsyncRead;
 
 use crate::Error;
 use crate::archive_path::SanitizedArchivePath;
-use crate::dirhash::read_exact_or_eof;
+use crate::dirhash::{UnzipOutput, read_exact_or_eof};
 
 // When a wheel puts thousands of files in a few directories, concurrent
 // writers contend on the same parents. Keep those wheels on the serial path.
 pub(super) const MIN_DIRECTORIES: usize = 128;
 
 // Bound both the bytes and the number of paths, even for wheels full of empty files.
-pub(super) const BATCH_SIZE: usize = 128 * 1024;
+const BATCH_SIZE: usize = 128 * 1024;
 const MAX_FILES: usize = 16;
 const MAX_BATCHES: usize = 8;
 
-struct File {
-    path: SanitizedArchivePath,
-    bytes: Range<usize>,
-    create_parent: bool,
+pub(super) fn enabled() -> bool {
+    uv_threads::initialize_rayon_once();
+    rayon::current_num_threads() > 1
+}
+
+/// Join all writes before releasing the temporary directory, including when
+/// validation fails. A write error must wake a reader waiting on the download.
+pub(super) fn unzip(reader: impl AsyncRead + Unpin, target: &Path) -> Result<UnzipOutput, Error> {
+    let (failure, mut failed) = tokio::sync::mpsc::channel(1);
+    rayon::in_place_scope_fifo(|scope| {
+        let writes = Writes {
+            scope,
+            target,
+            failure: &failure,
+            current: Batch::default(),
+            pending: VecDeque::new(),
+        };
+        block_on(Box::pin(async {
+            tokio::select! {
+                biased;
+                Some(err) = failed.recv() => Err(err),
+                result = super::unzip_inner(reader, target, true, Some(writes)) => {
+                    // A worker sends the error before dropping its batch sender. Prefer
+                    // that error if the reader observed the disconnected channel first.
+                    result.map_err(|err| failed.try_recv().unwrap_or(err))
+                }
+            }
+        }))
+    })
 }
 
 #[derive(Default)]
 struct Batch {
-    files: Vec<File>,
+    files: Vec<(SanitizedArchivePath, Range<usize>)>,
     bytes: Vec<u8>,
 }
 
 impl Batch {
     fn len(&self) -> usize {
-        self.files.last().map_or(0, |file| file.bytes.end)
+        self.files.last().map_or(0, |(_, bytes)| bytes.end)
     }
 
-    fn write(self, target: &Path) -> Result<Self, Error> {
-        for file in &self.files {
-            let path = target.join(file.path.as_path());
-            if file.create_parent
-                && let Some(parent) = path.parent()
-            {
-                fs_err::create_dir_all(parent).map_err(Error::Io)?;
-            }
-            super::create_new_file(&path, &file.path)?
-                .write_all(&self.bytes[file.bytes.clone()])
+    fn write(mut self, target: &Path) -> Result<Self, Error> {
+        for (path, bytes) in self.files.drain(..) {
+            super::create_new_file(&target.join(path.as_path()), &path)?
+                .write_all(&self.bytes[bytes])
                 .map_err(Error::Io)?;
         }
         Ok(self)
     }
 }
 
-/// A blocking extraction task reads entries in ZIP order and sends full batches
-/// to Rayon. Each worker returns its buffer for use by the reader.
+/// The ZIP reader sends full batches to Rayon. Each worker returns its
+/// buffer for use by the reader.
 pub(super) struct Writes<'a, 'scope> {
     scope: &'a ScopeFifo<'scope>,
     target: &'scope Path,
+    failure: &'scope tokio::sync::mpsc::Sender<Error>,
     current: Batch,
-    pending: VecDeque<Receiver<Result<Batch, Error>>>,
+    pending: VecDeque<Receiver<Batch>>,
 }
 
-impl<'a, 'scope> Writes<'a, 'scope> {
-    pub(super) fn new(scope: &'a ScopeFifo<'scope>, target: &'scope Path) -> Self {
-        Self {
-            scope,
-            target,
-            current: Batch::default(),
-            pending: VecDeque::new(),
-        }
-    }
-
-    pub(super) async fn buffer(
+impl Writes<'_, '_> {
+    /// Return `None` without consuming the reader if this entry won't fit.
+    pub(super) async fn try_buffer(
         &mut self,
         reader: impl AsyncRead,
         path: &SanitizedArchivePath,
-        size: usize,
-        directories: &mut FxHashSet<PathBuf>,
-    ) -> Result<blake3::Hash, Error> {
-        if self.current.files.len() == MAX_FILES || size > BATCH_SIZE - self.current.len() {
-            self.submit(directories)?;
+        size: u64,
+    ) -> Result<Option<blake3::Hash>, Error> {
+        let Ok(size) = usize::try_from(size) else {
+            return Ok(None);
+        };
+        if size > BATCH_SIZE {
+            return Ok(None);
+        }
+        if size > BATCH_SIZE - self.current.len() {
+            self.submit()?;
         }
         let batch = &mut self.current;
         let start = batch.len();
@@ -111,27 +128,26 @@ impl<'a, 'scope> Writes<'a, 'scope> {
             });
         }
 
-        let parent = path.as_path().parent();
-        let create_parent = batch
-            .files
-            .last()
-            .is_none_or(|prev| prev.path.as_path().parent() != parent)
-            && parent.is_some_and(|dir| !directories.contains(dir));
-        batch.files.push(File {
-            path: path.clone(),
-            bytes: start..end,
-            create_parent,
-        });
-        Ok(blake3::hash(&batch.bytes[start..end]))
+        let digest = blake3::hash(&batch.bytes[start..end]);
+        batch.files.push((path.clone(), start..end));
+        if batch.files.len() == MAX_FILES || end == BATCH_SIZE {
+            self.submit()?;
+        }
+        Ok(Some(digest))
     }
 
-    fn submit(&mut self, directories: &mut FxHashSet<PathBuf>) -> Result<(), Error> {
+    fn submit(&mut self) -> Result<(), Error> {
         let batch = std::mem::take(&mut self.current);
         let target = self.target;
+        let failure = self.failure;
         let (sender, receiver) = mpsc::channel();
-        self.scope.spawn_fifo(move |_| {
-            // Validation may fail while a worker is writing.
-            let _ = sender.send(batch.write(target));
+        self.scope.spawn_fifo(move |_| match batch.write(target) {
+            Ok(batch) => {
+                let _ = sender.send(batch);
+            }
+            Err(err) => {
+                let _ = failure.try_send(err);
+            }
         });
         self.pending.push_back(receiver);
 
@@ -139,15 +155,6 @@ impl<'a, 'scope> Writes<'a, 'scope> {
             && let Some(receiver) = self.pending.pop_front()
         {
             self.current = wait(&receiver)?;
-            // Until a write completes, another worker must ensure the directory
-            // exists too. Only then may subsequent batches skip that check.
-            for file in self.current.files.drain(..) {
-                if file.create_parent
-                    && let Some(parent) = file.path.as_path().parent()
-                {
-                    directories.insert(parent.to_owned());
-                }
-            }
         }
         Ok(())
     }
@@ -162,8 +169,11 @@ impl<'a, 'scope> Writes<'a, 'scope> {
     }
 }
 
-fn wait(receiver: &Receiver<Result<Batch, Error>>) -> Result<Batch, Error> {
+fn wait(receiver: &Receiver<Batch>) -> Result<Batch, Error> {
     receiver
         .recv()
-        .map_err(|err| Error::Io(io::Error::other(err)))?
+        .map_err(|err| Error::Io(io::Error::other(err)))
 }
+
+#[cfg(test)]
+mod tests;

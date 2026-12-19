@@ -119,20 +119,8 @@ async fn unzip_streaming_inner<R: tokio::io::AsyncRead + Unpin>(
     // Allow the download to get ahead while the worker decompresses and writes files.
     let (sender, receiver) = tokio::io::duplex(PIPE_BUFFER_SIZE);
     let mut extraction = tokio::task::spawn_blocking(move || {
-        let extracted = if hash_contents && !insecure_no_validate() {
-            uv_threads::initialize_rayon_once();
-            // All writes must finish before we release the temporary directory, including
-            // when the download ends early or validation fails.
-            rayon::in_place_scope_fifo(|scope| {
-                let writes = (rayon::current_num_threads() > 1)
-                    .then(|| writes::Writes::new(scope, target.path()));
-                block_on(Box::pin(unzip_inner(
-                    receiver,
-                    target.path(),
-                    hash_contents,
-                    writes,
-                )))
-            })
+        let extracted = if hash_contents && !insecure_no_validate() && writes::enabled() {
+            writes::unzip(receiver, target.path())
         } else {
             block_on(Box::pin(unzip_inner(
                 receiver,
@@ -282,27 +270,32 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                 digest: None,
             }
         } else {
-            let (actual_uncompressed_size, digest) = if let Some(writes) = &mut writes
+            // Create directories in ZIP order, even for files written by workers.
+            // On a case-insensitive volume the first entry determines a directory's spelling.
+            if let Some(parent) = relpath.as_path().parent()
+                && !directories.contains(parent)
+            {
+                fs_err::create_dir_all(target.join(parent)).map_err(Error::Io)?;
+                directories.insert(parent.to_owned());
+            }
+
+            let buffered = if let Some(writes) = &mut writes
                 && directories.len() >= writes::MIN_DIRECTORIES
                 && !expected_data_descriptor
-                && let Ok(size) = usize::try_from(expected_uncompressed_size)
-                && size <= writes::BATCH_SIZE
             {
-                let digest = writes
-                    .buffer(
+                writes
+                    .try_buffer(
                         entry.reader_mut().compat(),
                         &relpath,
-                        size,
-                        &mut directories,
+                        expected_uncompressed_size,
                     )
-                    .await?;
+                    .await?
+            } else {
+                None
+            };
+            let (actual_uncompressed_size, digest) = if let Some(digest) = buffered {
                 (expected_uncompressed_size, Some(digest))
             } else {
-                if let Some(parent) = relpath.as_path().parent()
-                    && directories.insert(parent.to_path_buf())
-                {
-                    fs_err::create_dir_all(target.join(parent)).map_err(Error::Io)?;
-                }
                 write_entry(
                     entry.reader_mut(),
                     &target.join(relpath.as_path()),
