@@ -239,7 +239,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
 
         // Either create the directory or write the file to disk.
         let is_dir = zip_entry.dir()?;
-        output_paths.prepare(target, relpath.as_path(), is_dir, hash_contents)?;
+        output_paths.prepare(target, &relpath, is_dir, hash_contents)?;
         let computed = if is_dir {
             // If this is a directory, we expect the CRC32 to be 0.
             if zip_entry.crc32() != 0 {
@@ -739,10 +739,11 @@ impl OutputPaths {
     fn prepare(
         &mut self,
         target: &Path,
-        path: &Path,
+        relpath: &SanitizedArchivePath,
         is_dir: bool,
         hash_contents: bool,
     ) -> Result<(), Error> {
+        let path = relpath.as_path();
         let dir = if is_dir {
             path
         } else {

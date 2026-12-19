@@ -81,6 +81,32 @@ async fn write_error_interrupts_a_stalled_stream() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// An unsupported header normally causes a download to disk. It must not
+/// hide an earlier conflict in a batch that wasn't large enough to submit.
+#[tokio::test]
+async fn partial_batch_error_prevents_retry() -> anyhow::Result<()> {
+    let mut zip = archive().await?;
+    let small = ZipEntryBuilder::new("conflict".into(), Compression::Stored);
+    zip.write_entry_whole(small, b"x").await?;
+    let offset = zip.inner_mut().len();
+    let unsupported = ZipEntryBuilder::new("unsupported".into(), Compression::Stored);
+    zip.write_entry_whole(unsupported, b"x").await?;
+    let mut bytes = zip.close().await?;
+    // The streaming reader cannot delimit an uncompressed entry with a data descriptor.
+    bytes[offset + 6] |= 0x08;
+
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+    let clean = tempfile::tempdir()?;
+    let error = pool.install(|| unzip(bytes.as_slice(), clean.path()).err());
+    assert_matches!(error, Some(err) if err.is_http_streaming_unsupported());
+
+    let target = tempfile::tempdir()?;
+    fs_err::write(target.path().join("conflict"), b"original")?;
+    let error = pool.install(|| unzip(bytes.as_slice(), target.path()).err());
+    assert_matches!(error, Some(Error::DuplicateOutputPath { path }) if path == Path::new("conflict"));
+    Ok(())
+}
+
 /// The reader must not wait for a large payload with an earlier error
 /// sitting in a partially filled batch.
 #[tokio::test]

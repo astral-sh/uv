@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
 
 use futures::executor::block_on;
-use rayon::ScopeFifo;
+use rayon::Scope;
 use tokio::io::AsyncRead;
 
 use crate::Error;
@@ -36,12 +36,13 @@ pub(super) fn enabled() -> bool {
 /// validation fails. A write error must wake a reader waiting on the download.
 pub(super) fn unzip(reader: impl AsyncRead + Unpin, target: &Path) -> Result<UnzipOutput, Error> {
     let (failure, mut failed) = tokio::sync::mpsc::channel(1);
-    let result = rayon::in_place_scope_fifo(|scope| {
+    let mut partial = Batch::default();
+    let result = rayon::in_place_scope(|scope| {
         let writes = Writes {
             scope,
             target,
             failure: &failure,
-            current: Batch::default(),
+            current: &mut partial,
             pending: None,
         };
         block_on(Box::pin(async {
@@ -55,7 +56,15 @@ pub(super) fn unzip(reader: impl AsyncRead + Unpin, target: &Path) -> Result<Unz
     // The ZIP reader can fail while a write is still running. After joining
     // the scope, prefer the local error to a streaming error that might retry
     // the same bad write after downloading the wheel again.
-    result.map_err(|err| failed.try_recv().unwrap_or(err))
+    let result = result.map_err(|err| failed.try_recv().unwrap_or(err));
+    if let Err(err) = &result
+        && (err.is_http_streaming_unsupported() || err.is_http_streaming_failed())
+    {
+        // A bad header or interrupted read can leave completed files in
+        // the partial batch. Surface conflicts there before retrying too.
+        partial.write(target)?;
+    }
+    result
 }
 
 #[derive(Default)]
@@ -82,10 +91,10 @@ impl Batch {
 /// Alternate between two buffers. While the reader fills one, an
 /// install worker writes the other and returns it for reuse.
 pub(super) struct Writes<'a, 'scope> {
-    scope: &'a ScopeFifo<'scope>,
+    scope: &'a Scope<'scope>,
     target: &'scope Path,
     failure: &'scope tokio::sync::mpsc::Sender<Error>,
-    current: Batch,
+    current: &'a mut Batch,
     pending: Option<Receiver<Batch>>,
 }
 
@@ -111,7 +120,7 @@ impl Writes<'_, '_> {
         if size > BATCH_SIZE - self.current.len() {
             self.submit()?;
         }
-        let batch = &mut self.current;
+        let batch = &mut *self.current;
         let start = batch.len();
         let end = start + size;
 
@@ -146,11 +155,11 @@ impl Writes<'_, '_> {
     }
 
     fn submit(&mut self) -> Result<(), Error> {
-        let batch = std::mem::take(&mut self.current);
+        let batch = std::mem::take(self.current);
         let target = self.target;
         let failure = self.failure;
         let (sender, receiver) = mpsc::channel();
-        self.scope.spawn_fifo(move |_| match batch.write(target) {
+        self.scope.spawn(move |_| match batch.write(target) {
             Ok(batch) => {
                 let _ = sender.send(batch);
             }
@@ -160,14 +169,14 @@ impl Writes<'_, '_> {
         });
         // Submit before waiting so a worker can start the next batch immediately.
         if let Some(previous) = self.pending.replace(receiver) {
-            self.current = wait(&previous)?;
+            *self.current = wait(&previous)?;
         }
         Ok(())
     }
 
     /// Write the partial batch here and wait for all outstanding writes.
     pub(super) fn finish(self) -> Result<(), Error> {
-        self.current.write(self.target)?;
+        std::mem::take(self.current).write(self.target)?;
         if let Some(receiver) = self.pending {
             wait(&receiver)?;
         }
