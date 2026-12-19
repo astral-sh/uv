@@ -4,11 +4,16 @@ use std::time::Duration;
 
 use async_zip::base::write::ZipFileWriter;
 use async_zip::{Compression, ZipEntryBuilder};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
-use super::{BATCH_SIZE, MAX_FILE_SIZE, MIN_DIRECTORIES, unzip};
+use super::{BATCH_SIZE, MAX_FILE_SIZE, MIN_DIRECTORIES};
 use crate::Error;
-use crate::dirhash::DirhashError;
+use crate::dirhash::{DirhashError, UnzipOutput};
+
+/// Exercise the writer even when the temp directory is on an unknown filesystem.
+fn unzip(reader: impl AsyncRead + Unpin, target: &Path) -> Result<UnzipOutput, Error> {
+    super::unzip_with_support(reader, target, Some(true))
+}
 
 async fn archive() -> anyhow::Result<ZipFileWriter<Vec<u8>>> {
     let mut zip = ZipFileWriter::new(Vec::new());
@@ -245,6 +250,16 @@ async fn windows_creates_files_in_zip_order() -> anyhow::Result<()> {
     let bytes = zip.close().await?;
     let (target, _, _) =
         crate::stream::unzip_and_hash(bytes.as_slice(), tempfile::tempdir()?).await?;
+    // Probe the same volume in a fresh directory, independent of extraction order.
+    let probe = tempfile::tempdir_in(target.path())?;
+    fs_err::write(probe.path().join("LongFileAlpha"), b"")?;
+    fs_err::create_dir(probe.path().join("LongFileBeta"))?;
+    if probe.path().join("LONGFI~2").is_dir() {
+        assert_eq!(
+            fs_err::read(target.path().join("LongFileBeta/child"))?,
+            b"LONGFI~2/child"
+        );
+    }
     assert_eq!(
         fs_err::read(target.path().join("LONGFI~2/child"))?,
         b"LONGFI~2/child"

@@ -36,9 +36,12 @@ pub(super) fn enabled() -> bool {
 #[cfg(target_os = "linux")]
 fn supports_batching(path: &Path) -> bool {
     use nix::sys::statfs::{
-        BTRFS_SUPER_MAGIC, EXT4_SUPER_MAGIC, F2FS_SUPER_MAGIC, OVERLAYFS_SUPER_MAGIC, TMPFS_MAGIC,
-        XFS_SUPER_MAGIC, statfs,
+        BTRFS_SUPER_MAGIC, EXT4_SUPER_MAGIC, F2FS_SUPER_MAGIC, FsType, OVERLAYFS_SUPER_MAGIC,
+        TMPFS_MAGIC, statfs,
     };
+    // Defined in linux/magic.h. The nix constant isn't available on musl or OHOS.
+    const XFS_SUPER_MAGIC: FsType = FsType(0x5846_5342);
+
     statfs(path).is_ok_and(|fs| {
         matches!(
             fs.filesystem_type(),
@@ -66,6 +69,14 @@ fn supports_batching(_: &Path) -> bool {
 /// Join all writes before releasing the temporary directory, including when
 /// validation fails. A write error must wake a reader waiting on the download.
 pub(super) fn unzip(reader: impl AsyncRead + Unpin, target: &Path) -> Result<UnzipOutput, Error> {
+    unzip_with_support(reader, target, None)
+}
+
+fn unzip_with_support(
+    reader: impl AsyncRead + Unpin,
+    target: &Path,
+    supported: Option<bool>,
+) -> Result<UnzipOutput, Error> {
     let (failure, mut failed) = tokio::sync::mpsc::channel(1);
     let mut partial = Batch::default();
     let result = rayon::in_place_scope(|scope| {
@@ -73,7 +84,7 @@ pub(super) fn unzip(reader: impl AsyncRead + Unpin, target: &Path) -> Result<Unz
             scope,
             target,
             failure: &failure,
-            supported: None,
+            supported,
             current: &mut partial,
             spare: Batch::default(),
             pending: None,
