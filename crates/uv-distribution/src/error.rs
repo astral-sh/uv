@@ -289,6 +289,11 @@ impl From<reqwest_middleware::Error> for Error {
 impl uv_errors::Hinted for Error {
     fn hints(&self) -> uv_errors::Hints<'_> {
         match self {
+            Self::Extract(_, uv_extract::Error::CachedFileMismatch { .. }) => {
+                uv_errors::Hints::from(
+                    "Retry with `--no-cache` to bypass the damaged file. To remove the entire cache, run `uv cache clean` with the same cache settings, including `--cache-dir` if specified.",
+                )
+            }
             Self::Build(err) => err.hints(),
             Self::Client(err) => uv_errors::Hinted::hints(err),
             Self::MetadataLowering(err) => err.hints(),

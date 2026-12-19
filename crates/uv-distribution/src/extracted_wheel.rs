@@ -66,7 +66,10 @@ impl WheelExtractor {
     {
         if let Some(objects) = self.objects {
             // The streaming worker owns its lookup until it finishes reading the wheel.
-            let lookup: Option<Box<uv_extract::FileLookup<'static>>> = if objects.root().is_dir() {
+            let has_store = fs_err::tokio::metadata(objects.root())
+                .await
+                .is_ok_and(|metadata| metadata.is_dir());
+            let lookup: Option<Box<uv_extract::FileLookup<'static>>> = if has_store {
                 Some(Box::new(move |file| shared_file_path(&objects, file)))
             } else {
                 None

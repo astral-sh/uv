@@ -177,11 +177,8 @@ impl HashedFile {
             });
         }
         fs_err::remove_file(&path).map_err(Error::CachedFileDetach)?;
-        create_new_file(&path, &self.path)
-            .map_err(|err| match err {
-                Error::Io(err) => Error::CachedFileDetach(err),
-                err => err,
-            })?
+        fs_err::File::create_new(&path)
+            .map_err(Error::CachedFileDetach)?
             .write_all(buffer)
             .map_err(Error::CachedFileDetach)?;
         self.linked = false;
@@ -267,39 +264,64 @@ pub(super) fn validate_file_entry(
     Ok(())
 }
 
-/// An entry size that leaves room in the buffer for an extra byte.
-pub(crate) struct BufferedSize(usize);
-
-impl BufferedSize {
-    pub(crate) fn new(size: u64) -> Option<Self> {
-        let size = usize::try_from(size).ok()?;
-        (size < super::HASH_BUFFER_SIZE).then_some(Self(size))
-    }
-}
-
 /// A small ZIP entry whose uncompressed size and CRC have been verified.
 pub(crate) struct BufferedEntry<'a> {
     bytes: &'a [u8],
 }
 
 impl<'a> BufferedEntry<'a> {
-    pub(crate) async fn read<R: futures::AsyncBufRead + Unpin>(
+    /// Keep an extra byte to catch a ZIP header that understates the size.
+    fn buffer(size: u64, scratch: &'a mut Vec<u8>) -> Option<&'a mut [u8]> {
+        let size = usize::try_from(size).ok()?;
+        if size >= super::HASH_BUFFER_SIZE {
+            return None;
+        }
+        scratch.resize(super::HASH_BUFFER_SIZE, 0);
+        Some(&mut scratch[..=size])
+    }
+
+    /// Check the indexed entry before seeking. A large entry will use the
+    /// ordinary copy path and should only open its ZIP reader once.
+    pub(super) fn try_read_indexed<R: futures::AsyncBufRead + futures::AsyncSeek + Unpin>(
+        archive: &mut async_zip::base::read::seek::ZipFileReader<R>,
+        index: usize,
+        path: &SanitizedArchivePath,
+        scratch: &'a mut Vec<u8>,
+    ) -> Result<Option<Self>, Error> {
+        let size = archive.file().entries()[index].uncompressed_size();
+        let Some(buffer) = Self::buffer(size, scratch) else {
+            return Ok(None);
+        };
+        futures::executor::block_on(std::pin::pin!(async move {
+            let mut reader = archive.reader_with_entry(index).await?;
+            Self::read(&mut reader, path, buffer).await.map(Some)
+        }))
+    }
+
+    /// Leave a streamed entry untouched if it needs the ordinary copy path.
+    pub(crate) async fn try_read<R: futures::AsyncBufRead + Unpin>(
         reader: &mut ZipEntryReader<'_, R, WithEntry<'_>>,
         path: &SanitizedArchivePath,
-        buffer: &'a mut Vec<u8>,
-        size: BufferedSize,
+        scratch: &'a mut Vec<u8>,
+    ) -> Result<Option<Self>, Error> {
+        let Some(buffer) = Self::buffer(reader.entry().uncompressed_size(), scratch) else {
+            return Ok(None);
+        };
+        Self::read(reader, path, buffer).await.map(Some)
+    }
+
+    async fn read<R: futures::AsyncBufRead + Unpin>(
+        reader: &mut ZipEntryReader<'_, R, WithEntry<'_>>,
+        path: &SanitizedArchivePath,
+        buffer: &'a mut [u8],
     ) -> Result<Self, Error> {
-        let limit = size.0 + 1;
         let size = reader.entry().uncompressed_size();
-        buffer.resize(super::HASH_BUFFER_SIZE, 0);
-        let read = super::read_exact_or_eof(
-            std::pin::pin!((&mut *reader).compat()),
-            &mut buffer[..limit],
-        )
-        .await
-        .map_err(Error::io_or_zip)?;
+        debug_assert_eq!(size, (buffer.len() - 1) as u64);
+        let read = super::read_exact_or_eof(std::pin::pin!((&mut *reader).compat()), buffer)
+            .await
+            .map_err(Error::io_or_zip)?;
         // We stopped one byte past the declared size without measuring the full entry.
-        if read == limit {
+        if read == buffer.len() {
             return Err(Error::UncompressedSizeExceeded {
                 path: path.to_path_buf(),
                 expected: size,
