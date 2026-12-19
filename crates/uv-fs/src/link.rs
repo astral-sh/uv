@@ -364,8 +364,17 @@ where
     let mut state = LinkState::new(mode);
 
     #[cfg(target_os = "linux")]
-    let roots = std::cell::OnceCell::new();
-    for entry in WalkDir::new(src) {
+    let mut handles = std::cell::OnceCell::new();
+    let entries = WalkDir::new(src);
+    // WalkDir normally keeps up to ten directory streams open. Leave two
+    // of those slots for the hardlink roots on deep trees.
+    #[cfg(target_os = "linux")]
+    let entries = if matches!(mode, LinkMode::Hardlink | LinkMode::Clone) {
+        entries.max_open(8)
+    } else {
+        entries
+    };
+    for entry in entries {
         let entry = entry.map_err(|err| LinkError::WalkDir {
             path: src.to_path_buf(),
             err,
@@ -373,6 +382,37 @@ where
 
         let path = entry.path();
         let relative = path.strip_prefix(src).expect("walkdir starts with root");
+
+        // Only open the roots after a successful hardlink. Cross-device installs
+        // can switch to copying without opening either directory.
+        #[cfg(target_os = "linux")]
+        if state.mode == LinkMode::Hardlink
+            && state.attempt == LinkAttempt::Subsequent
+            && entry.file_type().is_file()
+            && let Some(roots) = handles.get_or_init(|| HardlinkRoots::open(src, dst))
+        {
+            // Copies need additional descriptors. Give these back first, including
+            // before any error recovery that might copy a file.
+            if (options.needs_mutable_copy)(path) {
+                handles.take();
+                copy_file(path, &dst.join(relative), options)?;
+                continue;
+            }
+            let Err(err) = roots.link(relative) else {
+                continue;
+            };
+
+            // Use the normal path for the rest of the walk. A merge can go
+            // straight to atomic replacement without another failed link.
+            handles = std::cell::OnceCell::from(None);
+            if err == rustix::io::Errno::EXIST
+                && options.on_existing_directory == OnExistingDirectory::Merge
+            {
+                state = atomic_hardlink_overwrite(path, &dst.join(relative), state)?;
+                continue;
+            }
+            // Retry with the full paths to report them on error and handle link limits.
+        }
         let target = dst.join(relative);
 
         if entry.file_type().is_dir() {
@@ -383,22 +423,6 @@ where
             continue;
         }
 
-        // Wait for a successful hardlink before opening the roots. In particular, a
-        // cross-device install can switch to copying without opening either directory.
-        #[cfg(target_os = "linux")]
-        if state.mode == LinkMode::Hardlink
-            && state.attempt == LinkAttempt::Subsequent
-            && entry.file_type().is_file()
-            && let Some(roots) = roots.get_or_init(|| HardlinkRoots::open(src, dst))
-        {
-            state = hardlink_file_with_fallback(path, &target, state, options, |from, to| {
-                // Retry with the full paths to report them on error and handle link limits.
-                roots
-                    .link(relative)
-                    .or_else(|_| try_hardlink_file(from, to))
-            })?;
-            continue;
-        }
         state = link_file(path, &target, state, options)?;
     }
 
@@ -455,9 +479,7 @@ where
 {
     match state.mode {
         LinkMode::Clone => reflink_file_with_fallback(path, target, state, options),
-        LinkMode::Hardlink => {
-            hardlink_file_with_fallback(path, target, state, options, try_hardlink_file)
-        }
+        LinkMode::Hardlink => hardlink_file_with_fallback(path, target, state, options),
         LinkMode::Symlink => symlink_file_with_fallback(path, target, state, options),
         LinkMode::Copy => {
             copy_file(path, target, options)?;
@@ -694,7 +716,6 @@ fn hardlink_file_with_fallback<F>(
     target: &Path,
     state: LinkState,
     options: &LinkOptions<'_, F>,
-    hardlink: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> Result<LinkState, LinkError>
 where
     F: Fn(&Path) -> bool,
@@ -706,7 +727,7 @@ where
 
     match state.attempt {
         LinkAttempt::Initial => {
-            if let Err(err) = hardlink(path, target) {
+            if let Err(err) = try_hardlink_file(path, target) {
                 if err.kind() == io::ErrorKind::AlreadyExists
                     && options.on_existing_directory == OnExistingDirectory::Merge
                 {
@@ -726,7 +747,7 @@ where
             }
         }
         LinkAttempt::Subsequent => {
-            if let Err(err) = hardlink(path, target) {
+            if let Err(err) = try_hardlink_file(path, target) {
                 if err.kind() == io::ErrorKind::AlreadyExists
                     && options.on_existing_directory == OnExistingDirectory::Merge
                 {
@@ -1051,6 +1072,25 @@ mod tests {
                 assert_eq!(src_meta.ino(), dst_meta.ino());
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_hardlink_relative() {
+        use std::os::unix::fs::MetadataExt;
+
+        let src = test_tempdir();
+        let dst = test_tempdir();
+        create_test_tree(src.path());
+        fs_err::create_dir(dst.path().join("subdir")).unwrap();
+        let roots = HardlinkRoots::open(src.path(), dst.path()).unwrap();
+        let file = Path::new("subdir/nested.txt");
+        roots.link(file).unwrap();
+        assert_eq!(
+            fs_err::metadata(src.path().join(file)).unwrap().ino(),
+            fs_err::metadata(dst.path().join(file)).unwrap().ino()
+        );
+        assert_eq!(roots.link(file), Err(rustix::io::Errno::EXIST));
     }
 
     #[test]
