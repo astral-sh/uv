@@ -348,6 +348,9 @@ where
     walk_and_link(src, dst, LinkMode::Clone, options)
 }
 
+/// Keep the Linux descriptor budget in sync with the directory walker.
+const MAX_OPEN_DIRECTORIES: usize = 10;
+
 /// Walk a directory tree and link each file using the given starting [`LinkMode`].
 ///
 /// The [`LinkState`] tracks the active strategy and automatically falls back via
@@ -365,7 +368,7 @@ where
 
     #[cfg(target_os = "linux")]
     let mut handles = HardlinkHandles::Closed;
-    for entry in WalkDir::new(src) {
+    for entry in WalkDir::new(src).max_open(MAX_OPEN_DIRECTORIES) {
         let entry = entry.map_err(|err| LinkError::WalkDir {
             path: src.to_path_buf(),
             err,
@@ -741,13 +744,13 @@ impl HardlinkHandles {
     }
 
     fn can_open(limit: nix::sys::resource::rlim_t, used: u64, threads: u64) -> bool {
-        // Allow for ten directory streams, both roots and an atomic copy.
+        // Allow for the open directory streams, both roots and an atomic copy.
         // Another installer may also be removing a wheel's .data tree.
         // Recursive removal can hold one descriptor per directory, up to
         // PATH_MAX / 2 components with one-byte names and separators.
         // The filesystem API is also used outside the installer pool, so
         // conservatively account for all live threads without assuming a pool size.
-        const WALK: u128 = 16;
+        const WALK: u128 = MAX_OPEN_DIRECTORIES as u128 + 6;
         const OTHER_THREAD: u128 = WALK + (PATH_MAX / 2) as u128;
         // Older kernels may not report these counts. Keep the ordinary walk.
         if used == 0 || threads == 0 {
@@ -1204,7 +1207,26 @@ mod tests {
         fs_err::create_dir(dst.path().join("subdir")).unwrap();
         let roots = HardlinkRoots::open(src.path(), dst.path()).unwrap();
         let file = Path::new("subdir/nested.txt");
-        roots.link(file).unwrap();
+        let mut handles = HardlinkHandles::Open(roots);
+        let state = LinkState::new(LinkMode::Hardlink).mode_working();
+        let options = LinkOptions::new(LinkMode::Hardlink)
+            .with_on_existing_directory(OnExistingDirectory::Merge);
+        let link = |handles: &mut HardlinkHandles| {
+            handles
+                .link(
+                    src.path(),
+                    dst.path(),
+                    &src.path().join(file),
+                    file,
+                    state,
+                    &options,
+                )
+                .unwrap();
+        };
+        link(&mut handles);
+        let HardlinkHandles::Open(roots) = &handles else {
+            panic!("Successful links should keep the directories open");
+        };
         assert_eq!(
             fs_err::metadata(src.path().join(file)).unwrap().ino(),
             fs_err::metadata(dst.path().join(file)).unwrap().ino()
@@ -1214,20 +1236,7 @@ mod tests {
         // A collision in merge mode disables root handles for the rest of this walk.
         fs_err::remove_file(dst.path().join(file)).unwrap();
         fs_err::write(dst.path().join(file), b"existing").unwrap();
-        let mut handles = HardlinkHandles::Open(roots);
-        let state = LinkState::new(LinkMode::Hardlink).mode_working();
-        let options = LinkOptions::new(LinkMode::Hardlink)
-            .with_on_existing_directory(OnExistingDirectory::Merge);
-        handles
-            .link(
-                src.path(),
-                dst.path(),
-                &src.path().join(file),
-                file,
-                state,
-                &options,
-            )
-            .unwrap();
+        link(&mut handles);
         assert_matches!(handles, HardlinkHandles::Disabled);
         handles.release();
         assert_matches!(handles, HardlinkHandles::Disabled);
