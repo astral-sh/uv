@@ -377,17 +377,12 @@ where
         // Wait for confirmation so a cross-device install can switch to
         // copying without opening the directories.
         #[cfg(target_os = "linux")]
-        if state.mode == LinkMode::Hardlink
+        if !matches!(handles, HardlinkHandles::Disabled)
+            && state.mode == LinkMode::Hardlink
             && state.attempt == LinkAttempt::Subsequent
             && entry.file_type().is_file()
         {
-            let target = HardlinkTarget::Relative {
-                src,
-                dst,
-                relative,
-                handles: &mut handles,
-            };
-            state = hardlink_file_with_fallback(path, target, state, options)?;
+            state = handles.link(src, dst, path, relative, state, options)?;
             continue;
         }
 
@@ -434,9 +429,7 @@ where
 {
     match state.mode {
         LinkMode::Clone => reflink_file_with_fallback(path, target, state, options),
-        LinkMode::Hardlink => {
-            hardlink_file_with_fallback(path, HardlinkTarget::Path(target), state, options)
-        }
+        LinkMode::Hardlink => hardlink_file_with_fallback(path, target, state, options),
         LinkMode::Symlink => symlink_file_with_fallback(path, target, state, options),
         LinkMode::Copy => {
             copy_file(path, target, options)?;
@@ -664,6 +657,9 @@ where
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+const PATH_MAX: usize = 4096;
+
 /// Open lazily after the first successful hardlink. Don't retry a failed
 /// open or link, even if another entry requires a temporary copy.
 #[cfg(target_os = "linux")]
@@ -676,6 +672,39 @@ enum HardlinkHandles {
 
 #[cfg(target_os = "linux")]
 impl HardlinkHandles {
+    /// Link a regular file after the full-path strategy has succeeded once.
+    fn link<F>(
+        &mut self,
+        src: &Path,
+        dst: &Path,
+        path: &Path,
+        relative: &Path,
+        state: LinkState,
+        options: &LinkOptions<'_, F>,
+    ) -> Result<LinkState, LinkError>
+    where
+        F: Fn(&Path) -> bool,
+    {
+        if (options.needs_mutable_copy)(path) {
+            self.release();
+            copy_file(path, &dst.join(relative), options)?;
+            return Ok(state);
+        }
+        if let Some(roots) = self.roots(src, dst) {
+            let Err(err) = roots.link(relative) else {
+                return Ok(state);
+            };
+            // Close the handles before an atomic copy or link-limit recovery.
+            *self = Self::Disabled;
+            if err == rustix::io::Errno::EXIST
+                && options.on_existing_directory == OnExistingDirectory::Merge
+            {
+                return atomic_hardlink_overwrite(path, &dst.join(relative), state);
+            }
+        }
+        hardlink_immutable_file(path, &dst.join(relative), state, options)
+    }
+
     fn roots(&mut self, src: &Path, dst: &Path) -> Option<&HardlinkRoots> {
         if matches!(self, Self::Closed) {
             *self = if Self::has_headroom() {
@@ -715,9 +744,18 @@ impl HardlinkHandles {
     }
 
     fn can_open(limit: u64, used: u64, threads: u64) -> bool {
-        // Leave each thread room for ten directory streams, both roots and
-        // an atomic copy. Older kernels may not report the descriptor count.
-        used > 0 && threads > 0 && limit.saturating_sub(used) / 16 >= threads
+        // Allow for ten directory streams, both roots and an atomic copy.
+        // Another installer may also be removing a wheel's .data tree.
+        // Recursive removal can hold one descriptor per directory, up to
+        // PATH_MAX / 2 components with one-byte names and separators.
+        const WALK: u64 = 16;
+        const OTHER_THREAD: u64 = WALK + (PATH_MAX / 2) as u64;
+        // Older kernels may not report these counts. Keep the ordinary walk.
+        if used == 0 || threads == 0 {
+            return false;
+        }
+        let spare = limit.saturating_sub(used);
+        spare >= WALK && (spare - WALK) / OTHER_THREAD >= threads - 1
     }
 }
 
@@ -734,8 +772,6 @@ struct HardlinkRoots {
 impl HardlinkRoots {
     fn open(src: &Path, dst: &Path) -> Option<Self> {
         use rustix::fs::{Mode, OFlags, open};
-        const PATH_MAX: usize = 4096;
-
         // O_PATH does not require read access. If a root is a symlink or the
         // descriptors are unavailable, keep using the full paths.
         let flags = OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::PATH | OFlags::NOFOLLOW;
@@ -760,84 +796,71 @@ impl HardlinkRoots {
     }
 }
 
-#[cfg_attr(not(target_os = "linux"), derive(Clone, Copy))]
-enum HardlinkTarget<'a> {
-    Path(&'a Path),
-    #[cfg(target_os = "linux")]
-    Relative {
-        src: &'a Path,
-        dst: &'a Path,
-        relative: &'a Path,
-        handles: &'a mut HardlinkHandles,
-    },
-}
-
-/// Attempt to hardlink a file. Copy mutable files and replace existing
-/// destinations atomically when merging into an existing directory.
+/// Attempt to hard link a single file, falling back via [`link_file`] on failure.
+///
+/// Files matching the [`LinkOptions::needs_mutable_copy`] predicate are always copied
+/// to avoid mutating the source through a hard link.
 fn hardlink_file_with_fallback<F>(
     path: &Path,
-    target: HardlinkTarget<'_>,
+    target: &Path,
     state: LinkState,
     options: &LinkOptions<'_, F>,
 ) -> Result<LinkState, LinkError>
 where
     F: Fn(&Path) -> bool,
 {
-    let mutable = (options.needs_mutable_copy)(path);
-    let merge = options.on_existing_directory == OnExistingDirectory::Merge;
-    #[cfg(target_os = "linux")]
-    let full_path;
-    let (target, collision) = match target {
-        HardlinkTarget::Path(target) => (target, false),
-        #[cfg(target_os = "linux")]
-        HardlinkTarget::Relative {
-            src,
-            dst,
-            relative,
-            handles,
-        } => {
-            let mut collision = false;
-            if mutable {
-                // Give back the two descriptors before opening the files for the copy.
-                handles.release();
-            } else if let Some(roots) = handles.roots(src, dst) {
-                let Err(err) = roots.link(relative) else {
-                    return Ok(state.mode_working());
-                };
-                // A failed link can also fall back to copying. Keep using full paths
-                // for this walk so we don't repeatedly reopen the directories.
-                *handles = HardlinkHandles::Disabled;
-                collision = err == rustix::io::Errno::EXIST;
-            }
-            full_path = dst.join(relative);
-            (full_path.as_path(), collision)
-        }
-    };
-
-    if mutable {
+    if (options.needs_mutable_copy)(path) {
         copy_file(path, target, options)?;
         return Ok(state);
     }
 
-    // Don't repeat a failed link if we already know to replace the destination.
-    // Other errors need the full paths for diagnostics and link-limit recovery.
-    if !collision || !merge {
-        match try_hardlink_file(path, target) {
-            Ok(()) => return Ok(state.mode_working()),
-            Err(err) if merge && err.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(err) if state.attempt == LinkAttempt::Initial => {
-                debug!(
-                    "Failed to hard link `{0}` to `{1}`: {err}, falling back to copy",
-                    path.display(),
-                    target.display()
-                );
-                warn_copy_fallback("hardlink");
-                return link_file(path, target, state.next_mode(), options);
+    hardlink_immutable_file(path, target, state, options)
+}
+
+fn hardlink_immutable_file<F>(
+    path: &Path,
+    target: &Path,
+    state: LinkState,
+    options: &LinkOptions<'_, F>,
+) -> Result<LinkState, LinkError>
+where
+    F: Fn(&Path) -> bool,
+{
+    match state.attempt {
+        LinkAttempt::Initial => {
+            if let Err(err) = try_hardlink_file(path, target) {
+                if err.kind() == io::ErrorKind::AlreadyExists
+                    && options.on_existing_directory == OnExistingDirectory::Merge
+                {
+                    atomic_hardlink_overwrite(path, target, state)
+                } else {
+                    debug!(
+                        "Failed to hard link `{}` to `{}`: {}; falling back to copy",
+                        path.display(),
+                        target.display(),
+                        err
+                    );
+                    warn_copy_fallback("hardlink");
+                    link_file(path, target, state.next_mode(), options)
+                }
+            } else {
+                Ok(state.mode_working())
             }
-            Err(err) => return Err(LinkError::Io(err)),
+        }
+        LinkAttempt::Subsequent => {
+            if let Err(err) = try_hardlink_file(path, target) {
+                if err.kind() == io::ErrorKind::AlreadyExists
+                    && options.on_existing_directory == OnExistingDirectory::Merge
+                {
+                    atomic_hardlink_overwrite(path, target, state)
+                } else {
+                    Err(LinkError::Io(err))
+                }
+            } else {
+                Ok(state)
+            }
         }
     }
-    atomic_hardlink_overwrite(path, target, state)
 }
 
 /// Attempt to symlink a single file, falling back via [`link_file`] on failure.
@@ -1188,13 +1211,35 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn test_hardlink_headroom() {
-        assert!(!HardlinkHandles::can_open(191, 128, 4));
-        assert!(HardlinkHandles::can_open(192, 128, 4));
-        assert!(!HardlinkHandles::can_open(1024, 0, 4));
-        assert!(!HardlinkHandles::can_open(1024, 128, 0));
+        assert!(!HardlinkHandles::can_open(40, 6, 2));
+        assert!(!HardlinkHandles::can_open(6335, 128, 4));
+        assert!(HardlinkHandles::can_open(6336, 128, 4));
+        assert!(!HardlinkHandles::can_open(16384, 0, 4));
+        assert!(!HardlinkHandles::can_open(16384, 128, 0));
         let mut handles = HardlinkHandles::Disabled;
         handles.release();
         assert_matches!(handles, HardlinkHandles::Disabled);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mutable_copy_releases_hardlink_handles() -> Result<(), LinkError> {
+        let src = test_tempdir();
+        let dst = test_tempdir();
+        let record = Path::new("RECORD");
+        let path = src.path().join(record);
+        fs_err::write(&path, b"original")?;
+        let roots = HardlinkRoots::open(src.path(), dst.path()).unwrap();
+        let mut handles = HardlinkHandles::Open(roots);
+        let options = LinkOptions::new(LinkMode::Hardlink)
+            .with_on_existing_directory(OnExistingDirectory::Merge)
+            .with_mutable_copy_filter(|path: &Path| path.ends_with("RECORD"));
+        let state = LinkState::new(LinkMode::Hardlink).mode_working();
+        handles.link(src.path(), dst.path(), &path, record, state, &options)?;
+        assert_matches!(handles, HardlinkHandles::Closed);
+        fs_err::write(dst.path().join(record), b"modified")?;
+        assert_eq!(fs_err::read(&path)?, b"original");
+        Ok(())
     }
 
     #[test]
