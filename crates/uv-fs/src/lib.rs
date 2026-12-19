@@ -621,7 +621,7 @@ fn copy_atomic_sync_inner(
     }
 
     #[cfg(any(target_os = "linux", windows))]
-    let temp_path = copy_to_tempfile(
+    let temp_file = copy_to_tempfile(
         from,
         parent,
         #[cfg(windows)]
@@ -648,18 +648,18 @@ fn copy_atomic_sync_inner(
 
     // Keep `fs::copy` for native operations like `fcopyfile` on macOS.
     #[cfg(not(any(target_os = "linux", windows)))]
-    let temp_path = {
+    let temp_file = {
         let temp_file = tempfile_in(parent)?;
         fs_err::copy(from, &temp_file)?;
-        temp_file.into_temp_path()
+        temp_file
     };
 
-    persist_path_with_retry_sync(temp_path, to)
+    persist_with_retry_sync(temp_file, to)
 }
 
 /// Copy a regular file into a new temporary file in `parent` with the source permissions.
 #[cfg(target_os = "linux")]
-fn copy_to_tempfile(from: &Path, parent: &Path) -> io::Result<TempPath> {
+fn copy_to_tempfile(from: &Path, parent: &Path) -> io::Result<NamedTempFile> {
     let source = fs_err::File::open(from)?;
     let metadata = source.metadata()?;
     if !metadata.is_file() {
@@ -674,7 +674,7 @@ fn copy_to_tempfile(from: &Path, parent: &Path) -> io::Result<TempPath> {
     // Match fs::copy even when the umask restricts the initial permissions.
     target.set_permissions(metadata.permissions())?;
     io::copy(&mut source.file(), &mut target)?;
-    Ok(temp_file.into_temp_path())
+    Ok(temp_file)
 }
 
 #[cfg(windows)]

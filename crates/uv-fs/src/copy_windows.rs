@@ -4,7 +4,6 @@ use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
-use fs_err::os::windows::fs::OpenOptionsExt;
 use windows::Wdk::Storage::FileSystem::{
     FILE_EA_INFORMATION, FileEaInformation, NtQueryInformationFile,
 };
@@ -14,13 +13,12 @@ use windows::Win32::Security::{
     SECURITY_DESCRIPTOR_RELATIVE,
 };
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
-    FILE_ATTRIBUTE_TEMPORARY, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STREAM_INFO, FileStreamInfo,
-    GetFileInformationByHandleEx,
+    FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_STREAM_INFO,
+    FileStreamInfo, GetFileInformationByHandleEx,
 };
 use windows::Win32::System::IO::IO_STATUS_BLOCK;
 
-use crate::{TempPath, verbatim_path};
+use crate::{NamedTempFile, tempfile_in};
 
 // For large files, CopyFileExW's higher throughput outweighs the cost of reopening the file.
 const NATIVE_COPY_MIN_SIZE: u64 = 1024 * 1024;
@@ -29,29 +27,12 @@ pub(super) fn copy_to_tempfile(
     from: &Path,
     parent: &Path,
     size_hint: Option<u64>,
-) -> io::Result<TempPath> {
-    let (file, path) = tempfile::Builder::new()
-        .make_in(verbatim_path(parent), create_new)?
-        .into_parts();
-    let result = copy_into(from, &file, size_hint);
-    // Close the handle before the path guard tries to remove a failed copy.
-    drop(file);
-    result?;
-    Ok(path)
-}
+) -> io::Result<NamedTempFile> {
+    // Reserve the name with create_new because CopyFileExW can follow a dangling
+    // symlink even with COPY_FILE_FAIL_IF_EXISTS. Keep the default sharing flags
+    // because denying FILE_SHARE_DELETE slows down CopyFileExW.
+    let file = tempfile_in(parent)?;
 
-fn create_new(path: &Path) -> io::Result<fs_err::File> {
-    // CopyFileExW can succeed on a dangling symlink even with COPY_FILE_FAIL_IF_EXISTS.
-    // Reserve the name exclusively and deny deletion while the native fallback reopens it.
-    fs_err::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
-        .attributes(FILE_ATTRIBUTE_TEMPORARY.0)
-        .open(path)
-}
-
-fn copy_into(from: &Path, file: &fs_err::File, size_hint: Option<u64>) -> io::Result<()> {
     // A stale size can safely select CopyFileExW. Check the open handle before
     // copying the data ourselves, since the file may have changed or be a symlink.
     if size_hint.is_none_or(|size| size < NATIVE_COPY_MIN_SIZE) {
@@ -62,15 +43,16 @@ fn copy_into(from: &Path, file: &fs_err::File, size_hint: Option<u64>) -> io::Re
             && let Ok(modified) = metadata.modified()
             && can_copy_data(&source, &metadata)
         {
-            io::copy(&mut source.file(), &mut file.file())?;
+            io::copy(&mut source.file(), &mut file.as_file())?;
             // CopyFileExW preserves the modification time, but leaves creation and
             // access times to the new file.
-            return file.set_modified(modified);
+            file.as_file().set_modified(modified)?;
+            return Ok(file);
         }
     }
 
-    fs_err::copy(from, file.path())?;
-    Ok(())
+    fs_err::copy(from, &file)?;
+    Ok(file)
 }
 
 // A filesystem without write times reports zero. Windows also reserves negative
@@ -133,12 +115,14 @@ mod tests {
     use std::io::Seek;
     use std::time::{Duration, SystemTime};
 
+    use fs_err::os::windows::fs::OpenOptionsExt;
     use test_case::test_case;
     use windows::Wdk::Storage::FileSystem::{NtQueryEaFile, NtSetEaFile};
     use windows::Win32::Foundation::{
         ERROR_PRIVILEGE_NOT_HELD, STATUS_EAS_NOT_SUPPORTED, STATUS_INVALID_DEVICE_REQUEST,
         STATUS_NOT_SUPPORTED,
     };
+    use windows::Win32::Storage::FileSystem::DELETE;
 
     use super::*;
     use crate::copy_atomic_sync;
@@ -148,14 +132,13 @@ mod tests {
     #[test_case(1, Some(1), false; "small file with traversal size")]
     #[test_case(1, Some(NATIVE_COPY_MIN_SIZE), true; "file shrank")]
     #[test_case(NATIVE_COPY_MIN_SIZE, Some(1), true; "file grew")]
-    fn copy_into_selects_native_copy_by_size(
+    fn copy_to_tempfile_selects_native_copy_by_size(
         size: u64,
         size_hint: Option<u64>,
         native: bool,
     ) -> io::Result<()> {
         let tempdir = tempfile::tempdir()?;
         let source = tempdir.path().join("source");
-        let destination = tempdir.path().join("destination");
         let contents = vec![0xab; usize::try_from(size).expect("test file size fits in usize")];
         fs_err::write(&source, &contents)?;
 
@@ -171,13 +154,28 @@ mod tests {
             }
         }
 
-        let mut file = create_new(&destination)?;
-        copy_into(&source, &file, size_hint)?;
+        let file = copy_to_tempfile(&source, tempdir.path(), size_hint)?;
         // Only writing through the reserved handle advances its file pointer.
         // CopyFileExW opens a separate handle to the same destination.
-        assert_eq!(file.stream_position()?, if native { 0 } else { size });
-        drop(file);
-        assert_eq!(fs_err::read(&destination)?, contents);
+        assert_eq!(
+            file.as_file().stream_position()?,
+            if native { 0 } else { size }
+        );
+        assert_eq!(fs_err::read(file.into_temp_path())?, contents);
+        Ok(())
+    }
+
+    #[test]
+    fn native_copy_shares_delete_access() -> io::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let source = tempdir.path().join("source");
+        fs_err::write(&source, "contents")?;
+
+        let file = copy_to_tempfile(&source, tempdir.path(), Some(NATIVE_COPY_MIN_SIZE))?;
+        // Opening the same path for DELETE requires FILE_SHARE_DELETE on the first handle.
+        fs_err::OpenOptions::new()
+            .access_mode(DELETE.0)
+            .open(&file)?;
         Ok(())
     }
 
@@ -242,20 +240,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn create_new_rejects_existing_file() -> io::Result<()> {
-        let tempdir = tempfile::tempdir()?;
-        let candidate = tempdir.path().join("candidate");
-        fs_err::write(&candidate, "original")?;
-
-        let error = create_new(&candidate).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(fs_err::read_to_string(&candidate)?, "original");
-        Ok(())
-    }
-
-    #[test]
-    fn copy_follows_symlinks_only_at_the_source() -> io::Result<()> {
+    #[test_case(8; "small file")]
+    #[test_case(NATIVE_COPY_MIN_SIZE; "native copy")]
+    fn copy_follows_symlinks_only_at_the_source(size: u64) -> io::Result<()> {
         let tempdir = tempfile::tempdir()?;
         let file = tempdir.path().join("file");
         let link = tempdir.path().join("link");
@@ -272,14 +259,17 @@ mod tests {
             return Err(error);
         }
 
-        create_new(&link).expect_err("A dangling symlink occupies the candidate path");
-        assert!(link.is_symlink());
-        assert!(!target.try_exists()?);
-
-        fs_err::write(&target, "contents")?;
+        let contents = vec![0xab; usize::try_from(size).expect("test file size fits in usize")];
+        fs_err::write(&target, &contents)?;
         copy_atomic_sync(&link, &file)?;
         assert!(fs_err::symlink_metadata(&file)?.is_file());
-        assert_eq!(fs_err::read_to_string(&file)?, "contents");
+        assert_eq!(fs_err::read(&file)?, contents);
+
+        fs_err::remove_file(&target)?;
+        copy_atomic_sync(&file, &link)?;
+        assert!(fs_err::symlink_metadata(&link)?.is_file());
+        assert_eq!(fs_err::read(&link)?, contents);
+        assert!(!target.try_exists()?);
         Ok(())
     }
 
