@@ -439,7 +439,7 @@ jobs:
           cross build --target x86_64-unknown-freebsd --profile no-debug
 
       - name: Test in Firecracker VM
-        uses: acj/freebsd-firecracker-action@ba4f70408ef1d979acdd7bd36fc4b27e06fe5abe # v0.12.0
+        uses: acj/freebsd-firecracker-action@301e9677ce206307d6458a5e6b0a88bec97fe227 # v0.13.1
         with:
           verbose: false
           checkout: false
