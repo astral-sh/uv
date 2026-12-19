@@ -304,6 +304,10 @@ impl<'a> BufferedEntry<'a> {
         path: &SanitizedArchivePath,
         scratch: &'a mut Vec<u8>,
     ) -> Result<Option<Self>, Error> {
+        // With a data descriptor, the size and checksum can follow the payload.
+        if reader.entry().data_descriptor() {
+            return Ok(None);
+        }
         let Some(buffer) = Self::buffer(reader.entry().uncompressed_size(), scratch) else {
             return Ok(None);
         };
