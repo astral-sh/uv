@@ -429,7 +429,10 @@ where
 {
     match state.mode {
         LinkMode::Clone => reflink_file_with_fallback(path, target, state, options),
-        LinkMode::Hardlink => hardlink_file_with_fallback(path, target, state, options),
+        LinkMode::Hardlink => {
+            let needs_copy = (options.needs_mutable_copy)(path);
+            hardlink_file_with_fallback(path, target, state, options, needs_copy)
+        }
         LinkMode::Symlink => symlink_file_with_fallback(path, target, state, options),
         LinkMode::Copy => {
             copy_file(path, target, options)?;
@@ -685,24 +688,18 @@ impl HardlinkHandles {
     where
         F: Fn(&Path) -> bool,
     {
-        if (options.needs_mutable_copy)(path) {
+        let needs_copy = (options.needs_mutable_copy)(path);
+        if needs_copy {
             self.release();
-            copy_file(path, &dst.join(relative), options)?;
-            return Ok(state);
-        }
-        if let Some(roots) = self.roots(src, dst) {
-            let Err(err) = roots.link(relative) else {
+        } else if let Some(roots) = self.roots(src, dst) {
+            if roots.link(relative).is_ok() {
                 return Ok(state);
-            };
-            // Close the handles before an atomic copy or link-limit recovery.
-            *self = Self::Disabled;
-            if err == rustix::io::Errno::EXIST
-                && options.on_existing_directory == OnExistingDirectory::Merge
-            {
-                return atomic_hardlink_overwrite(path, &dst.join(relative), state);
             }
+            // Release both descriptors and retry once by full path. Keep
+            // merge collisions and link-limit recovery in the ordinary strategy.
+            *self = Self::Disabled;
         }
-        hardlink_immutable_file(path, &dst.join(relative), state, options)
+        hardlink_file_with_fallback(path, &dst.join(relative), state, options, needs_copy)
     }
 
     fn roots(&mut self, src: &Path, dst: &Path) -> Option<&HardlinkRoots> {
@@ -810,27 +807,16 @@ fn hardlink_file_with_fallback<F>(
     target: &Path,
     state: LinkState,
     options: &LinkOptions<'_, F>,
+    needs_copy: bool,
 ) -> Result<LinkState, LinkError>
 where
     F: Fn(&Path) -> bool,
 {
-    if (options.needs_mutable_copy)(path) {
+    if needs_copy {
         copy_file(path, target, options)?;
         return Ok(state);
     }
 
-    hardlink_immutable_file(path, target, state, options)
-}
-
-fn hardlink_immutable_file<F>(
-    path: &Path,
-    target: &Path,
-    state: LinkState,
-    options: &LinkOptions<'_, F>,
-) -> Result<LinkState, LinkError>
-where
-    F: Fn(&Path) -> bool,
-{
     match state.attempt {
         LinkAttempt::Initial => {
             if let Err(err) = try_hardlink_file(path, target) {
@@ -1180,19 +1166,43 @@ mod tests {
         }
     }
 
+    /// Probe the syscall independently. Once it works, opening a known
+    /// directory with the production flags must succeed too.
+    #[cfg(target_os = "linux")]
+    fn hardlink_directories() -> Option<(TempDir, TempDir)> {
+        use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+        use rustix::io::Errno;
+        let tmp = fs_err::canonicalize(std::env::temp_dir()).unwrap();
+        match openat2(
+            CWD,
+            &tmp,
+            OFlags::PATH,
+            Mode::empty(),
+            ResolveFlags::empty(),
+        ) {
+            Ok(_) => Some((
+                TempDir::new_in(&tmp).unwrap(),
+                TempDir::new_in(&tmp).unwrap(),
+            )),
+            Err(Errno::NOSYS | Errno::PERM | Errno::ACCESS) => {
+                eprintln!("Skipping: openat2 is unavailable");
+                None
+            }
+            Err(err) => panic!("Unexpected openat2 failure: {err}"),
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn test_hardlink_relative() {
         use std::os::unix::fs::MetadataExt;
 
-        let src = test_tempdir();
-        let dst = test_tempdir();
-        create_test_tree(src.path());
-        fs_err::create_dir(dst.path().join("subdir")).unwrap();
-        let Some(roots) = HardlinkRoots::open(src.path(), dst.path()) else {
-            eprintln!("Skipping: no directory-relative links on this system");
+        let Some((src, dst)) = hardlink_directories() else {
             return;
         };
+        create_test_tree(src.path());
+        fs_err::create_dir(dst.path().join("subdir")).unwrap();
+        let roots = HardlinkRoots::open(src.path(), dst.path()).unwrap();
         let file = Path::new("subdir/nested.txt");
         roots.link(file).unwrap();
         assert_eq!(
@@ -1233,17 +1243,14 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn test_hardlink_path_limit() {
-        let src = test_tempdir();
-        let dst = test_tempdir();
+        let Some((src, dst)) = hardlink_directories() else {
+            return;
+        };
         // Pad the path without creating a deep tree. Leave a short leaf so
         // only the total path length can hit a filesystem limit.
         fs_err::create_dir(dst.path().join("dir")).unwrap();
         let padding = "./".repeat(4000_usize.saturating_sub(dst.path().as_os_str().len()) / 2);
         let long = dst.path().join(padding).join("dir");
-        if HardlinkRoots::open(src.path(), dst.path()).is_none() {
-            eprintln!("Skipping: no directory-relative links on this system");
-            return;
-        }
         let roots = HardlinkRoots::open(src.path(), &long).unwrap();
         let mut leaf = "x".repeat(4095 - long.as_os_str().len() - 1);
         fs_err::write(src.path().join(&leaf), b"valid").unwrap();
@@ -1271,15 +1278,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn mutable_copy_releases_hardlink_handles() -> Result<(), LinkError> {
-        let src = test_tempdir();
-        let dst = test_tempdir();
+        let Some((src, dst)) = hardlink_directories() else {
+            return Ok(());
+        };
         let record = Path::new("RECORD");
         let path = src.path().join(record);
         fs_err::write(&path, b"original")?;
-        let Some(roots) = HardlinkRoots::open(src.path(), dst.path()) else {
-            eprintln!("Skipping: no directory-relative links on this system");
-            return Ok(());
-        };
+        let roots = HardlinkRoots::open(src.path(), dst.path()).unwrap();
         let mut handles = HardlinkHandles::Open(roots);
         let options = LinkOptions::new(LinkMode::Hardlink)
             .with_on_existing_directory(OnExistingDirectory::Merge)
