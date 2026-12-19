@@ -349,6 +349,12 @@ impl Error {
             | Self::MissingExpectedHashes { .. }
             | Self::HashesNotSupportedSourceTree(_)
             | Self::HashesNotSupportedGit(_) => true,
+            // A cache timeout is environmental even though it must not retry the download.
+            Self::Extract(_, uv_extract::Error::WriteEntry { source, .. })
+                if source.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                false
+            }
             Self::Extract(_, error) => !uv_extract::is_transport_error(error),
             Self::Build(error) => error.is_user_failure(),
             Self::InstallWheelError(error) => error.is_user_failure(),

@@ -24,7 +24,7 @@ use uv_distribution_filename::{LegacySourceDistExtension, SourceDistExtension};
 use crate::archive_path::SanitizedArchivePath;
 use crate::dirhash::{
     DirhashError, DirhashTree, HashedFile, UnhashedFile, UnzipOutput, blake3_copy_with_buffer,
-    directory_tree_from_extracted,
+    copy_with_buffer, directory_tree_from_extracted,
 };
 use crate::{Error, insecure_no_validate};
 
@@ -849,28 +849,16 @@ async fn write_entry(
         tokio::io::BufWriter::new(file)
     };
     let mut reader = reader.compat();
-    let write_error = |source| Error::write_entry(relpath.as_path(), source);
     if hash_contents {
         let (size, digest) = blake3_copy_with_buffer(&mut reader, &mut writer, copy_buffer)
             .await
             .map_err(|err| err.into_extract_error(relpath.as_path()))?;
         return Ok((size, Some(digest)));
     }
-    let mut bytes_read = 0;
-    copy_buffer.resize(DEFAULT_BUF_SIZE, 0);
-    loop {
-        let read = reader.read(copy_buffer).await.map_err(Error::io_or_zip)?;
-        if read == 0 {
-            break;
-        }
-        writer
-            .write_all(&copy_buffer[..read])
-            .await
-            .map_err(write_error)?;
-        bytes_read += read as u64;
-    }
-    writer.flush().await.map_err(write_error)?;
-    Ok((bytes_read, None))
+    let size = copy_with_buffer(&mut reader, &mut writer, copy_buffer)
+        .await
+        .map_err(|err| err.into_extract_error(relpath.as_path()))?;
+    Ok((size, None))
 }
 
 fn create_new_file(target: &Path, relpath: &SanitizedArchivePath) -> Result<fs_err::File, Error> {

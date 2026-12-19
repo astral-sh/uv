@@ -143,6 +143,35 @@ impl From<CopyError> for io::Error {
     }
 }
 
+/// Copy an unhashed ZIP entry, keeping read and write failures distinct.
+pub(crate) async fn copy_with_buffer<R, W>(
+    reader: R,
+    writer: W,
+    buffer: &mut Vec<u8>,
+) -> Result<u64, CopyError>
+where
+    R: AsyncRead,
+    W: AsyncWrite,
+{
+    let mut reader = pin!(reader);
+    let mut writer = pin!(writer);
+    buffer.resize(128 * 1024, 0);
+    let mut copied = 0;
+    loop {
+        let read = reader.read(buffer).await.map_err(CopyError::Read)?;
+        if read == 0 {
+            break;
+        }
+        writer
+            .write_all(&buffer[..read])
+            .await
+            .map_err(CopyError::Write)?;
+        copied += read as u64;
+    }
+    writer.flush().await.map_err(CopyError::Write)?;
+    Ok(copied)
+}
+
 const HASH_BUFFER_SIZE: usize = 64 * 1024;
 
 /// Copy and hash bytes with a reusable 64 KiB buffer, allocating it on the first call.

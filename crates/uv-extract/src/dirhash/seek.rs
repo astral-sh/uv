@@ -10,7 +10,7 @@ use async_zip::StoredZipEntry;
 use async_zip::base::read::seek::ZipFileReader;
 use async_zip::error::ZipError;
 use futures::executor::block_on;
-use futures::io::{AllowStdIo, AsyncReadExt, AsyncWriteExt};
+use futures::io::AllowStdIo;
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use tokio_util::compat::{FuturesAsyncReadCompatExt, FuturesAsyncWriteCompatExt};
@@ -19,7 +19,7 @@ use uv_threads::initialize_rayon_once;
 
 use super::{
     DirhashTree, ExtractedEntry, HashedFile, UnhashedFile, UnzipOutput, blake3_copy_with_buffer,
-    directory_tree_from_extracted,
+    copy_with_buffer, directory_tree_from_extracted,
 };
 use crate::archive_path::SanitizedArchivePath;
 
@@ -169,19 +169,19 @@ fn extract_entry(
         return Ok(None);
     };
 
-    let path = target.join(enclosed_name.as_path());
     if entry.dir()? {
-        create_directory_once(directories, &path)?;
+        create_directory_once(directories, target, enclosed_name.as_path())?;
         if job.hash_contents && !job.skip_validation {
             validate_directory_entry(&entry, enclosed_name.as_path())?;
         }
         return Ok(Some(ExtractedEntry::Directory(enclosed_name)));
     }
 
-    if let Some(parent) = path.parent() {
-        create_directory_once(directories, parent)?;
+    if let Some(parent) = enclosed_name.as_path().parent() {
+        create_directory_once(directories, target, parent)?;
     }
 
+    let path = target.join(enclosed_name.as_path());
     extract_file_entry(job, &entry, file_number, enclosed_name, &path).map(Some)
 }
 
@@ -199,11 +199,12 @@ fn entry_file_name(entry: &StoredZipEntry, file_number: usize) -> Result<&str, E
 /// Create a directory once across parallel extraction workers.
 fn create_directory_once(
     directories: &Mutex<FxHashSet<PathBuf>>,
+    target: &Path,
     path: &Path,
 ) -> Result<(), Error> {
     let mut directories = directories.lock().map_err(|_| directory_lock_error())?;
     if directories.insert(path.to_path_buf()) {
-        fs_err::create_dir_all(path).map_err(|err| Error::write_entry(path, err))?;
+        fs_err::create_dir_all(target.join(path)).map_err(|err| Error::write_entry(path, err))?;
     }
 
     Ok(())
@@ -322,24 +323,13 @@ async fn copy_entry(
     let mut file = job.archive.reader_with_entry(file_number).await?;
     let mut writer = AllowStdIo::new(writer);
 
-    let mut copied = 0;
-    let buffer = &mut job.buffer;
-    buffer.resize(128 * 1024, 0);
-    loop {
-        let read = file.read(buffer).await.map_err(Error::io_or_zip)?;
-        if read == 0 {
-            break;
-        }
-        writer
-            .write_all(&buffer[..read])
-            .await
-            .map_err(|err| Error::write_entry(name, err))?;
-        copied += read as u64;
-    }
-    writer
-        .flush()
-        .await
-        .map_err(|err| Error::write_entry(name, err))?;
+    let copied = copy_with_buffer(
+        (&mut file).compat(),
+        (&mut writer).compat_write(),
+        &mut job.buffer,
+    )
+    .await
+    .map_err(|err| err.into_extract_error(name))?;
     Ok((copied, file.compute_hash()))
 }
 
