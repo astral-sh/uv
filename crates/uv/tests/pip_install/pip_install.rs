@@ -2978,6 +2978,24 @@ fn reinstall_build_system() -> Result<()> {
     Ok(())
 }
 
+/// The gap for `!=1.0.*` has two `.dev0` bounds, but the requirement requests no pre-releases.
+#[test]
+fn excluded_wildcard_does_not_request_prereleases() {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("excluded/excluded-only-version.toml");
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .arg("--prerelease=disallow")
+        .arg("a!=1.0.*"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because only a==1.0.0 is available and you require a!=1.0.*, we can conclude that your requirements are unsatisfiable.
+    ");
+}
+
 /// Install a package without using the remote index
 #[test]
 fn install_no_index() {
@@ -3087,7 +3105,9 @@ async fn install_deduplicated_indices() {
         .arg("--default-index")
         .arg(redirect_server.uri())
         .arg("--index-strategy")
-        .arg("unsafe-first-match"),  // Anything but "first-index"
+        // Any strategy that queries all indexes would expose duplicates as extra requests.
+        // With `first-index`, the first hit would stop the search even without deduplication.
+        .arg("unsafe-first-match"),
         @"
     exit_code: 0 (success)
     ----- stderr -----
@@ -6051,6 +6071,26 @@ fn prerelease_package_if_necessary_or_explicit_is_deprecated_alias() {
     ");
 
     context.assert_installed("a", "1.0.0a1");
+}
+
+/// Expanding `~=1.0.0a1` introduces a synthetic `<1.1.dev0` bound that the hint should omit.
+#[test]
+fn prerelease_hint_compatible_release() {
+    let context = uv_test::test_context!("3.12");
+
+    uv_snapshot!(context.pip_install()
+        .arg("--no-index")
+        .arg("--find-links")
+        .arg(".")
+        .arg("--prerelease=disallow")
+        .arg("a~=1.0.0a1"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because a was not found in the provided package locations and you require a~=1.0.0a1, we can conclude that your requirements are unsatisfiable.
+
+    hint: `a` was requested with a pre-release marker (e.g., a~=1.0.0a1), but pre-releases weren't enabled (try: `--prerelease=allow`)
+    ");
 }
 
 /// `--prerelease=disallow` should continue to reject explicitly requested transitive
@@ -12241,7 +12281,9 @@ fn install_incompatible_python_version() {
         .arg("anyio"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: No virtual environment found for Python 3.12; run `uv venv` to create an environment, or pass `--system` to install into a non-virtual environment
+    error: No virtual environment found for Python 3.12
+
+    hint: Run `uv venv` to create an environment, or pass `--system` to install into a non-virtual environment
     "
     );
 }
@@ -12312,7 +12354,9 @@ fn install_incompatible_python_version_interpreter_broken_in_path() -> Result<()
         .env(EnvVars::UV_PYTHON_SEARCH_PATH, path.as_os_str()), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: No virtual environment found for Python 3.12; run `uv venv` to create an environment, or pass `--system` to install into a non-virtual environment
+    error: No virtual environment found for Python 3.12
+
+    hint: Run `uv venv` to create an environment, or pass `--system` to install into a non-virtual environment
     "
     );
 
@@ -19107,7 +19151,9 @@ fn install_missing_python_no_target() {
         .arg("anyio"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: No virtual environment found for Python 3.12; run `uv venv` to create an environment, or pass `--system` to install into a non-virtual environment
+    error: No virtual environment found for Python 3.12
+
+    hint: Run `uv venv` to create an environment, or pass `--system` to install into a non-virtual environment
     "
     );
 }
@@ -19762,9 +19808,9 @@ fn install_cross_device() -> anyhow::Result<()> {
     ----- stderr -----
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
-    warning: Failed to hardlink files; falling back to full copy. This may lead to degraded performance.
+    warning: Failed to hardlink files, falling back to a full copy. This may lead to degraded performance.
              If the cache and target directories are on different filesystems, hardlinking may not be supported.
-             If this is intentional, set `export UV_LINK_MODE=copy` or use `--link-mode=copy` to suppress this warning.
+      hint: If this is intentional, set `UV_LINK_MODE=copy` or use `--link-mode=copy` to suppress this warning
     Installed 1 package in [TIME]
      + iniconfig==2.0.0
     "

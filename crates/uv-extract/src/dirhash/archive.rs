@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use super::{DirhashError, DirhashTree};
+use crate::Error;
 use crate::archive_path::SanitizedArchivePath;
 
 const ARCHIVE_DIGEST_LENGTH: usize = 24;
@@ -50,16 +51,29 @@ impl From<ArchiveDigest> for String {
     }
 }
 
-/// The path and size of an extracted file, without a content hash.
+fn is_windows_executable(path: &Path) -> bool {
+    cfg!(windows)
+        && path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+}
+
+/// An extracted file without a content hash.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct UnhashedFile {
     path: PathBuf,
     size: u64,
+    executable: bool,
 }
 
 impl UnhashedFile {
-    pub(crate) fn new(path: PathBuf, size: u64) -> Self {
-        Self { path, size }
+    pub(crate) fn new(path: PathBuf, size: u64, executable: bool) -> Self {
+        let executable = executable || is_windows_executable(&path);
+        Self {
+            path,
+            size,
+            executable,
+        }
     }
 
     /// Return the path of the extracted file within the archive.
@@ -70,6 +84,11 @@ impl UnhashedFile {
     /// Return the size of the extracted file in bytes.
     pub fn size(&self) -> u64 {
         self.size
+    }
+
+    /// Return whether the archive marks this file executable, or it is a Windows executable.
+    pub fn is_executable(&self) -> bool {
+        self.executable
     }
 }
 
@@ -89,12 +108,7 @@ impl HashedFile {
         digest: blake3::Hash,
         executable: bool,
     ) -> Self {
-        let executable = executable
-            || (cfg!(windows)
-                && path
-                    .as_path()
-                    .extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("exe")));
+        let executable = executable || is_windows_executable(path.as_path());
         Self {
             path,
             size,
@@ -128,6 +142,57 @@ impl HashedFile {
     pub fn size(&self) -> u64 {
         self.size
     }
+}
+
+/// A successfully extracted file, or an explicit directory that can affect the digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExtractedEntry {
+    Unhashed(UnhashedFile),
+    Hashed(HashedFile),
+    Directory(SanitizedArchivePath),
+}
+
+/// Validate the copied size and CRC for a file entry.
+pub(super) fn validate_file_entry(
+    path: &Path,
+    copied: u64,
+    expected_size: u64,
+    computed_crc32: u32,
+    expected_crc32: u32,
+) -> Result<(), Error> {
+    if copied != expected_size {
+        return Err(Error::BadUncompressedSize {
+            path: path.to_path_buf(),
+            computed: copied,
+            expected: expected_size,
+        });
+    }
+
+    if computed_crc32 != expected_crc32 {
+        return Err(Error::BadCrc32 {
+            path: path.to_path_buf(),
+            computed: computed_crc32,
+            expected: expected_crc32,
+        });
+    }
+
+    Ok(())
+}
+
+/// Set all executable bits on a private file, as pip does for wheel entries.
+/// See <https://github.com/pypa/pip/blob/3898741e29b7279e7bffe044ecfbe20f6a438b1e/src/pip/_internal/utils/unpacking.py#L88-L100>.
+#[cfg(unix)]
+pub(crate) fn make_executable(path: &Path) -> Result<(), Error> {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+
+    let permissions = fs_err::metadata(path).map_err(Error::Io)?.permissions();
+    if permissions.mode() & 0o111 == 0o111 {
+        return Ok(());
+    }
+
+    fs_err::set_permissions(path, Permissions::from_mode(permissions.mode() | 0o111))
+        .map_err(Error::Io)
 }
 
 /// Build the shared directory hash tree from extracted file and directory entries.
@@ -195,8 +260,8 @@ mod tests {
     use crate::archive_path::SanitizedArchivePath;
 
     use super::{
-        ARCHIVE_DIGEST_LENGTH, ArchiveDigest, HashedFile, directory_tree_from_extracted,
-        encode_digest, hash_executable_paths,
+        ARCHIVE_DIGEST_LENGTH, ArchiveDigest, HashedFile, UnhashedFile,
+        directory_tree_from_extracted, encode_digest, hash_executable_paths,
     };
 
     #[test]
@@ -268,6 +333,8 @@ mod tests {
         expected: bool,
     ) -> Result<(), Error> {
         let path = SanitizedArchivePath::from_archive_member(name)?.expect("valid path");
+        let unhashed = UnhashedFile::new(path.to_path_buf(), 1, executable);
+        assert_eq!(unhashed.is_executable(), expected);
         let file = HashedFile::new(path, 1, blake3::hash(b"x"), executable);
         assert_eq!(file.is_executable(), expected);
         Ok(())

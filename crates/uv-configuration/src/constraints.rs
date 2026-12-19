@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::iter;
 
 use either::Either;
 use rustc_hash::FxHashMap;
@@ -6,8 +7,8 @@ use rustc_hash::FxHashMap;
 use uv_distribution_types::{
     NameRequirementSpecification, Requirement, RequirementSource, ResolutionRecorder,
 };
-use uv_normalize::PackageName;
-use uv_pep508::MarkerTree;
+use uv_normalize::{ExtraName, PackageName};
+use uv_pep508::{MarkerEnvironment, MarkerTree};
 
 /// A set of constraints for a set of requirements.
 #[derive(Debug, Default, Clone)]
@@ -91,7 +92,17 @@ impl Constraints {
         &'a self,
         requirements: impl IntoIterator<Item = Cow<'a, Requirement>>,
     ) -> impl Iterator<Item = Cow<'a, Requirement>> {
-        requirements.into_iter().flat_map(|requirement| {
+        self.apply_for_extras(requirements, &[], None)
+    }
+
+    /// Apply constraints to dependencies of a package with the given extras.
+    pub fn apply_for_extras<'a>(
+        &'a self,
+        requirements: impl IntoIterator<Item = Cow<'a, Requirement>>,
+        extras: &'a [ExtraName],
+        env: Option<&'a MarkerEnvironment>,
+    ) -> impl Iterator<Item = Cow<'a, Requirement>> {
+        requirements.into_iter().flat_map(move |requirement| {
             let Some(constraints) = self.get(&requirement.name) else {
                 // Case 1: No constraint(s).
                 return Either::Left(std::iter::once(requirement));
@@ -104,10 +115,33 @@ impl Constraints {
             } else {
                 requirement.marker.only_extras()
             };
+
+            let marker = requirement.marker;
+            let constraints = constraints.iter().filter(move |constraint| {
+                if extras.is_empty() || constraint.marker.is_true() {
+                    return true;
+                }
+
+                // A constraint that applies without extras can supply a URL through another
+                // dependency. Keep only this dependency's extra conditions in that case.
+                let dependency = if constraint.evaluate_markers(env, &[]) {
+                    extra_marker
+                } else {
+                    marker
+                };
+                iter::once(None)
+                    .chain(extras.iter().map(Some))
+                    .any(|extra| {
+                        dependency
+                            .for_dependency_extra(extra)
+                            .and(constraint.marker.for_constraint_extra(extra))
+                            .evaluate_optional_environment(env, &[])
+                    })
+            });
             if extra_marker.is_true() {
                 // Case 2: A non-optional dependency with constraint(s).
                 return Either::Right(Either::Right(
-                    std::iter::once(requirement).chain(constraints.iter().map(Cow::Borrowed)),
+                    std::iter::once(requirement).chain(constraints.map(Cow::Borrowed)),
                 ));
             }
 
@@ -116,7 +150,7 @@ impl Constraints {
             // When the original requirement is an optional dependency, the constraint(s) need to
             // have the same extra condition, otherwise we activate extras that should be inactive.
             Either::Right(Either::Left(std::iter::once(requirement).chain(
-                constraints.iter().cloned().map(move |constraint| {
+                constraints.cloned().map(move |constraint| {
                     let joint_marker = extra_marker.and(constraint.marker);
                     Cow::Owned(Requirement {
                         marker: joint_marker,

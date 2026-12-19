@@ -566,6 +566,17 @@ pub async fn write_atomic_with_permissions(
     persist_with_retry(temp_file, path).await
 }
 
+/// Write `data` to `path` without writing through existing links.
+///
+/// Only replacement is atomic. New files are written directly, so readers can see partial contents.
+pub fn write_new_or_replace(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> io::Result<()> {
+    match fs_err::File::create_new(path.as_ref()) {
+        Ok(mut file) => file.write_all(data.as_ref()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => write_atomic_sync(path, data),
+        Err(err) => Err(err),
+    }
+}
+
 /// Write `data` to `path` atomically using a temporary file and atomic rename.
 pub fn write_atomic_sync(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> std::io::Result<()> {
     let mut temp_file = tempfile_in(
@@ -579,9 +590,60 @@ pub fn write_atomic_sync(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> std:
 
 /// Copy `from` to `to` atomically using a temporary file and atomic rename.
 pub fn copy_atomic_sync(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io::Result<()> {
-    let temp_file = tempfile_in(to.as_ref().parent().expect("Write path must have a parent"))?;
-    fs_err::copy(from.as_ref(), &temp_file)?;
-    persist_with_retry_sync(temp_file, to.as_ref())
+    let from = from.as_ref();
+    let to = to.as_ref();
+    let parent = to.parent().expect("Write path must have a parent");
+
+    // On Linux, `io::copy` can use `copy_file_range` without reopening the temporary file.
+    #[cfg(target_os = "linux")]
+    let temp_file = copy_to_tempfile(from, parent).map_err(|source| {
+        #[derive(Debug, thiserror::Error)]
+        #[error("failed to copy file from {} to {}", from.display(), to.display())]
+        struct CopyError {
+            from: PathBuf,
+            to: PathBuf,
+            source: io::Error,
+        }
+
+        io::Error::new(
+            source.kind(),
+            CopyError {
+                from: from.to_owned(),
+                to: to.to_owned(),
+                source,
+            },
+        )
+    })?;
+
+    // Keep `fs::copy` for native operations like `fcopyfile` on macOS and `CopyFileEx` on Windows.
+    #[cfg(not(target_os = "linux"))]
+    let temp_file = {
+        let temp_file = tempfile_in(parent)?;
+        fs_err::copy(from, &temp_file)?;
+        temp_file
+    };
+
+    persist_with_retry_sync(temp_file, to)
+}
+
+/// Copy a regular file into a new temporary file in `parent` with the source permissions.
+#[cfg(target_os = "linux")]
+fn copy_to_tempfile(from: &Path, parent: &Path) -> io::Result<NamedTempFile> {
+    let source = fs_err::File::open(from)?;
+    let metadata = source.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "source is not a regular file",
+        ));
+    }
+
+    let temp_file = tempfile_in_with_permissions(parent, Some(metadata.permissions()))?;
+    let mut target = temp_file.as_file();
+    // Match fs::copy even when the umask restricts the initial permissions.
+    target.set_permissions(metadata.permissions())?;
+    io::copy(&mut source.file(), &mut target)?;
+    Ok(temp_file)
 }
 
 #[cfg(windows)]

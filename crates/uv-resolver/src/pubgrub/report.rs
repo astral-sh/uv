@@ -10,7 +10,7 @@ use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
 use jiff::Timestamp;
 use owo_colors::OwoColorize;
-use pubgrub::{DerivationTree, Derived, External, Map, ReportFormatter, Term};
+use pubgrub::{DerivationTree, Derived, External, Map, Ranges, ReportFormatter, Term};
 use reqwest::StatusCode;
 use rustc_hash::FxHashMap;
 
@@ -685,6 +685,15 @@ impl PubGrubReportFormatter<'_> {
         external2: &External<PubGrubPackage, Range<Version>, UnavailableReason>,
     ) -> String {
         match (external1, external2) {
+            // The root and its sole project both display as "your project". Omit the
+            // root-to-project dependency before combining it with a group or extra.
+            (other, External::FromDependencyOf(package, _, dependency, _))
+            | (External::FromDependencyOf(package, _, dependency, _), other)
+                if Self::is_root(package)
+                    && self.is_single_project_workspace_member(dependency) =>
+            {
+                self.format_external(other)
+            }
             (
                 External::FromDependencyOf(package1, package_set1, dependency1, dependency_set1),
                 External::FromDependencyOf(package2, package_set2, dependency2, dependency_set2),
@@ -706,18 +715,6 @@ impl PubGrubReportFormatter<'_> {
                         .depends_on(dependency1.package, dependency_set1)
                         .and(dependency2.package, dependency_set2),
                 )
-            }
-            (.., External::FromDependencyOf(package, _, dependency, _))
-                if Self::is_root(package)
-                    && self.is_single_project_workspace_member(dependency) =>
-            {
-                self.format_external(external1)
-            }
-            (External::FromDependencyOf(package, _, dependency, _), ..)
-                if Self::is_root(package)
-                    && self.is_single_project_workspace_member(dependency) =>
-            {
-                self.format_external(external2)
             }
             _ => {
                 let external1 = self.format_external(external1);
@@ -803,6 +800,7 @@ impl PubGrubReportFormatter<'_> {
                             set,
                             self.included_versions.get(name),
                             selector,
+                            fork_indexes,
                             index_locations,
                             index_capabilities,
                             available_indexes,
@@ -878,6 +876,7 @@ impl PubGrubReportFormatter<'_> {
                             set,
                             self.included_versions.get(name),
                             selector,
+                            fork_indexes,
                             index_locations,
                             index_capabilities,
                             available_indexes,
@@ -1245,6 +1244,7 @@ impl PubGrubReportFormatter<'_> {
         set: &Range<Version>,
         listed: Option<&BTreeSet<Version>>,
         selector: &CandidateSelector,
+        fork_indexes: &ForkIndexes,
         index_locations: &IndexLocations,
         index_capabilities: &IndexCapabilities,
         available_indexes: &FxHashMap<PackageName, BTreeSet<IndexUrl>>,
@@ -1346,9 +1346,11 @@ impl PubGrubReportFormatter<'_> {
             }
         }
 
-        // Add hints due to the package being available on an index, but not at the correct version,
-        // with subsequent indexes that were _not_ queried.
-        if matches!(selector.index_strategy(), IndexStrategy::FirstIndex) {
+        // Only suggest searching other indexes when changing the index strategy can help.
+        // A source pin restricts the package to one index under every strategy.
+        if matches!(selector.index_strategy(), IndexStrategy::FirstIndex)
+            && fork_indexes.get(name).is_none()
+        {
             // Do not include the hint when the index listed no version at all. This is an
             // unusual but valid case in which a package returns a 200 response, but without any
             // versions or distributions for the package. A package that listed versions and had
@@ -1522,6 +1524,11 @@ fn requested_ranges(derivation_tree: &ErrorTree) -> FxHashMap<&PackageName, Vec<
 
 /// Return `true` if a requested range includes a pre-release version explicitly.
 fn requests_prerelease(range: &Range<Version>) -> bool {
+    // The `.dev0` bounds on either side of a wildcard exclusion are implicit.
+    if excluded_prefix(range).is_some() {
+        return false;
+    }
+
     range.iter().any(|(start, end)| {
         // Ignore, e.g., `>=2.4.dev0,<2.5.dev0`, which is the desugared form of `==2.4.*`.
         if PrefixMatch::from_range(start, end).is_some() {
@@ -1545,6 +1552,20 @@ fn requests_prerelease(range: &Range<Version>) -> bool {
             Bound::Unbounded => false,
         }
     })
+}
+
+/// Recognize a single excluded prefix, e.g., `<1.4.dev0` or `>=1.5.dev0` for `!=1.4.*`.
+fn excluded_prefix(range: &Range<Version>) -> Option<&Version> {
+    let ((Bound::Unbounded, Bound::Excluded(lower)), (Bound::Included(upper), Bound::Unbounded)) =
+        range.iter().collect_tuple()?
+    else {
+        return None;
+    };
+    if lower.epoch() != upper.epoch() {
+        return None;
+    }
+    PrefixMatch::from_range(Bound::Included(lower), Bound::Excluded(upper))?;
+    Some(lower)
 }
 
 /// Return `true` for the excluded `.dev0` upper bounds used to desugar compatible releases.
@@ -2026,20 +2047,20 @@ impl std::fmt::Display for PubGrubHint {
                     f,
                     "`{}` was requested with a pre-release marker (e.g., {}), but pre-releases weren't enabled (try: `{}`)",
                     name.cyan(),
-                    PackageRange::compatibility(&PubGrubPackage::base(name.clone()), range, None)
+                    PackageRange::dependency(&PubGrubPackage::base(name.clone()), range, None)
                         .cyan(),
                     argument.green(),
                 )
             }
             Self::BuildPrereleaseRequested { name, range } => {
+                let package = PubGrubPackage::base(name.clone());
+                let requirement = PackageRange::dependency(&package, range, None);
                 write!(
                     f,
                     "`{}` was requested with a pre-release marker (e.g., {}), but build environments can't opt into pre-releases automatically.  Add `{}` to `build-system.requires`, `[tool.uv.extra-build-dependencies]`, or supply it via `uv build --build-constraint`.",
                     name.cyan(),
-                    PackageRange::compatibility(&PubGrubPackage::base(name.clone()), range, None)
-                        .cyan(),
-                    PackageRange::compatibility(&PubGrubPackage::base(name.clone()), range, None)
-                        .cyan(),
+                    requirement.cyan(),
+                    requirement.cyan(),
                 )
             }
             Self::NoIndex => {
@@ -2760,7 +2781,21 @@ impl std::fmt::Display for PackageRange<'_> {
             return write!(f, "{package} ∅");
         }
 
+        if self.kind == PackageRangeKind::Dependency
+            && let Some(prefix) = excluded_prefix(self.range)
+            && let Some(version) = prefix.only_release_at_precision(prefix.release().len())
+        {
+            return write!(f, "{package}!={version}.*");
+        }
+
         let segments: Vec<_> = self.range.iter().collect();
+        if segments.len() == 2
+            && self.kind == PackageRangeKind::Dependency
+            && let Some(version) = self.range.complement().as_singleton()
+        {
+            return write!(f, "{package}!={version}");
+        }
+
         if segments.len() > 1 {
             match self.kind {
                 PackageRangeKind::Dependency => write!(f, "one of:")?,
@@ -2768,11 +2803,11 @@ impl std::fmt::Display for PackageRange<'_> {
                 PackageRangeKind::Available => write!(f, "are available:")?,
             }
         }
-        for (lower, upper) in &segments {
+        for (lower_bound, upper_bound) in &segments {
             if segments.len() > 1 {
                 write!(f, "\n    ")?;
             }
-            match (lower, upper) {
+            match (lower_bound, upper_bound) {
                 (Bound::Unbounded, Bound::Unbounded) => match self.kind {
                     PackageRangeKind::Dependency => write!(f, "{package}")?,
                     PackageRangeKind::Compatibility => write!(f, "all versions of {package}")?,
@@ -2788,11 +2823,15 @@ impl std::fmt::Display for PackageRange<'_> {
                         write!(f, "{package}>={v},<={b}")?;
                     }
                 }
-                (Bound::Included(v), Bound::Excluded(b)) => {
-                    if let Some(prefix) = PrefixMatch::from_range(*lower, *upper) {
+                (Bound::Included(lower), Bound::Excluded(upper)) => {
+                    if let Some(prefix) = PrefixMatch::from_range(*lower_bound, *upper_bound) {
                         write!(f, "{package}{prefix}")?;
+                    } else if self.kind == PackageRangeKind::Dependency
+                        && let Some(specifier) = compatible_release_from_range(lower, upper)
+                    {
+                        write!(f, "{package}{specifier}")?;
                     } else {
-                        write!(f, "{package}>={v},<{b}")?;
+                        write!(f, "{package}>={lower},<{upper}")?;
                     }
                 }
                 (Bound::Excluded(v), Bound::Unbounded) => write!(f, "{package}>{v}")?,
@@ -2805,6 +2844,20 @@ impl std::fmt::Display for PackageRange<'_> {
         }
         Ok(())
     }
+}
+
+/// Represent a dependency interval with `~=` only when its exact bounds round-trip.
+fn compatible_release_from_range(lower: &Version, upper: &Version) -> Option<VersionSpecifier> {
+    if !is_compatible_release_upper_bound(upper) {
+        return None;
+    }
+
+    // Internal min/max sentinels are not printed, so compare the actual PEP 440 spelling.
+    let specifier = format!("~={lower}").parse::<VersionSpecifier>().ok()?;
+    Ranges::from(specifier.clone())
+        .iter()
+        .eq([(Bound::Included(lower), Bound::Excluded(upper))])
+        .then_some(specifier)
 }
 
 impl PackageRange<'_> {
@@ -3118,6 +3171,140 @@ mod tests {
 
         assert!(hints.is_empty());
 
+        Ok(())
+    }
+
+    #[test]
+    fn compatible_release_intervals_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+        for text in [
+            "~=1.4",
+            "~=1.4.0",
+            "~=1.4.5",
+            "~=1.4.5.0",
+            "~=1.4a1",
+            "~=1.4.post2",
+            "~=1.4.dev3",
+            "~=2!1.4.5",
+            "~=2!1.4.5rc1.post2.dev3",
+            "~=0.0",
+            "~=0.0.0",
+            "~=18446744073709551614.0",
+            "~=1.18446744073709551614.0",
+        ] {
+            let specifier = text.parse::<VersionSpecifier>()?;
+            let encoded = Ranges::from(specifier.clone());
+            let Ok((Bound::Included(lower), Bound::Excluded(upper))) = encoded.iter().exactly_one()
+            else {
+                return Err(format!("expected a single half-open interval for {text}").into());
+            };
+            assert_eq!(
+                compatible_release_from_range(lower, upper),
+                Some(specifier),
+                "{text}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_nonrepresentable_compatible_release_intervals() {
+        let version = |text: &str| text.parse::<Version>().expect("valid version");
+        for (lower, upper) in [
+            ("1", "2.dev0"),
+            ("1.4+local", "2.dev0"),
+            ("1.4", "2"),
+            ("1.4", "2.dev1"),
+            ("1.4", "3.dev0"),
+            ("2!1.4", "3!2.dev0"),
+            ("1.4.5", "2.dev0"),
+            ("1.4.5.0", "1.5.dev0"),
+        ] {
+            assert!(
+                compatible_release_from_range(&version(lower), &version(upper)).is_none(),
+                "{lower}, {upper}"
+            );
+        }
+        let upper = version("2.dev0");
+        assert!(compatible_release_from_range(&Version::new([1, u64::MAX, 0]), &upper).is_none());
+        for lower in [
+            version("1.4").with_min(Some(0)),
+            version("1.4").with_max(Some(0)),
+        ] {
+            assert!(compatible_release_from_range(&lower, &upper).is_none());
+        }
+    }
+
+    #[test]
+    fn compatible_release_display_is_dependency_only() {
+        let package = PubGrubPackage::base("example".parse().expect("valid package name"));
+        let range = |specifier: &str| {
+            Range::from(
+                specifier
+                    .parse::<VersionSpecifiers>()
+                    .expect("valid version specifiers"),
+            )
+        };
+        let compatible = range("~=1.4.5");
+        assert_eq!(
+            PackageRange::dependency(&package, &compatible, None).to_string(),
+            "example~=1.4.5"
+        );
+        assert_eq!(
+            PackageRange::compatibility(&package, &compatible, None).to_string(),
+            "example>=1.4.5,<1.5.dev0"
+        );
+        assert_eq!(
+            PackageRange::availability(&package, &compatible, None).to_string(),
+            "example>=1.4.5,<1.5.dev0"
+        );
+
+        // Keep the established spelling when a prefix match is also representable.
+        assert_eq!(
+            PackageRange::dependency(&package, &range("==1.4.*"), None).to_string(),
+            "example==1.4.*"
+        );
+        assert_eq!(
+            PackageRange::dependency(&package, &range(">=1.4.5,<1.5.dev1"), None).to_string(),
+            "example>=1.4.5,<1.5.dev1"
+        );
+        insta::assert_snapshot!(
+            PackageRange::dependency(&package, &compatible.union(&range(">=3")), None).to_string(),
+            @"
+        one of:
+            example~=1.4.5
+            example>=3
+        "
+        );
+
+        let fixture = FormatterFixture::new();
+        let formatter = fixture.formatter();
+        assert_eq!(
+            formatter.format_external(&External::FromDependencyOf(
+                PubGrubPackage::base("parent".parse().expect("valid package name")),
+                Range::full(),
+                package,
+                compatible,
+            )),
+            "all versions of parent depend on example~=1.4.5"
+        );
+    }
+
+    #[test]
+    fn excluded_prefix_requires_a_single_wildcard_gap() -> Result<(), Box<dyn std::error::Error>> {
+        let package = PubGrubPackage::base("example".parse()?);
+        let range = Range::from("!=2!1.4.*".parse::<VersionSpecifiers>()?);
+        assert_eq!(
+            PackageRange::dependency(&package, &range, None).to_string(),
+            "example!=2!1.4.*"
+        );
+        assert!(!requests_prerelease(&range));
+
+        let range = Range::from("!=1.4.*,>=1.0a1".parse::<VersionSpecifiers>()?);
+        assert!(excluded_prefix(&range).is_none());
+        assert!(requests_prerelease(&range));
+
+        let range = Range::from("!=1.4.*,!=1.5.*".parse::<VersionSpecifiers>()?);
+        assert!(excluded_prefix(&range).is_none());
         Ok(())
     }
 

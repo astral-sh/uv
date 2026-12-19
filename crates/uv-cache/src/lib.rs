@@ -22,7 +22,7 @@ use crate::removal::Remover;
 pub use crate::removal::{PhysicalBytes, Removal, RemovalAccounting};
 pub use crate::wheel::WheelCache;
 use crate::wheel::WheelCacheKind;
-pub use archive::{ArchiveFileId, ArchiveId};
+pub use archive::ArchiveId;
 
 mod archive;
 #[cfg(feature = "clap")]
@@ -164,6 +164,22 @@ impl Deref for CacheShard {
 
     fn deref(&self) -> &Self::Target {
         &self.0
+    }
+}
+
+/// Shared wheel files, grouped by a prefix of the file digest.
+#[derive(Debug, Clone)]
+pub struct ArchiveFiles {
+    root: PathBuf,
+}
+
+impl ArchiveFiles {
+    /// Return the path for a hex digest of a file's contents and executable status.
+    pub fn file(&self, digest: &str) -> PathBuf {
+        let shard = digest.get(..2).unwrap_or(digest);
+        let mut path = self.root.join(shard);
+        path.push(digest);
+        path
     }
 }
 
@@ -339,9 +355,11 @@ impl Cache {
         self.bucket(CacheBucket::Archive).join(id)
     }
 
-    /// Return the path to an archive file in the cache.
-    pub fn archive_file(&self, id: &ArchiveFileId) -> PathBuf {
-        self.bucket(CacheBucket::Files).join(id)
+    /// Return the shared file store for wheel archives.
+    pub fn archive_files(&self) -> ArchiveFiles {
+        ArchiveFiles {
+            root: self.bucket(CacheBucket::Files),
+        }
     }
 
     /// Create a temporary directory to be used as a Python virtual environment.
@@ -642,7 +660,8 @@ impl CacheCleanup {
 
     /// Remove a package from the cache.
     ///
-    /// Unreferenced file objects are removed separately by [`Self::prune_archive_files`].
+    /// After removing all requested packages, call [`Self::prune_archive_metadata`] and
+    /// [`Self::prune_archive_files`] to clean up unreferenced entries.
     ///
     /// Returns the number of entries removed from the cache.
     pub fn remove(&self, name: &PackageName) -> io::Result<Removal> {
@@ -671,6 +690,25 @@ impl CacheCleanup {
             }
         }
 
+        Ok(summary)
+    }
+
+    /// Remove metadata for archives that no longer exist.
+    pub fn prune_archive_metadata(&self) -> Result<Removal, io::Error> {
+        let metadata = self.bucket(CacheBucket::ArchiveMetadata);
+        if metadata.is_symlink() {
+            return Ok(self.removal());
+        }
+
+        let mut summary = self.removal();
+        let archives = self.bucket(CacheBucket::Archive);
+        for path in uv_fs::files(metadata)? {
+            if let Some(id) = path.file_name()
+                && !archives.join(id).try_exists()?
+            {
+                summary += self.remove_path(path)?;
+            }
+        }
         Ok(summary)
     }
 
@@ -875,6 +913,7 @@ impl CacheCleanup {
             Err(err) => return Err(err),
         }
 
+        summary += self.prune_archive_metadata()?;
         summary += self.prune_archive_files()?;
 
         Ok(summary)
@@ -953,26 +992,7 @@ impl Cache {
     #[cfg(windows)]
     #[expect(clippy::unused_self)]
     fn create_link(&self, id: &ArchiveId, dst: impl AsRef<Path>) -> io::Result<()> {
-        // Serialize the link.
-        let link = Link::new(id.clone());
-        let contents = link.to_string();
-
-        // First, attempt to create a file at the location, but fail if it already exists.
-        match fs_err::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(dst.as_ref())
-        {
-            Ok(mut file) => {
-                // Write the target path to the file.
-                file.write_all(contents.as_bytes())?;
-                Ok(())
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                uv_fs::write_atomic_sync(dst, contents.as_bytes())
-            }
-            Err(err) => Err(err),
-        }
+        uv_fs::write_new_or_replace(dst, Link::new(id.clone()).to_string())
     }
 
     /// Resolve an archive link, returning the fully-resolved path.
@@ -1330,6 +1350,8 @@ pub enum CacheBucket {
     /// that cache entries can be atomically replaced and removed, as storing directories in the
     /// other buckets directly would make atomic operations impossible.
     Archive,
+    /// Optional metadata for extracted wheels, keyed by archive ID.
+    ArchiveMetadata,
     /// Content-addressed files that are hardlinked into cached archives.
     Files,
     /// Ephemeral virtual environments used to execute PEP 517 builds and other operations.
@@ -1359,6 +1381,7 @@ impl CacheBucket {
             // Note that when bumping this, you'll also need to bump
             // `ARCHIVE_VERSION` in `crates/uv-cache/src/lib.rs`.
             Self::Archive => "archive-v0",
+            Self::ArchiveMetadata => "archive-metadata-v0",
             Self::Files => "files-v0",
             Self::Builds => "builds-v0",
             Self::Environments => "environments-v2",
@@ -1487,6 +1510,7 @@ impl CacheBucket {
             Self::Git
             | Self::Interpreter
             | Self::Archive
+            | Self::ArchiveMetadata
             | Self::Files
             | Self::Builds
             | Self::Environments
@@ -1509,6 +1533,7 @@ impl CacheBucket {
             Self::Interpreter,
             Self::Simple,
             Self::Archive,
+            Self::ArchiveMetadata,
             Self::Files,
             Self::Builds,
             Self::Environments,

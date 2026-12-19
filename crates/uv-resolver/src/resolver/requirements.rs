@@ -289,15 +289,9 @@ impl<'a> RequirementExpander<'a> {
             .into_iter()
             .flatten()
             .filter_map(move |constraint| {
-                // The extra refers to the parent requesting the dependency. Resolve it here
-                // so that only environment conditions reach PubGrub.
-                let active_extras = extra
-                    .into_iter()
-                    .map(|extra| (extra.clone(), MarkerTree::TRUE));
-                let marker = constraint
+                let marker = requirement
                     .marker
-                    .resolve_extras(active_extras)
-                    .and(requirement.marker);
+                    .and(constraint.marker.for_constraint_extra(extra));
                 if marker.is_false() {
                     trace!("Skipping {constraint} because it does not overlap {requirement}");
                     return None;
