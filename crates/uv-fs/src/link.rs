@@ -365,16 +365,7 @@ where
 
     #[cfg(target_os = "linux")]
     let mut handles = std::cell::OnceCell::new();
-    let entries = WalkDir::new(src);
-    // WalkDir normally keeps up to ten directory streams open. Leave two
-    // of those slots for the hardlink roots on deep trees.
-    #[cfg(target_os = "linux")]
-    let entries = if matches!(mode, LinkMode::Hardlink | LinkMode::Clone) {
-        entries.max_open(8)
-    } else {
-        entries
-    };
-    for entry in entries {
+    for entry in WalkDir::new(src) {
         let entry = entry.map_err(|err| LinkError::WalkDir {
             path: src.to_path_buf(),
             err,
@@ -440,13 +431,24 @@ struct HardlinkRoots {
 impl HardlinkRoots {
     fn open(src: &Path, dst: &Path) -> Option<Self> {
         use rustix::fs::{Mode, OFlags, open};
+        use rustix::process::{Resource, getrlimit};
+        use std::os::fd::AsRawFd;
+
         // O_PATH does not require read access. If a root is a symlink or the
         // descriptors are unavailable, keep using the full paths.
         let flags = OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::PATH | OFlags::NOFOLLOW;
-        Some(Self {
-            src: open(src, flags, Mode::empty()).ok()?,
-            dst: open(dst, flags, Mode::empty()).ok()?,
-        })
+        let src = open(src, flags, Mode::empty()).ok()?;
+        let dst = open(dst, flags, Mode::empty()).ok()?;
+
+        // WalkDir can still need up to ten directory streams. If we're close
+        // to the descriptor limit, keep those slots for the walk instead.
+        let last = u64::try_from(src.as_raw_fd().max(dst.as_raw_fd())).ok()?;
+        if let Some(limit) = getrlimit(Resource::Nofile).current
+            && limit.saturating_sub(last) <= 10
+        {
+            return None;
+        }
+        Some(Self { src, dst })
     }
 
     fn link(&self, relative: &Path) -> rustix::io::Result<()> {
