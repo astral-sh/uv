@@ -436,18 +436,52 @@ impl<'a> DeferredDirectory<'a> {
         dst: &Path,
         mut link: impl FnMut(&OsStr) -> Result<(), LinkError>,
     ) -> Result<(), LinkError> {
-        // If the destination folds case, reserve the selected spelling and let
-        // its files win. A case-sensitive destination keeps all the directories.
-        if let Some(name) = self.name
-            && !self.aliases.is_empty()
-        {
-            fs_err::create_dir_all(dst.join(name))?;
+        let Some(name) = self.name else {
+            return self.aliases.iter().try_for_each(|alias| link(alias));
+        };
+        if self.aliases.is_empty() {
+            return link(name);
         }
-        for alias in self.aliases {
-            link(&alias)?;
+
+        // Reserve the selected spelling on a case-insensitive volume. If
+        // linking an alias fails, an empty metadata directory can make uv
+        // believe the wheel is installed. Only clean up a directory we created.
+        let selected = dst.join(name);
+        let created = match fs_err::create_dir(&selected) {
+            Ok(()) => true,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && selected.is_dir() => false,
+            Err(err) => return Err(err.into()),
+        };
+        let result = self
+            .aliases
+            .iter()
+            .try_for_each(|alias| link(alias))
+            .and_then(|()| link(name));
+        if created && result.is_err() {
+            let _ = fs_err::remove_dir(&selected);
         }
-        if let Some(name) = self.name {
-            link(name)?;
+        result?;
+
+        // An earlier install may have created the same directory under an
+        // alias. Change only its spelling after a successful merge. Never
+        // rename a separate entry or follow a symlink to make this decision.
+        if !created && fs_err::symlink_metadata(&selected)?.is_dir() {
+            let mut alias = None;
+            for entry in fs_err::read_dir(dst)? {
+                let entry = entry?;
+                let stored = entry.file_name();
+                if stored == name {
+                    return Ok(());
+                }
+                if stored.eq_ignore_ascii_case(name) && entry.file_type()?.is_dir() {
+                    alias = Some(entry.path());
+                }
+            }
+            if let Some(alias) = alias
+                && same_file::is_same_file(&alias, &selected)?
+            {
+                fs_err::rename(alias, &selected)?;
+            }
         }
         Ok(())
     }
