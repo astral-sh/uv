@@ -109,6 +109,7 @@ pub fn install_wheel<Cache: serde::Serialize, Build: serde::Serialize>(
     )?;
 
     trace!(?name, "Extracting wheel files");
+    let check_spelling = dist_info_name.needs_spelling_check(site_packages);
     link_wheel_files(link_mode, site_packages, &validated_wheel, state, filename)?;
     trace!(?name, "Extracted wheel files");
 
@@ -171,6 +172,14 @@ pub fn install_wheel<Cache: serde::Serialize, Build: serde::Serialize>(
 
     trace!(?name, "Writing record");
     write_record(site_packages, &dist_info_name, record)?;
+    // Changing the spelling can make this directory visible to distribution
+    // discovery. Wait for data relocation and the installed RECORD to succeed.
+    if check_spelling {
+        uv_fs::link::restore_directory_spelling(
+            site_packages,
+            dist_info_name.as_path().as_os_str(),
+        )?;
+    }
 
     Ok(())
 }
