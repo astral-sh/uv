@@ -42,6 +42,9 @@ tokio = { workspace = true }
 tokio-util = { workspace = true, features = ["compat"] }
 tracing = { workspace = true }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+nix = { workspace = true, features = ["fs"] }
+
 [dev-dependencies]
 anyhow = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

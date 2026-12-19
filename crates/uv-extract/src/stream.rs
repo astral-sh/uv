@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -22,10 +23,12 @@ use uv_distribution_filename::{LegacySourceDistExtension, SourceDistExtension};
 
 use crate::archive_path::SanitizedArchivePath;
 use crate::dirhash::{
-    DirhashTree, HashedFile, UnhashedFile, UnzipOutput, blake3_copy_with_buffer,
-    directory_tree_from_extracted,
+    DirhashError, DirhashTree, HashedFile, UnhashedFile, UnzipOutput, blake3_copy_with_buffer,
+    copy_with_buffer, directory_tree_from_extracted,
 };
 use crate::{Error, insecure_no_validate};
+
+mod writes;
 
 /// Default buffer size for streaming archive reads and file copies.
 const DEFAULT_BUF_SIZE: usize = 128 * 1024;
@@ -117,11 +120,22 @@ async fn unzip_streaming_inner<R: tokio::io::AsyncRead + Unpin>(
     // Allow the download to get ahead while the worker decompresses and writes files.
     let (sender, receiver) = tokio::io::duplex(PIPE_BUFFER_SIZE);
     let mut extraction = tokio::task::spawn_blocking(move || {
-        let extracted = block_on(Box::pin(unzip_inner(
-            receiver,
-            target.path(),
-            hash_contents,
-        )))?;
+        let skip_validation = insecure_no_validate();
+        let extracted = if hash_contents && !skip_validation && writes::enabled() {
+            writes::unzip(receiver, target.path())
+        } else {
+            let mode = if hash_contents {
+                Extraction::Hashed(None)
+            } else {
+                Extraction::Unhashed
+            };
+            block_on(Box::pin(unzip_inner(
+                receiver,
+                target.path(),
+                mode,
+                skip_validation,
+            )))
+        }?;
         Ok::<_, Error>((target, extracted))
     });
     let download = async {
@@ -144,33 +158,45 @@ async fn unzip_streaming_inner<R: tokio::io::AsyncRead + Unpin>(
         }
         Ok::<_, io::Error>(())
     };
-    let extraction = tokio::select! {
-        // Prefer a download error over the resulting truncated-ZIP error if both are ready.
+    let (download, extraction) = tokio::select! {
         biased;
-        download = download => {
-            download.map_err(Error::Io)?;
-            extraction.await
-        }
+        // The pipe is closed. Join the worker even on error so that a failed
+        // write in the last partial batch doesn't trigger another download.
+        download = download => (download, extraction.await),
         // Stop reading even if the server stalls after sending an invalid ZIP entry.
-        extraction = &mut extraction => extraction,
+        extraction = &mut extraction => (Ok(()), extraction),
     };
-    extraction.map_err(|err| Error::Io(io::Error::other(err)))?
+    let result = extraction.map_err(|err| Error::Io(io::Error::other(err)))?;
+    if let Err(err) = download
+        && !matches!(&result, Err(err) if err.is_output_error())
+    {
+        // A truncated ZIP can be a consequence of the original transport error.
+        return Err(Error::Io(err));
+    }
+    result
+}
+
+enum Extraction<'a, 'scope> {
+    Unhashed,
+    Hashed(Option<writes::Writes<'a, 'scope>>),
 }
 
 async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
     reader: R,
     target: &Path,
-    hash_contents: bool,
+    mode: Extraction<'_, '_>,
+    skip_validation: bool,
 ) -> Result<UnzipOutput, Error> {
-    // Determine whether ZIP validation is disabled.
-    let skip_validation = insecure_no_validate();
+    let (hash_contents, mut writes) = match mode {
+        Extraction::Unhashed => (false, None),
+        Extraction::Hashed(writes) => (true, writes),
+    };
 
     let mut reader = futures::io::BufReader::with_capacity(DEFAULT_BUF_SIZE, reader.compat());
     let mut zip = async_zip::base::read::stream::ZipFileReader::new(&mut reader);
 
-    let mut directories = FxHashSet::default();
     let mut local_headers = FxHashMap::default();
-    let mut output_paths = FxHashSet::default();
+    let mut output_paths = OutputPaths::new(hash_contents);
     let mut files = Vec::new();
     let mut hashed_files = Vec::new();
     let mut digest_directories = FxHashSet::default();
@@ -196,6 +222,9 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
         };
         let Some(relpath) = relpath else {
             warn!("Skipping unsafe file name: {path}");
+            if let Some(writes) = &mut writes {
+                writes.flush()?;
+            }
 
             // Close current file prior to proceeding, as per:
             // https://docs.rs/async_zip/0.0.16/async_zip/base/read/stream/
@@ -206,10 +235,12 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
 
             continue;
         };
-        if hash_contents && !output_paths.insert(relpath.clone()) {
-            return Err(Error::DuplicateOutputPath {
-                path: relpath.into_path_buf(),
-            });
+        // Drain earlier writes before handling paths that can alias other entries.
+        if writes.is_some()
+            && relpath.requires_ordered_writes()
+            && let Some(writes) = writes.take()
+        {
+            writes.finish()?;
         }
 
         let file_offset = zip_entry.file_offset();
@@ -219,13 +250,14 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
         let expected_data_descriptor = zip_entry.data_descriptor();
 
         // Either create the directory or write the file to disk.
-        let path = target.join(relpath.as_path());
         let is_dir = zip_entry.dir()?;
+        // Explicit directories do not fill a batch. Don't let a long run
+        // of them delay a pending write or hide an earlier output error.
+        if is_dir && let Some(writes) = &mut writes {
+            writes.flush()?;
+        }
+        output_paths.prepare(target, &relpath, is_dir)?;
         let computed = if is_dir {
-            if directories.insert(path.clone()) {
-                fs_err::create_dir_all(&path).map_err(Error::Io)?;
-            }
-
             // If this is a directory, we expect the CRC32 to be 0.
             if zip_entry.crc32() != 0 {
                 if !skip_validation {
@@ -255,92 +287,32 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                 digest: None,
             }
         } else {
-            if let Some(parent) = path.parent() {
-                if directories.insert(parent.to_path_buf()) {
-                    fs_err::create_dir_all(parent).map_err(Error::Io)?;
-                }
-            }
-
-            // We don't know the file permissions here, because we haven't seen the central directory yet.
-            let (actual_uncompressed_size, digest) = match fs_err::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
+            let buffered = if let Some(writes) = &mut writes
+                && output_paths.directories.len() >= writes::MIN_DIRECTORIES
             {
-                Ok(file) => {
-                    // Write the file to disk.
-                    let file = AllowStdIo::new(file).compat_write();
-                    let size = zip_entry.uncompressed_size();
-                    let mut writer = if let Ok(size) = usize::try_from(size) {
-                        tokio::io::BufWriter::with_capacity(std::cmp::min(size, 1024 * 1024), file)
-                    } else {
-                        tokio::io::BufWriter::new(file)
-                    };
-                    let mut reader = entry.reader_mut().compat();
-                    if hash_contents {
-                        let (bytes_read, digest) =
-                            blake3_copy_with_buffer(&mut reader, &mut writer, &mut copy_buffer)
-                                .await
-                                .map_err(Error::io_or_zip)?;
-                        (bytes_read, Some(digest))
-                    } else {
-                        let mut bytes_read = 0;
-                        copy_buffer.resize(DEFAULT_BUF_SIZE, 0);
-                        loop {
-                            let read = tokio::io::AsyncReadExt::read(&mut reader, &mut copy_buffer)
-                                .await
-                                .map_err(Error::io_or_zip)?;
-                            if read == 0 {
-                                break;
-                            }
-                            tokio::io::AsyncWriteExt::write_all(&mut writer, &copy_buffer[..read])
-                                .await
-                                .map_err(Error::Io)?;
-                            bytes_read += read as u64;
-                        }
-                        tokio::io::AsyncWriteExt::flush(&mut writer)
-                            .await
-                            .map_err(Error::Io)?;
-                        (bytes_read, None)
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    // Distinct paths can alias on disk. Even if the bytes match, the entries
-                    // can disagree on the executable bit, so we can't safely cache both.
-                    if hash_contents {
-                        return Err(Error::DuplicateOutputPath {
-                            path: relpath.into_path_buf(),
-                        });
-                    }
-
-                    debug!(
-                        "Found duplicate local file header for: {}",
-                        relpath.as_path().display()
-                    );
-
-                    // Read the existing file into memory.
-                    let existing_contents = fs_err::read(&path).map_err(Error::Io)?;
-
-                    // Read the entry into memory.
-                    let mut expected_contents = Vec::with_capacity(existing_contents.len());
-                    let bytes_read = entry
-                        .reader_mut()
-                        .read_to_end(&mut expected_contents)
-                        .await
-                        .map_err(Error::io_or_zip)?;
-
-                    // Verify that the existing file contents match the expected contents.
-                    if existing_contents != expected_contents {
-                        if !skip_validation {
-                            return Err(Error::DuplicateLocalFileHeader {
-                                path: relpath.to_path_buf(),
-                            });
-                        }
-                    }
-
-                    (bytes_read as u64, None)
-                }
-                Err(err) => return Err(Error::Io(err)),
+                writes
+                    .try_buffer(
+                        entry.reader_mut().compat(),
+                        &relpath,
+                        (!expected_data_descriptor).then_some(expected_uncompressed_size),
+                    )
+                    .await?
+            } else {
+                None
+            };
+            let (actual_uncompressed_size, digest) = if let Some(digest) = buffered {
+                (expected_uncompressed_size, Some(digest))
+            } else {
+                write_entry(
+                    entry.reader_mut(),
+                    target,
+                    &relpath,
+                    expected_uncompressed_size,
+                    hash_contents,
+                    skip_validation,
+                    &mut copy_buffer,
+                )
+                .await?
             };
 
             // Validate the uncompressed size.
@@ -477,6 +449,13 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
 
         // Store the current offset.
         offset = zip.offset();
+    }
+
+    drop(output_paths);
+
+    // The central directory sets permissions on the extracted files.
+    if let Some(writes) = writes {
+        writes.finish()?;
     }
 
     // Record the actual number of entries in the central directory.
@@ -621,9 +600,6 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                 // which indicates the first entry in the central directory. So we continue reading from there.
                 #[cfg(unix)]
                 {
-                    use std::fs::Permissions;
-                    use std::os::unix::fs::PermissionsExt;
-
                     if is_dir {
                         continue;
                     }
@@ -648,19 +624,9 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                         }
                     }
 
-                    // The executable bit is the only permission we preserve, otherwise we use the OS defaults.
-                    // https://github.com/pypa/pip/blob/3898741e29b7279e7bffe044ecfbe20f6a438b1e/src/pip/_internal/utils/unpacking.py#L88-L100
-                    let has_any_executable_bit = mode & 0o111;
-                    if has_any_executable_bit != 0 {
-                        let path = target.join(relpath.as_path());
-                        let permissions = fs_err::metadata(&path).map_err(Error::Io)?.permissions();
-                        if permissions.mode() & 0o111 != 0o111 {
-                            fs_err::set_permissions(
-                                &path,
-                                Permissions::from_mode(permissions.mode() | 0o111),
-                            )
-                            .map_err(Error::Io)?;
-                        }
+                    if mode & 0o111 != 0 {
+                        crate::dirhash::make_executable(&target.join(relpath.as_path()))
+                            .map_err(|err| Error::write_entry(relpath.as_path(), err))?;
                     }
                 }
             }
@@ -746,6 +712,170 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
     } else {
         Ok(UnzipOutput::Unhashed(files))
     }
+}
+
+/// A file can be waiting to be written. A directory can exist without
+/// a ZIP entry if it was created as another entry's parent.
+enum OutputPath {
+    File,
+    Directory(usize),
+}
+
+#[derive(Default)]
+struct OutputDirectory {
+    explicit: bool,
+    entries: FxHashMap<OsString, OutputPath>,
+}
+
+/// Track each path component once, including implicit directories. Use indices
+/// so deeply nested paths don't require recursion or a copy of every prefix.
+struct OutputPaths {
+    directories: Vec<OutputDirectory>,
+    reject_duplicates: bool,
+}
+
+impl OutputPaths {
+    fn new(reject_duplicates: bool) -> Self {
+        Self {
+            directories: vec![OutputDirectory::default()],
+            reject_duplicates,
+        }
+    }
+
+    fn prepare(
+        &mut self,
+        target: &Path,
+        relpath: &SanitizedArchivePath,
+        is_dir: bool,
+    ) -> Result<(), Error> {
+        let path = relpath.as_path();
+        let dir = if is_dir {
+            path
+        } else {
+            path.parent().unwrap_or(Path::new(""))
+        };
+        let mut current = 0;
+        let count = self.directories.len();
+        for (depth, name) in dir.iter().enumerate() {
+            match self.directories[current].entries.get(name) {
+                Some(OutputPath::File) => {
+                    return Err(DirhashError::FileDirectoryConflict {
+                        path: dir.iter().take(depth + 1).collect(),
+                    }
+                    .into());
+                }
+                Some(OutputPath::Directory(index)) => current = *index,
+                None => {
+                    let index = self.directories.len();
+                    self.directories[current]
+                        .entries
+                        .insert(name.to_owned(), OutputPath::Directory(index));
+                    self.directories.push(OutputDirectory::default());
+                    current = index;
+                }
+            }
+        }
+        if self.directories.len() != count {
+            // The first entry determines the spelling on a case-insensitive volume.
+            fs_err::create_dir_all(target.join(dir)).map_err(|err| Error::write_entry(dir, err))?;
+        }
+
+        if self.reject_duplicates {
+            let directory = &mut self.directories[current];
+            let duplicate = if is_dir {
+                // An explicit directory entry may follow a file in that directory.
+                std::mem::replace(&mut directory.explicit, true)
+            } else if let Some(name) = path.file_name() {
+                match directory.entries.insert(name.to_owned(), OutputPath::File) {
+                    Some(OutputPath::Directory(_)) => {
+                        return Err(DirhashError::FileDirectoryConflict {
+                            path: path.to_owned(),
+                        }
+                        .into());
+                    }
+                    Some(OutputPath::File) => true,
+                    None => false,
+                }
+            } else {
+                // An empty normalized path already names the output directory.
+                true
+            };
+            if duplicate {
+                return Err(Error::DuplicateOutputPath {
+                    path: path.to_owned(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Write an entry directly to disk while reading it from the stream.
+async fn write_entry(
+    reader: &mut (impl futures::AsyncRead + Unpin),
+    target: &Path,
+    relpath: &SanitizedArchivePath,
+    size: u64,
+    hash_contents: bool,
+    skip_validation: bool,
+    copy_buffer: &mut Vec<u8>,
+) -> Result<(u64, Option<blake3::Hash>), Error> {
+    let file = match create_new_file(target, relpath) {
+        Ok(file) => file,
+        // Only unhashed extraction accepts duplicates. Even when their bytes match,
+        // two entries may disagree on the executable bit.
+        Err(Error::DuplicateOutputPath { .. }) if !hash_contents => {
+            debug!(
+                "Found duplicate local file header for: {}",
+                relpath.as_path().display()
+            );
+            let existing = fs_err::read(target.join(relpath.as_path()))
+                .map_err(|err| Error::write_entry(relpath.as_path(), err))?;
+            let mut bytes = Vec::with_capacity(existing.len());
+            reader
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(Error::io_or_zip)?;
+            if !skip_validation && existing != bytes {
+                return Err(Error::DuplicateLocalFileHeader {
+                    path: relpath.to_path_buf(),
+                });
+            }
+            return Ok((bytes.len() as u64, None));
+        }
+        Err(err) => return Err(err),
+    };
+
+    let file = AllowStdIo::new(file).compat_write();
+    let mut writer = if let Ok(size) = usize::try_from(size) {
+        tokio::io::BufWriter::with_capacity(std::cmp::min(size, 1024 * 1024), file)
+    } else {
+        tokio::io::BufWriter::new(file)
+    };
+    let mut reader = reader.compat();
+    if hash_contents {
+        let (size, digest) = blake3_copy_with_buffer(&mut reader, &mut writer, copy_buffer)
+            .await
+            .map_err(|err| err.into_extract_error(relpath.as_path()))?;
+        return Ok((size, Some(digest)));
+    }
+    let size = copy_with_buffer(&mut reader, &mut writer, copy_buffer)
+        .await
+        .map_err(|err| err.into_extract_error(relpath.as_path()))?;
+    Ok((size, None))
+}
+
+fn create_new_file(target: &Path, relpath: &SanitizedArchivePath) -> Result<fs_err::File, Error> {
+    fs_err::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target.join(relpath.as_path()))
+        .map_err(|err| match err.kind() {
+            io::ErrorKind::AlreadyExists => Error::DuplicateOutputPath {
+                path: relpath.to_path_buf(),
+            },
+            _ => Error::write_entry(relpath.as_path(), err),
+        })
 }
 
 /// The tar decoding policy for archive extraction and source distribution metadata reads.
