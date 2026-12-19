@@ -302,7 +302,10 @@ fn star_range_specifier(range: &Ranges<Version>) -> Option<VersionSpecifier> {
                 ])))
             }
             [major, minor] if *v2.release() == [major, minor + 1] => {
-                Some(VersionSpecifier::not_equals_star_version(v1.clone()))
+                // Trailing zeros are significant in a wildcard, even though they don't
+                // affect the lower bound of the excluded range.
+                let version = Version::new([major, minor]);
+                Some(VersionSpecifier::not_equals_star_version(version))
             }
             _ => None,
         }

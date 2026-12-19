@@ -4719,6 +4719,17 @@ mod test {
         assert_eq!(left, right, "{left} != {right}");
     }
 
+    /// A trailing zero on a range bound must not narrow a wildcard to a single patch release.
+    #[test]
+    fn normalize_excluded_minor_with_trailing_zero() {
+        // Use a distinct minor so the interner hasn't already stored the bound as `3.42`.
+        assert_simplifies(
+            "python_full_version != '3.42.0.*' and \
+             (python_full_version < '3.42.1' or python_full_version >= '3.43')",
+            "python_full_version != '3.42.*'",
+        );
+    }
+
     #[test]
     fn evaluate_only_extras() {
         let a = ExtraName::from_str("a").unwrap();
