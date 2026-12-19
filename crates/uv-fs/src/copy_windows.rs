@@ -25,11 +25,15 @@ use crate::{TempPath, verbatim_path};
 // For large files, CopyFileExW's higher throughput outweighs the cost of reopening the file.
 const NATIVE_COPY_MIN_SIZE: u64 = 1024 * 1024;
 
-pub(super) fn copy_to_tempfile(from: &Path, parent: &Path) -> io::Result<TempPath> {
+pub(super) fn copy_to_tempfile(
+    from: &Path,
+    parent: &Path,
+    size_hint: Option<u64>,
+) -> io::Result<TempPath> {
     let (file, path) = tempfile::Builder::new()
         .make_in(verbatim_path(parent), create_new)?
         .into_parts();
-    let result = copy_into(from, &file);
+    let result = copy_into(from, &file, size_hint);
     // Close the handle before the path guard tries to remove a failed copy.
     drop(file);
     result?;
@@ -47,23 +51,25 @@ fn create_new(path: &Path) -> io::Result<fs_err::File> {
         .open(path)
 }
 
-fn copy_into(from: &Path, file: &fs_err::File) -> io::Result<()> {
-    let source = fs_err::File::open(from)?;
-    if let Ok(metadata) = source.metadata()
-        && metadata.len() < NATIVE_COPY_MIN_SIZE
-        && can_set_write_time(metadata.last_write_time())
-        && let Ok(modified) = metadata.modified()
-        && can_copy_data(&source, &metadata)
-    {
-        io::copy(&mut source.file(), &mut file.file())?;
-        // CopyFileExW preserves the modification time, but leaves creation and
-        // access times to the new file.
-        file.set_modified(modified)?;
-    } else {
-        drop(source);
-        fs_err::copy(from, file.path())?;
+fn copy_into(from: &Path, file: &fs_err::File, size_hint: Option<u64>) -> io::Result<()> {
+    // A stale size can safely select CopyFileExW. Check the open handle before
+    // copying the data ourselves, since the file may have changed or be a symlink.
+    if size_hint.is_none_or(|size| size < NATIVE_COPY_MIN_SIZE) {
+        let source = fs_err::File::open(from)?;
+        if let Ok(metadata) = source.metadata()
+            && metadata.len() < NATIVE_COPY_MIN_SIZE
+            && can_set_write_time(metadata.last_write_time())
+            && let Ok(modified) = metadata.modified()
+            && can_copy_data(&source, &metadata)
+        {
+            io::copy(&mut source.file(), &mut file.file())?;
+            // CopyFileExW preserves the modification time, but leaves creation and
+            // access times to the new file.
+            return file.set_modified(modified);
+        }
     }
 
+    fs_err::copy(from, file.path())?;
     Ok(())
 }
 
@@ -137,9 +143,16 @@ mod tests {
     use super::*;
     use crate::copy_atomic_sync;
 
-    #[test_case(NATIVE_COPY_MIN_SIZE - 1, false; "below cutoff")]
-    #[test_case(NATIVE_COPY_MIN_SIZE, true; "at cutoff")]
-    fn copy_into_selects_native_copy_by_size(size: u64, native: bool) -> io::Result<()> {
+    #[test_case(NATIVE_COPY_MIN_SIZE - 1, None, false; "below cutoff")]
+    #[test_case(NATIVE_COPY_MIN_SIZE, None, true; "at cutoff")]
+    #[test_case(1, Some(1), false; "small file with traversal size")]
+    #[test_case(1, Some(NATIVE_COPY_MIN_SIZE), true; "file shrank")]
+    #[test_case(NATIVE_COPY_MIN_SIZE, Some(1), true; "file grew")]
+    fn copy_into_selects_native_copy_by_size(
+        size: u64,
+        size_hint: Option<u64>,
+        native: bool,
+    ) -> io::Result<()> {
         let tempdir = tempfile::tempdir()?;
         let source = tempdir.path().join("source");
         let destination = tempdir.path().join("destination");
@@ -159,7 +172,7 @@ mod tests {
         }
 
         let mut file = create_new(&destination)?;
-        copy_into(&source, &file)?;
+        copy_into(&source, &file, size_hint)?;
         // Only writing through the reserved handle advances its file pointer.
         // CopyFileExW opens a separate handle to the same destination.
         assert_eq!(file.stream_position()?, if native { 0 } else { size });

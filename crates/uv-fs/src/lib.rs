@@ -594,8 +594,19 @@ pub fn write_atomic_sync(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> std:
 
 /// Copy `from` to `to` atomically using a temporary file and atomic rename.
 pub fn copy_atomic_sync(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io::Result<()> {
-    let from = from.as_ref();
-    let to = to.as_ref();
+    copy_atomic_sync_inner(
+        from.as_ref(),
+        to.as_ref(),
+        #[cfg(windows)]
+        None,
+    )
+}
+
+fn copy_atomic_sync_inner(
+    from: &Path,
+    to: &Path,
+    #[cfg(windows)] size_hint: Option<u64>,
+) -> io::Result<()> {
     let parent = to.parent().expect("Write path must have a parent");
 
     // The final MoveFileExW takes a NUL-terminated path.
@@ -610,7 +621,13 @@ pub fn copy_atomic_sync(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io
     }
 
     #[cfg(any(target_os = "linux", windows))]
-    let temp_path = copy_to_tempfile(from, parent).map_err(|source| {
+    let temp_path = copy_to_tempfile(
+        from,
+        parent,
+        #[cfg(windows)]
+        size_hint,
+    )
+    .map_err(|source| {
         #[derive(Debug, thiserror::Error)]
         #[error("failed to copy file from {} to {}", from.display(), to.display())]
         struct CopyError {
