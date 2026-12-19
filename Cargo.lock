@@ -7665,6 +7665,7 @@ dependencies = [
  "uv-distribution-types",
  "uv-errors",
  "uv-fs",
+ "uv-lock",
  "uv-normalize",
  "uv-pep508",
  "uv-pypi-types",
