@@ -37,6 +37,7 @@ fs-err = { workspace = true }
 futures = { workspace = true }
 futures-lite = { workspace = true }
 globset = { workspace = true }
+ignore = { workspace = true }
 indexmap = { workspace = true }
 itertools = { workspace = true }
 rustc-hash = { workspace = true }
