@@ -837,11 +837,9 @@ impl RunSettings {
             groups: DependencyGroups::from_args(
                 DevMode::from_args(dev.into(), no_dev.into(), only_dev),
                 group,
-                if no_group.is_empty() {
-                    environment.no_group.clone().unwrap_or_default()
-                } else {
-                    no_group
-                },
+                no_group
+                    .combine(environment.no_group.clone())
+                    .unwrap_or_default(),
                 no_default_groups,
                 only_group,
                 all_groups,
@@ -1929,11 +1927,9 @@ impl SyncSettings {
             groups: DependencyGroups::from_args(
                 DevMode::from_args(dev.into(), no_dev.into(), only_dev),
                 group,
-                if no_group.is_empty() {
-                    environment.no_group.clone().unwrap_or_default()
-                } else {
-                    no_group
-                },
+                no_group
+                    .combine(environment.no_group.clone())
+                    .unwrap_or_default(),
                 no_default_groups,
                 only_group,
                 all_groups,
@@ -2713,11 +2709,9 @@ impl TreeSettings {
             groups: DependencyGroups::from_args(
                 DevMode::from_args(dev.into(), no_dev.into(), only_dev),
                 group,
-                if no_group.is_empty() {
-                    environment.no_group.clone().unwrap_or_default()
-                } else {
-                    no_group
-                },
+                no_group
+                    .combine(environment.no_group.clone())
+                    .unwrap_or_default(),
                 no_default_groups,
                 only_group,
                 all_groups,
@@ -2882,11 +2876,9 @@ impl ExportSettings {
             groups: DependencyGroups::from_args(
                 DevMode::from_args(dev.into(), no_dev.into(), only_dev),
                 group,
-                if no_group.is_empty() {
-                    environment.no_group.clone().unwrap_or_default()
-                } else {
-                    no_group
-                },
+                no_group
+                    .combine(environment.no_group.clone())
+                    .unwrap_or_default(),
                 no_default_groups,
                 only_group,
                 all_groups,
@@ -3092,11 +3084,9 @@ impl CheckSettings {
             groups: DependencyGroups::from_args(
                 DevMode::from_args(dev.into(), no_dev.into(), only_dev),
                 group,
-                if no_group.is_empty() {
-                    environment.no_group.clone().unwrap_or_default()
-                } else {
-                    no_group
-                },
+                no_group
+                    .combine(environment.no_group.clone())
+                    .unwrap_or_default(),
                 no_default_groups,
                 only_group,
                 all_groups,
@@ -3207,11 +3197,9 @@ impl AuditSettings {
             groups: DependencyGroups::from_args(
                 DevMode::from_args(all_groups, no_dev, only_dev),
                 vec![],
-                if no_group.is_empty() {
-                    environment.no_group.clone().unwrap_or_default()
-                } else {
-                    no_group
-                },
+                no_group
+                    .combine(environment.no_group.clone())
+                    .unwrap_or_default(),
                 no_default_groups,
                 only_group,
                 all_groups,

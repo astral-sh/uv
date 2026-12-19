@@ -324,8 +324,8 @@ impl EnvVars {
     #[attr_added_in("0.8.7")]
     pub const UV_NO_DEV: &'static str = "UV_NO_DEV";
 
-    /// Equivalent to the `--no-group` command-line argument. If set, uv will disable
-    /// the specified dependency groups for the given space-delimited list of packages.
+    /// A space-separated list of dependency groups to exclude, in addition to any
+    /// groups excluded with `--no-group` on the command line.
     #[attr_added_in("0.9.8")]
     pub const UV_NO_GROUP: &'static str = "UV_NO_GROUP";
 
