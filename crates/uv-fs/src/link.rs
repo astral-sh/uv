@@ -726,10 +726,10 @@ impl HardlinkHandles {
     }
 
     fn has_headroom() -> bool {
-        use rustix::process::{Resource, getrlimit};
+        use nix::sys::resource::{Resource, getrlimit};
         use std::os::unix::fs::MetadataExt;
-        let Some(limit) = getrlimit(Resource::Nofile).current else {
-            return true;
+        let Ok((limit, _)) = getrlimit(Resource::RLIMIT_NOFILE) else {
+            return false;
         };
         // Use stat so the probe itself needs no spare descriptor. Linux
         // reports the open descriptor count as the size of the fd directory
@@ -743,21 +743,21 @@ impl HardlinkHandles {
         Self::can_open(limit, fds.len(), tasks.nlink().saturating_sub(2))
     }
 
-    fn can_open(limit: u64, used: u64, threads: u64) -> bool {
+    fn can_open(limit: nix::sys::resource::rlim_t, used: u64, threads: u64) -> bool {
         // Allow for ten directory streams, both roots and an atomic copy.
         // Another installer may also be removing a wheel's .data tree.
         // Recursive removal can hold one descriptor per directory, up to
         // PATH_MAX / 2 components with one-byte names and separators.
         // The filesystem API is also used outside the installer pool, so
         // conservatively account for all live threads without assuming a pool size.
-        const WALK: u64 = 16;
-        const OTHER_THREAD: u64 = WALK + (PATH_MAX / 2) as u64;
+        const WALK: u128 = 16;
+        const OTHER_THREAD: u128 = WALK + (PATH_MAX / 2) as u128;
         // Older kernels may not report these counts. Keep the ordinary walk.
         if used == 0 || threads == 0 {
             return false;
         }
-        let spare = limit.saturating_sub(used);
-        spare >= WALK && (spare - WALK) / OTHER_THREAD >= threads - 1
+        let required = u128::from(used) + WALK + u128::from(threads - 1) * OTHER_THREAD;
+        u128::from(limit) >= required
     }
 }
 
@@ -773,20 +773,21 @@ struct HardlinkRoots {
 #[cfg(target_os = "linux")]
 impl HardlinkRoots {
     fn open(src: &Path, dst: &Path) -> Option<Self> {
-        use rustix::fs::{Mode, OFlags, open};
-        // O_PATH does not require read access. If a root is a symlink or the
-        // descriptors are unavailable, keep using the full paths.
-        let flags = OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::PATH | OFlags::NOFOLLOW;
+        use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+        // O_PATH needs no read permission. A prefix like --prefix current
+        // can contain a symlink several levels above site-packages. Keep
+        // resolving full paths in that case, or if openat2 is unavailable.
+        let flags = OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::PATH;
+        let open =
+            |root: &Path| openat2(CWD, root, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS).ok();
         // Linux limits a path to 4096 bytes, including the NUL terminator.
         // Allow for the separator so uv can still uninstall by full path.
         let prefix = src.as_os_str().len().max(dst.as_os_str().len());
         let max_relative_len = (PATH_MAX - 2).checked_sub(prefix)?;
-        // Strip trailing separators and "." so O_NOFOLLOW applies to the
-        // last named directory. Keep the original lengths for the path limit.
         Some(Self {
             max_relative_len,
-            src: open(src.components().as_path(), flags, Mode::empty()).ok()?,
-            dst: open(dst.components().as_path(), flags, Mode::empty()).ok()?,
+            src: open(src)?,
+            dst: open(dst)?,
         })
     }
 
@@ -1188,7 +1189,10 @@ mod tests {
         let dst = test_tempdir();
         create_test_tree(src.path());
         fs_err::create_dir(dst.path().join("subdir")).unwrap();
-        let roots = HardlinkRoots::open(src.path(), dst.path()).unwrap();
+        let Some(roots) = HardlinkRoots::open(src.path(), dst.path()) else {
+            eprintln!("Skipping: no directory-relative links on this system");
+            return;
+        };
         let file = Path::new("subdir/nested.txt");
         roots.link(file).unwrap();
         assert_eq!(
@@ -1198,6 +1202,8 @@ mod tests {
         assert_eq!(roots.link(file), Err(rustix::io::Errno::EXIST));
 
         // A collision in merge mode disables root handles for the rest of this walk.
+        fs_err::remove_file(dst.path().join(file)).unwrap();
+        fs_err::write(dst.path().join(file), b"existing").unwrap();
         let mut handles = HardlinkHandles::Open(roots);
         let state = LinkState::new(LinkMode::Hardlink).mode_working();
         let options = LinkOptions::new(LinkMode::Hardlink)
@@ -1215,11 +1221,13 @@ mod tests {
         assert_matches!(handles, HardlinkHandles::Disabled);
         handles.release();
         assert_matches!(handles, HardlinkHandles::Disabled);
+        assert!(same_file::is_same_file(src.path().join(file), dst.path().join(file)).unwrap());
 
         let alias = dst.path().join("alias");
         create_symlink(src.path(), &alias).unwrap();
         assert!(HardlinkRoots::open(&alias.join("."), dst.path()).is_none());
         assert!(HardlinkRoots::open(src.path(), &alias.join("")).is_none());
+        assert!(HardlinkRoots::open(src.path(), &alias.join("subdir")).is_none());
     }
 
     #[cfg(target_os = "linux")]
@@ -1232,6 +1240,10 @@ mod tests {
         fs_err::create_dir(dst.path().join("dir")).unwrap();
         let padding = "./".repeat(4000_usize.saturating_sub(dst.path().as_os_str().len()) / 2);
         let long = dst.path().join(padding).join("dir");
+        if HardlinkRoots::open(src.path(), dst.path()).is_none() {
+            eprintln!("Skipping: no directory-relative links on this system");
+            return;
+        }
         let roots = HardlinkRoots::open(src.path(), &long).unwrap();
         let mut leaf = "x".repeat(4095 - long.as_os_str().len() - 1);
         fs_err::write(src.path().join(&leaf), b"valid").unwrap();
@@ -1264,7 +1276,10 @@ mod tests {
         let record = Path::new("RECORD");
         let path = src.path().join(record);
         fs_err::write(&path, b"original")?;
-        let roots = HardlinkRoots::open(src.path(), dst.path()).unwrap();
+        let Some(roots) = HardlinkRoots::open(src.path(), dst.path()) else {
+            eprintln!("Skipping: no directory-relative links on this system");
+            return Ok(());
+        };
         let mut handles = HardlinkHandles::Open(roots);
         let options = LinkOptions::new(LinkMode::Hardlink)
             .with_on_existing_directory(OnExistingDirectory::Merge)
