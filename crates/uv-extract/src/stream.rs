@@ -23,8 +23,8 @@ use uv_distribution_filename::{LegacySourceDistExtension, SourceDistExtension};
 
 use crate::archive_path::SanitizedArchivePath;
 use crate::dirhash::{
-    DirhashError, DirhashTree, HashedFile, UnhashedFile, UnzipOutput, blake3_copy_with_buffer,
-    directory_tree_from_extracted,
+    CopyError, DirhashError, DirhashTree, HashedFile, UnhashedFile, UnzipOutput,
+    blake3_copy_with_buffer, directory_tree_from_extracted,
 };
 use crate::{Error, insecure_no_validate};
 
@@ -620,13 +620,15 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                     let has_any_executable_bit = mode & 0o111;
                     if has_any_executable_bit != 0 {
                         let path = target.join(relpath.as_path());
-                        let permissions = fs_err::metadata(&path).map_err(Error::Io)?.permissions();
+                        let permissions = fs_err::metadata(&path)
+                            .map_err(|err| write_error(&relpath, err))?
+                            .permissions();
                         if permissions.mode() & 0o111 != 0o111 {
                             fs_err::set_permissions(
                                 &path,
                                 Permissions::from_mode(permissions.mode() | 0o111),
                             )
-                            .map_err(Error::Io)?;
+                            .map_err(|err| write_error(&relpath, err))?;
                         }
                     }
                 }
@@ -833,7 +835,8 @@ async fn write_entry(
                 "Found duplicate local file header for: {}",
                 relpath.as_path().display()
             );
-            let existing = fs_err::read(target.join(relpath.as_path())).map_err(Error::Io)?;
+            let existing = fs_err::read(target.join(relpath.as_path()))
+                .map_err(|err| write_error(relpath, err))?;
             let mut bytes = Vec::with_capacity(existing.len());
             reader
                 .read_to_end(&mut bytes)
@@ -856,10 +859,14 @@ async fn write_entry(
         tokio::io::BufWriter::new(file)
     };
     let mut reader = reader.compat();
+    let write_error = |source| write_error(relpath, source);
     if hash_contents {
         let (size, digest) = blake3_copy_with_buffer(&mut reader, &mut writer, copy_buffer)
             .await
-            .map_err(Error::io_or_zip)?;
+            .map_err(|err| match err {
+                CopyError::Read(err) => Error::io_or_zip(err),
+                CopyError::Write(err) => write_error(err),
+            })?;
         return Ok((size, Some(digest)));
     }
     let mut bytes_read = 0;
@@ -872,10 +879,10 @@ async fn write_entry(
         writer
             .write_all(&copy_buffer[..read])
             .await
-            .map_err(Error::Io)?;
+            .map_err(write_error)?;
         bytes_read += read as u64;
     }
-    writer.flush().await.map_err(Error::Io)?;
+    writer.flush().await.map_err(write_error)?;
     Ok((bytes_read, None))
 }
 
@@ -888,11 +895,15 @@ fn create_new_file(target: &Path, relpath: &SanitizedArchivePath) -> Result<fs_e
             io::ErrorKind::AlreadyExists => Error::DuplicateOutputPath {
                 path: relpath.to_path_buf(),
             },
-            _ => Error::WriteEntry {
-                path: relpath.to_path_buf(),
-                source: err,
-            },
+            _ => write_error(relpath, err),
         })
+}
+
+fn write_error(path: &SanitizedArchivePath, source: io::Error) -> Error {
+    Error::WriteEntry {
+        path: path.to_path_buf(),
+        source,
+    }
 }
 
 /// The tar decoding policy for archive extraction and source distribution metadata reads.

@@ -108,34 +108,41 @@ async fn partial_batch_error_prevents_retry() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A failed HTTP body closes the pipe. Keep the transport error for a
-/// truncated archive, but report an earlier local conflict when there is one.
-#[tokio::test]
-async fn failed_download_joins_partial_writes() -> anyhow::Result<()> {
+/// Deliver one complete entry and part of the next, then fail the HTTP body.
+async fn interrupted_download(target: tempfile::TempDir) -> anyhow::Result<Error> {
     use futures::TryStreamExt;
     use tokio_util::compat::FuturesAsyncReadCompatExt;
 
     let mut zip = archive().await?;
-    let entry = ZipEntryBuilder::new("conflict".into(), Compression::Stored);
-    zip.write_entry_whole(entry, b"x").await?;
-    for conflicting in [true, false] {
-        let target = tempfile::tempdir()?;
-        if conflicting {
-            fs_err::write(target.path().join("conflict"), b"original")?;
-        }
-        let ending = std::io::Error::from(std::io::ErrorKind::TimedOut);
-        let body = futures::stream::iter([Ok(zip.inner_mut().as_slice()), Err(ending)])
-            .into_async_read()
-            .compat();
-        let error = crate::stream::unzip_and_hash(body, target)
-            .await
-            .unwrap_err();
-        if conflicting {
-            assert_matches!(error, Error::DuplicateOutputPath { path } if path == Path::new("conflict"));
-        } else {
-            assert_matches!(error, Error::Io(err) if err.kind() == std::io::ErrorKind::TimedOut);
-        }
+    for name in ["complete", "partial"] {
+        let entry = ZipEntryBuilder::new(name.into(), Compression::Stored);
+        zip.write_entry_whole(entry, b"ab").await?;
     }
+    zip.inner_mut().pop();
+    let ending = std::io::Error::from(std::io::ErrorKind::TimedOut);
+    let body = futures::stream::iter([Ok(zip.inner_mut().as_slice()), Err(ending)])
+        .into_async_read()
+        .compat();
+    Ok(crate::stream::unzip_and_hash(body, target)
+        .await
+        .unwrap_err())
+}
+
+#[tokio::test]
+async fn failed_download_preserves_a_local_conflict() -> anyhow::Result<()> {
+    for name in ["complete", "partial"] {
+        let target = tempfile::tempdir()?;
+        fs_err::write(target.path().join(name), b"original")?;
+        let error = interrupted_download(target).await?;
+        assert_matches!(error, Error::DuplicateOutputPath { path } if path == Path::new(name));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn truncated_zip_preserves_the_download_error() -> anyhow::Result<()> {
+    let error = interrupted_download(tempfile::tempdir()?).await?;
+    assert_matches!(error, Error::Io(err) if err.kind() == std::io::ErrorKind::TimedOut);
     Ok(())
 }
 

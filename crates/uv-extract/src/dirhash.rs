@@ -114,7 +114,24 @@ where
     R: AsyncRead,
     W: AsyncWrite,
 {
-    blake3_copy_with_buffer(reader, writer, &mut Vec::new()).await
+    blake3_copy_with_buffer(reader, writer, &mut Vec::new())
+        .await
+        .map_err(io::Error::from)
+}
+
+/// A streamed wheel can retry an interrupted download. A failed write
+/// to the local filesystem must not trigger that retry.
+pub(crate) enum CopyError {
+    Read(io::Error),
+    Write(io::Error),
+}
+
+impl From<CopyError> for io::Error {
+    fn from(err: CopyError) -> Self {
+        match err {
+            CopyError::Read(err) | CopyError::Write(err) => err,
+        }
+    }
 }
 
 const HASH_BUFFER_SIZE: usize = 64 * 1024;
@@ -124,7 +141,7 @@ pub(crate) async fn blake3_copy_with_buffer<R, W>(
     reader: R,
     writer: W,
     buffer: &mut Vec<u8>,
-) -> io::Result<(u64, blake3::Hash)>
+) -> Result<(u64, blake3::Hash), CopyError>
 where
     R: AsyncRead,
     W: AsyncWrite,
@@ -140,19 +157,21 @@ where
     // short inputs. Hash as many full 64 KiB buffers as we can, and then one possibly-short buffer
     // when we reach EOF.
     loop {
-        let bytes_read = read_exact_or_eof(reader.as_mut(), buffer).await?;
+        let bytes_read = read_exact_or_eof(reader.as_mut(), buffer)
+            .await
+            .map_err(CopyError::Read)?;
         if bytes_read == 0 {
             break; // EOF reached with no bytes. Skip unnecessary calls to `update` and `write_all`.
         }
         total += bytes_read as u64;
         let bytes = &buffer[..bytes_read];
         hasher.update(bytes);
-        writer.write_all(bytes).await?;
+        writer.write_all(bytes).await.map_err(CopyError::Write)?;
         if bytes_read < buffer.len() {
             break; // EOF
         }
     }
-    writer.flush().await?;
+    writer.flush().await.map_err(CopyError::Write)?;
     Ok((total, hasher.finalize()))
 }
 

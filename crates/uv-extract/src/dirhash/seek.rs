@@ -340,6 +340,6 @@ async fn copy_and_hash_entry(
         &mut job.buffer,
     )
     .await
-    .map_err(Error::io_or_zip)?;
+    .map_err(|err| Error::io_or_zip(err.into()))?;
     Ok((copied, file.compute_hash(), digest))
 }

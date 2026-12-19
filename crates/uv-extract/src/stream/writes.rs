@@ -82,10 +82,7 @@ impl Batch {
         for (path, bytes) in self.files.drain(..) {
             super::create_new_file(target, &path)?
                 .write_all(&self.bytes[bytes])
-                .map_err(|source| Error::WriteEntry {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
+                .map_err(|err| super::write_error(&path, err))?;
         }
         Ok(self)
     }
@@ -132,6 +129,10 @@ impl Writes<'_, '_> {
         if batch.bytes.is_empty() {
             batch.bytes = vec![0; BATCH_SIZE + 1];
         }
+        // Remember the path even if the body is interrupted. On error we
+        // can still check for an alias without writing incomplete bytes.
+        let index = batch.files.len();
+        batch.files.push((path.clone(), start..start));
         let read = read_exact_or_eof(std::pin::pin!(reader), &mut batch.bytes[start..=end])
             .await
             .map_err(Error::io_or_zip)?;
@@ -150,7 +151,7 @@ impl Writes<'_, '_> {
         }
 
         let digest = blake3::hash(&batch.bytes[start..end]);
-        batch.files.push((path.clone(), start..end));
+        batch.files[index].1.end = end;
         if batch.files.len() == MAX_FILES || end == BATCH_SIZE {
             self.submit()?;
         }

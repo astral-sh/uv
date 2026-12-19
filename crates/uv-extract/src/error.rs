@@ -142,7 +142,7 @@ impl From<async_zip::error::ZipError> for Error {
 
 impl Error {
     /// A local write failure takes precedence over a concurrent download failure.
-    pub(crate) fn is_output_error(&self) -> bool {
+    pub fn is_output_error(&self) -> bool {
         matches!(
             self,
             Self::WriteEntry { .. }
@@ -178,9 +178,6 @@ impl Error {
 
     /// Whether a failed streaming extraction warrants downloading the wheel to disk.
     pub fn is_http_streaming_failed(&self) -> bool {
-        if self.is_output_error() {
-            return false;
-        }
         if let Self::AsyncZip(async_zip::error::ZipError::UpstreamReadError(_)) = self {
             return true;
         }
@@ -193,6 +190,12 @@ impl Error {
 /// A truncated ZIP can produce an upstream read error even when the entire
 /// response arrived. Check the underlying cause before attributing it to the transfer.
 pub fn is_transport_error(error: &(dyn std::error::Error + 'static)) -> bool {
+    if error
+        .downcast_ref::<Error>()
+        .is_some_and(Error::is_output_error)
+    {
+        return false;
+    }
     if error.is::<reqwest::Error>() {
         return true;
     }
