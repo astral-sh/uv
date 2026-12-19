@@ -296,10 +296,11 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                 payload: Payload::Directory,
             }
         } else {
-            if let Some(parent) = path.parent() {
-                if directories.insert(parent.to_path_buf()) {
-                    fs_err::create_dir_all(parent).map_err(Error::Io)?;
-                }
+            if let Some(parent) = path.parent()
+                && !directories.contains(parent)
+            {
+                fs_err::create_dir_all(parent).map_err(Error::Io)?;
+                directories.insert(parent.to_path_buf());
             }
 
             let (actual_uncompressed_size, actual_crc32, payload) = if let Some(lookup) = lookup
@@ -463,13 +464,24 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
         offset = zip.offset();
     }
 
+    drop(output_paths);
+    drop(directories);
+    if hash_contents {
+        hashed_files.reserve(local_headers.len());
+    } else {
+        files.reserve(local_headers.len());
+    }
+
     // Record the actual number of entries in the central directory.
     let mut num_entries = 0;
 
-    // Track the file modes on Unix, to ensure that they're consistent across duplicates.
+    // Validated hashed extractions already require unique local paths and a
+    // matching local header for every central entry. Only unhashed extractions
+    // need to check permissions across duplicates.
     #[cfg(unix)]
-    let mut modes =
-        FxHashMap::with_capacity_and_hasher(local_headers.len(), rustc_hash::FxBuildHasher);
+    let mut modes = (!hash_contents && !skip_validation).then(|| {
+        FxHashMap::with_capacity_and_hasher(local_headers.len(), rustc_hash::FxBuildHasher)
+    });
 
     let mut directory = async_zip::base::read::cd::CentralDirectoryReader::new(&mut reader, offset);
     loop {
@@ -614,19 +626,12 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                     };
 
                     // If the file is included multiple times, ensure that the mode is consistent.
-                    match modes.entry(relpath.clone()) {
-                        std::collections::hash_map::Entry::Vacant(entry) => {
-                            entry.insert(mode);
-                        }
-                        std::collections::hash_map::Entry::Occupied(entry) => {
-                            if mode != *entry.get() {
-                                if !skip_validation {
-                                    return Err(Error::DuplicateExecutableFileHeader {
-                                        path: relpath.to_path_buf(),
-                                    });
-                                }
-                            }
-                        }
+                    if let Some(modes) = &mut modes
+                        && *modes.entry(relpath.clone()).or_insert(mode) != mode
+                    {
+                        return Err(Error::DuplicateExecutableFileHeader {
+                            path: relpath.to_path_buf(),
+                        });
                     }
 
                     if executable {
@@ -754,7 +759,11 @@ async fn write_entry(
     };
 
     let file = AllowStdIo::new(file).compat_write();
-    let mut writer = if let Ok(size) = usize::try_from(size) {
+    let mut writer = if hash_contents && size <= crate::dirhash::HASH_BUFFER_SIZE as u64 {
+        // Hashing already batches writes in 64 KiB chunks. A file that fits
+        // in one chunk never needs a second buffer.
+        tokio::io::BufWriter::with_capacity(0, file)
+    } else if let Ok(size) = usize::try_from(size) {
         tokio::io::BufWriter::with_capacity(std::cmp::min(size, 1024 * 1024), file)
     } else {
         tokio::io::BufWriter::new(file)
