@@ -122,7 +122,11 @@ fn can_copy_data(source: &fs_err::File, metadata: &Metadata) -> bool {
 mod tests {
     use std::time::{Duration, SystemTime};
 
-    use windows::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
+    use windows::Wdk::Storage::FileSystem::{NtQueryEaFile, NtSetEaFile};
+    use windows::Win32::Foundation::{
+        ERROR_PRIVILEGE_NOT_HELD, STATUS_EAS_NOT_SUPPORTED, STATUS_INVALID_DEVICE_REQUEST,
+        STATUS_NOT_SUPPORTED,
+    };
 
     use super::*;
     use crate::copy_atomic_sync;
@@ -226,6 +230,70 @@ mod tests {
         copy_atomic_sync(&link, &file)?;
         assert!(fs_err::symlink_metadata(&file)?.is_file());
         assert_eq!(fs_err::read_to_string(&file)?, "contents");
+        Ok(())
+    }
+
+    #[test]
+    fn copy_atomic_sync_preserves_extended_attributes() -> io::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let source = tempdir.path().join("source");
+        let destination = tempdir.path().join("destination");
+        fs_err::write(&source, "contents")?;
+
+        // Set an EA without adding a named stream, which would itself force a native copy.
+        // FILE_FULL_EA_INFORMATION is DWORD-aligned: next offset, flags, name length,
+        // value length, then the NUL-terminated name and the value.
+        let attribute = [
+            0u32,
+            u32::from_le_bytes([0, 2, 1, 0]),
+            u32::from_le_bytes(*b"UV\0x"),
+        ];
+        let file = fs_err::OpenOptions::new().write(true).open(&source)?;
+        let mut status = IO_STATUS_BLOCK::default();
+        // SAFETY: The synchronous file and the single, aligned EA record live through the call.
+        #[expect(unsafe_code)]
+        let result = unsafe {
+            NtSetEaFile(
+                HANDLE(file.as_raw_handle()),
+                &raw mut status,
+                attribute.as_ptr().cast(),
+                u32::try_from(size_of_val(&attribute)).expect("buffer size fits in u32"),
+            )
+        };
+        if matches!(
+            result,
+            STATUS_EAS_NOT_SUPPORTED | STATUS_NOT_SUPPORTED | STATUS_INVALID_DEVICE_REQUEST
+        ) {
+            return Ok(());
+        }
+        assert_eq!(result, STATUS_SUCCESS);
+        drop(file);
+
+        copy_atomic_sync(&source, &destination)?;
+        assert_eq!(fs_err::read_to_string(&destination)?, "contents");
+
+        // Query just UV so other attributes on the destination don't affect the result.
+        let name = [0u32, u32::from_le_bytes(*b"\x02UV\0")];
+        let mut copied = [0u32; 3];
+        let file = fs_err::File::open(&destination)?;
+        // SAFETY: The synchronous handle, FILE_GET_EA_INFORMATION filter and writable
+        // output buffer are valid for the call. Both buffers are DWORD-aligned.
+        #[expect(unsafe_code)]
+        let result = unsafe {
+            NtQueryEaFile(
+                HANDLE(file.as_raw_handle()),
+                &raw mut status,
+                copied.as_mut_ptr().cast(),
+                u32::try_from(size_of_val(&copied)).expect("buffer size fits in u32"),
+                true,
+                Some(name.as_ptr().cast()),
+                u32::try_from(size_of_val(&name)).expect("buffer size fits in u32"),
+                None,
+                true,
+            )
+        };
+        assert_eq!(result, STATUS_SUCCESS);
+        assert_eq!(copied, attribute);
         Ok(())
     }
 
