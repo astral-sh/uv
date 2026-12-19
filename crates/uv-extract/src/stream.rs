@@ -23,7 +23,7 @@ use uv_distribution_filename::{LegacySourceDistExtension, SourceDistExtension};
 
 use crate::archive_path::SanitizedArchivePath;
 use crate::dirhash::{
-    DirhashTree, HashedFile, UnhashedFile, UnzipOutput, blake3_copy_with_buffer,
+    DirhashError, DirhashTree, HashedFile, UnhashedFile, UnzipOutput, blake3_copy_with_buffer,
     directory_tree_from_extracted,
 };
 use crate::{Error, insecure_no_validate};
@@ -152,17 +152,22 @@ async fn unzip_streaming_inner<R: tokio::io::AsyncRead + Unpin>(
         }
         Ok::<_, io::Error>(())
     };
-    let extraction = tokio::select! {
-        // Prefer a download error over the resulting truncated-ZIP error if both are ready.
+    let (download, extraction) = tokio::select! {
         biased;
-        download = download => {
-            download.map_err(Error::Io)?;
-            extraction.await
-        }
+        // The pipe is closed. Join the worker even on error so that a failed
+        // write in the last partial batch doesn't trigger another download.
+        download = download => (download, extraction.await),
         // Stop reading even if the server stalls after sending an invalid ZIP entry.
-        extraction = &mut extraction => extraction,
+        extraction = &mut extraction => (Ok(()), extraction),
     };
-    extraction.map_err(|err| Error::Io(io::Error::other(err)))?
+    let result = extraction.map_err(|err| Error::Io(io::Error::other(err)))?;
+    if let Err(err) = download
+        && !matches!(&result, Err(err) if err.is_output_error())
+    {
+        // A truncated ZIP can be a consequence of the original transport error.
+        return Err(Error::Io(err));
+    }
+    result
 }
 
 enum Extraction<'a, 'scope> {
@@ -187,7 +192,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
     let mut zip = async_zip::base::read::stream::ZipFileReader::new(&mut reader);
 
     let mut local_headers = FxHashMap::default();
-    let mut output_paths = OutputPaths::new();
+    let mut output_paths = OutputPaths::new(hash_contents);
     let mut files = Vec::new();
     let mut hashed_files = Vec::new();
     let mut digest_directories = FxHashSet::default();
@@ -239,7 +244,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
 
         // Either create the directory or write the file to disk.
         let is_dir = zip_entry.dir()?;
-        output_paths.prepare(target, &relpath, is_dir, hash_contents)?;
+        output_paths.prepare(target, &relpath, is_dir)?;
         let computed = if is_dir {
             // If this is a directory, we expect the CRC32 to be 0.
             if zip_entry.crc32() != 0 {
@@ -727,12 +732,14 @@ struct OutputDirectory {
 /// so deeply nested paths don't require recursion or a copy of every prefix.
 struct OutputPaths {
     directories: Vec<OutputDirectory>,
+    reject_duplicates: bool,
 }
 
 impl OutputPaths {
-    fn new() -> Self {
+    fn new(reject_duplicates: bool) -> Self {
         Self {
             directories: vec![OutputDirectory::default()],
+            reject_duplicates,
         }
     }
 
@@ -741,7 +748,6 @@ impl OutputPaths {
         target: &Path,
         relpath: &SanitizedArchivePath,
         is_dir: bool,
-        hash_contents: bool,
     ) -> Result<(), Error> {
         let path = relpath.as_path();
         let dir = if is_dir {
@@ -754,9 +760,10 @@ impl OutputPaths {
         for (depth, name) in dir.iter().enumerate() {
             match self.directories[current].entries.get(name) {
                 Some(OutputPath::File) => {
-                    return Err(Error::DuplicateOutputPath {
+                    return Err(DirhashError::FileDirectoryConflict {
                         path: dir.iter().take(depth + 1).collect(),
-                    });
+                    }
+                    .into());
                 }
                 Some(OutputPath::Directory(index)) => current = *index,
                 None => {
@@ -771,19 +778,28 @@ impl OutputPaths {
         }
         if self.directories.len() != count {
             // The first entry determines the spelling on a case-insensitive volume.
-            fs_err::create_dir_all(target.join(dir)).map_err(Error::Io)?;
+            fs_err::create_dir_all(target.join(dir)).map_err(|source| Error::WriteEntry {
+                path: dir.to_owned(),
+                source,
+            })?;
         }
 
-        if hash_contents {
+        if self.reject_duplicates {
             let directory = &mut self.directories[current];
             let duplicate = if is_dir {
                 // An explicit directory entry may follow a file in that directory.
                 std::mem::replace(&mut directory.explicit, true)
             } else if let Some(name) = path.file_name() {
-                directory
-                    .entries
-                    .insert(name.to_owned(), OutputPath::File)
-                    .is_some()
+                match directory.entries.insert(name.to_owned(), OutputPath::File) {
+                    Some(OutputPath::Directory(_)) => {
+                        return Err(DirhashError::FileDirectoryConflict {
+                            path: path.to_owned(),
+                        }
+                        .into());
+                    }
+                    Some(OutputPath::File) => true,
+                    None => false,
+                }
             } else {
                 // An empty normalized path already names the output directory.
                 true
@@ -872,7 +888,10 @@ fn create_new_file(target: &Path, relpath: &SanitizedArchivePath) -> Result<fs_e
             io::ErrorKind::AlreadyExists => Error::DuplicateOutputPath {
                 path: relpath.to_path_buf(),
             },
-            _ => Error::Io(err),
+            _ => Error::WriteEntry {
+                path: relpath.to_path_buf(),
+                source: err,
+            },
         })
 }
 

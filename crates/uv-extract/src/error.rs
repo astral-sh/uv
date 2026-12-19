@@ -8,6 +8,12 @@ use crate::validate_archive_member_name;
 pub enum Error {
     #[error("I/O operation failed during extraction")]
     Io(#[source] std::io::Error),
+    #[error("Failed to write ZIP entry {}", path.display())]
+    WriteEntry {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("Invalid zip file structure")]
     AsyncZip(#[source] async_zip::error::ZipError),
     #[error("Invalid tar file")]
@@ -135,6 +141,16 @@ impl From<async_zip::error::ZipError> for Error {
 }
 
 impl Error {
+    /// A local write failure takes precedence over a concurrent download failure.
+    pub(crate) fn is_output_error(&self) -> bool {
+        matches!(
+            self,
+            Self::WriteEntry { .. }
+                | Self::DuplicateOutputPath { .. }
+                | Self::DirectoryHash(crate::dirhash::DirhashError::FileDirectoryConflict { .. })
+        )
+    }
+
     /// When reading from a ZIP archive, the error can either be an I/O error from the underlying
     /// operating system, or an error with the archive. Both get wrapped into an I/O error through
     /// e.g., `io::copy`. This method extracts ZIP errors to distinguish them from invalid archives.
@@ -162,6 +178,9 @@ impl Error {
 
     /// Whether a failed streaming extraction warrants downloading the wheel to disk.
     pub fn is_http_streaming_failed(&self) -> bool {
+        if self.is_output_error() {
+            return false;
+        }
         if let Self::AsyncZip(async_zip::error::ZipError::UpstreamReadError(_)) = self {
             return true;
         }

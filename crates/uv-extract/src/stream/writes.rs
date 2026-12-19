@@ -58,7 +58,7 @@ pub(super) fn unzip(reader: impl AsyncRead + Unpin, target: &Path) -> Result<Unz
     // the same bad write after downloading the wheel again.
     let result = result.map_err(|err| failed.try_recv().unwrap_or(err));
     if let Err(err) = &result
-        && (err.is_http_streaming_unsupported() || err.is_http_streaming_failed())
+        && !err.is_output_error()
     {
         // A bad header or interrupted read can leave completed files in
         // the partial batch. Surface conflicts there before retrying too.
@@ -82,7 +82,10 @@ impl Batch {
         for (path, bytes) in self.files.drain(..) {
             super::create_new_file(target, &path)?
                 .write_all(&self.bytes[bytes])
-                .map_err(Error::Io)?;
+                .map_err(|source| Error::WriteEntry {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
         }
         Ok(self)
     }

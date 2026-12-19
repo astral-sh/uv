@@ -8,6 +8,7 @@ use tokio::io::AsyncReadExt;
 
 use super::{BATCH_SIZE, MAX_FILE_SIZE, MIN_DIRECTORIES, unzip};
 use crate::Error;
+use crate::dirhash::DirhashError;
 
 async fn archive() -> anyhow::Result<ZipFileWriter<Vec<u8>>> {
     let mut zip = ZipFileWriter::new(Vec::new());
@@ -107,6 +108,37 @@ async fn partial_batch_error_prevents_retry() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A failed HTTP body closes the pipe. Keep the transport error for a
+/// truncated archive, but report an earlier local conflict when there is one.
+#[tokio::test]
+async fn failed_download_joins_partial_writes() -> anyhow::Result<()> {
+    use futures::TryStreamExt;
+    use tokio_util::compat::FuturesAsyncReadCompatExt;
+
+    let mut zip = archive().await?;
+    let entry = ZipEntryBuilder::new("conflict".into(), Compression::Stored);
+    zip.write_entry_whole(entry, b"x").await?;
+    for conflicting in [true, false] {
+        let target = tempfile::tempdir()?;
+        if conflicting {
+            fs_err::write(target.path().join("conflict"), b"original")?;
+        }
+        let ending = std::io::Error::from(std::io::ErrorKind::TimedOut);
+        let body = futures::stream::iter([Ok(zip.inner_mut().as_slice()), Err(ending)])
+            .into_async_read()
+            .compat();
+        let error = crate::stream::unzip_and_hash(body, target)
+            .await
+            .unwrap_err();
+        if conflicting {
+            assert_matches!(error, Error::DuplicateOutputPath { path } if path == Path::new("conflict"));
+        } else {
+            assert_matches!(error, Error::Io(err) if err.kind() == std::io::ErrorKind::TimedOut);
+        }
+    }
+    Ok(())
+}
+
 /// The reader must not wait for a large payload with an earlier error
 /// sitting in a partially filled batch.
 #[tokio::test]
@@ -138,7 +170,7 @@ async fn implicit_directory_conflict_interrupts_a_stalled_stream() -> anyhow::Re
     zip.write_entry_whole(conflict, b"x").await?;
 
     let err = stalled_error(zip, tempfile::tempdir()?).await?;
-    assert_matches!(err, Error::DuplicateOutputPath { path } if path == Path::new("parent"));
+    assert_matches!(err, Error::DirectoryHash(DirhashError::FileDirectoryConflict { path }) if path == Path::new("parent"));
     Ok(())
 }
 
@@ -193,6 +225,6 @@ async fn buffered_file_cannot_be_a_directory() -> anyhow::Result<()> {
     zip.write_entry_whole(nested, b"x").await?;
 
     let err = stalled_error(zip, tempfile::tempdir()?).await?;
-    assert_matches!(err, Error::DuplicateOutputPath { path } if path == Path::new("parent"));
+    assert_matches!(err, Error::DirectoryHash(DirhashError::FileDirectoryConflict { path }) if path == Path::new("parent"));
     Ok(())
 }
