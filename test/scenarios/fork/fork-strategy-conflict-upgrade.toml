@@ -1,0 +1,34 @@
+name = "fork-strategy-conflict-upgrade"
+description = '''
+This test checks that upgrading a single package preserves the lockfile's
+conflicting group fork order when another conflicting group has Python-version
+sub-forks.
+'''
+
+[testgen]
+disable = true
+
+[resolver_options]
+universal = true
+
+[expected]
+satisfiable = true
+
+[root]
+requires_python = ">=3.11"
+requires = ["a>=1.0.0", "b>=1.0.0"]
+
+[packages.a.versions."1.0.0"]
+requires_python = ">=3.11"
+
+[packages.a.versions."2.0.0"]
+requires_python = ">=3.11"
+
+[packages.b.versions."1.0.0"]
+requires_python = ">=3.11"
+
+[packages.b.versions."2.0.0"]
+requires_python = ">=3.11"
+
+[packages.b.versions."3.0.0"]
+requires_python = ">=3.11"
