@@ -744,10 +744,12 @@ impl<'a> BaseClientBuilder<'a> {
             client_builder = client_builder.proxy(p.clone());
         }
 
-        let no_proxy = self
-            .no_proxy
-            .as_ref()
-            .and_then(|no_proxy| NoProxy::from_string(&no_proxy.join(",")));
+        // Explicit proxies disable reqwest's automatic proxy discovery, including NO_PROXY.
+        let no_proxy = NoProxy::from_env().or_else(|| {
+            self.no_proxy
+                .as_ref()
+                .and_then(|hosts| NoProxy::from_string(&hosts.join(",")))
+        });
 
         if let Some(http_proxy) = &self.http_proxy {
             let proxy = http_proxy
@@ -1397,6 +1399,37 @@ mod tests {
     use test_case::test_case;
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// The environment takes precedence over proxy exclusions in `uv.toml`.
+    #[test_case("127.0.0.1", None, StatusCode::OK; "bypass the configured proxy")]
+    #[test_case("other.example", Some("127.0.0.1"), StatusCode::FORBIDDEN; "override no-proxy")]
+    #[tokio::test]
+    async fn configured_proxy_respects_no_proxy_env(
+        env: &str,
+        no_proxy: Option<&str>,
+        expected: StatusCode,
+    ) -> Result<()> {
+        let index = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&index)
+            .await;
+        let proxy = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&proxy)
+            .await;
+
+        let builder = BaseClientBuilder::default()
+            .http_proxy(Some(proxy.uri().parse()?))
+            .no_proxy(no_proxy.map(|host| vec![host.to_owned()]));
+        let client = temp_env::with_var(EnvVars::NO_PROXY, Some(env), || builder.build())?;
+
+        let url = SafeUrl::parse_relaxed(&index.uri())?;
+        let response = client.for_host(&url).get(url).send().await?;
+        assert_eq!(response.status(), expected);
+        Ok(())
+    }
 
     #[test_case(5, 10)]
     #[test_case(30, 10)]
