@@ -615,6 +615,7 @@ impl EnvVars {
     /// Replaces the `https://releases.astral.sh` base URL for all Astral-mirrored
     /// metadata and artifact downloads.
     ///
+    /// This variable overrides the `astral-mirror-url` setting in `uv.toml`.
     /// When set, uv uses only the configured mirror URL and does not fall back to
     /// GitHub or raw GitHub. Path components in the URL are preserved: only
     /// trailing slashes are trimmed before appending the normal path suffix
@@ -630,7 +631,7 @@ impl EnvVars {
     /// [`UV_INSTALLER_GHE_BASE_URL`](Self::UV_INSTALLER_GHE_BASE_URL) override this
     /// variable for `uv self update`.
     #[attr_added_in("0.11.14")]
-    pub(crate) const UV_ASTRAL_MIRROR_URL: &'static str = "UV_ASTRAL_MIRROR_URL";
+    pub const UV_ASTRAL_MIRROR_URL: &'static str = "UV_ASTRAL_MIRROR_URL";
 
     /// Pin managed CPython versions to a specific build version.
     ///

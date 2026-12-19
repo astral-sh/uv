@@ -41,9 +41,7 @@ use uv_macros::DebugNoInline;
 use uv_platform::{Arch, Libc, Os, Platform};
 use uv_pypi_types::{Digest, HashAlgorithm, HashDigest};
 use uv_redacted::{SafeUrl, SafeUrlError};
-use uv_static::{
-    EnvVars, astral_mirror_base_url, astral_mirror_url_from_env, custom_astral_mirror_url,
-};
+use uv_static::{EnvVars, astral_mirror_base_url, custom_astral_mirror_url};
 
 use uv_python_types::{
     ImplementationName, LenientImplementationName, PythonDownloadMirrors, PythonInstallationKey,
@@ -787,16 +785,7 @@ impl ManagedPythonDownload {
     /// For all other cases (user mirror explicitly set, PyPy, GraalPy, Pyodide), a single URL
     /// is returned with no fallback.
     pub fn download_urls(&self, mirrors: PythonDownloadMirrors<'_>) -> Result<Vec<SafeUrl>, Error> {
-        let custom_astral_mirror = astral_mirror_url_from_env();
-        self.download_urls_with_astral_mirror(mirrors, custom_astral_mirror.as_deref())
-    }
-
-    fn download_urls_with_astral_mirror(
-        &self,
-        mirrors: PythonDownloadMirrors<'_>,
-        astral_mirror_url: Option<&str>,
-    ) -> Result<Vec<SafeUrl>, Error> {
-        let astral_mirror_url = custom_astral_mirror_url(astral_mirror_url);
+        let astral_mirror_url = custom_astral_mirror_url(mirrors.astral);
         match self.key.implementation().as_ref() {
             LenientImplementationName::Known(ImplementationName::CPython) => {
                 if let Some(mirror) = mirrors.cpython {
@@ -1387,13 +1376,10 @@ mod tests {
         );
 
         let error = download
-            .download_urls_with_astral_mirror(
-                PythonDownloadMirrors {
-                    cpython: Some("https://python-mirror.example.com/releases/"),
-                    ..PythonDownloadMirrors::default()
-                },
-                None,
-            )
+            .download_urls(PythonDownloadMirrors {
+                cpython: Some("https://python-mirror.example.com/releases/"),
+                ..PythonDownloadMirrors::default()
+            })
             .expect_err("the download URL should not match the CPython mirror format");
 
         insta::assert_snapshot!(error, @"A mirror was provided via `UV_PYTHON_INSTALL_MIRROR`, but the URL does not match the expected format: https://user:****@example.com/cpython.tar.gz?X-Amz-Signature=****&safe=value");
@@ -1404,13 +1390,10 @@ mod tests {
         let download = cpython_download_for_url("not a URL");
 
         let error = download
-            .download_urls_with_astral_mirror(
-                PythonDownloadMirrors {
-                    cpython: Some("https://python-mirror.example.com/releases/"),
-                    ..PythonDownloadMirrors::default()
-                },
-                None,
-            )
+            .download_urls(PythonDownloadMirrors {
+                cpython: Some("https://python-mirror.example.com/releases/"),
+                ..PythonDownloadMirrors::default()
+            })
             .expect_err("the download URL should be invalid");
 
         insta::assert_snapshot!(error, @"Invalid download URL");
@@ -1423,10 +1406,10 @@ mod tests {
         );
 
         let urls = download
-            .download_urls_with_astral_mirror(
-                PythonDownloadMirrors::default(),
-                Some("https://nexus.example.com/repository/releases.astral.sh/"),
-            )
+            .download_urls(PythonDownloadMirrors {
+                astral: Some("https://nexus.example.com/repository/releases.astral.sh/"),
+                ..PythonDownloadMirrors::default()
+            })
             .expect("download URLs should be valid");
         let urls = urls
             .into_iter()
@@ -1448,13 +1431,11 @@ mod tests {
         );
 
         let urls = download
-            .download_urls_with_astral_mirror(
-                PythonDownloadMirrors {
-                    cpython: Some("https://python-mirror.example.com/releases/"),
-                    ..PythonDownloadMirrors::default()
-                },
-                Some("https://nexus.example.com/repository/releases.astral.sh/"),
-            )
+            .download_urls(PythonDownloadMirrors {
+                astral: Some("https://nexus.example.com/repository/releases.astral.sh/"),
+                cpython: Some("https://python-mirror.example.com/releases/"),
+                ..PythonDownloadMirrors::default()
+            })
             .expect("download URLs should be valid");
         let urls = urls
             .into_iter()
@@ -1476,10 +1457,13 @@ mod tests {
         );
 
         let default_urls = download
-            .download_urls_with_astral_mirror(PythonDownloadMirrors::default(), None)
+            .download_urls(PythonDownloadMirrors::default())
             .expect("download URLs should be valid");
         let empty_urls = download
-            .download_urls_with_astral_mirror(PythonDownloadMirrors::default(), Some(""))
+            .download_urls(PythonDownloadMirrors {
+                astral: Some(""),
+                ..PythonDownloadMirrors::default()
+            })
             .expect("download URLs should be valid");
 
         assert_eq!(default_urls, empty_urls);

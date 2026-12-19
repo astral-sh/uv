@@ -26,6 +26,7 @@ pub async fn format(
     extra_args: Vec<String>,
     version: Option<String>,
     exclude_newer: Option<jiff::Timestamp>,
+    astral_mirror_url: Option<&str>,
     show_version: bool,
     client_builder: BaseClientBuilder<'_>,
     cache: Cache,
@@ -112,6 +113,7 @@ pub async fn format(
                     Binary::Ruff,
                     Some(&constraints),
                     exclude_newer,
+                    astral_mirror_url,
                     &client,
                     &retry_policy,
                 )
@@ -132,7 +134,7 @@ pub async fn format(
                 if exclude_newer.is_some() {
                     debug!("`--exclude-newer` is ignored for pinned version `{version}`");
                 }
-                ResolvedVersion::from_version(Binary::Ruff, version)?
+                ResolvedVersion::from_version(Binary::Ruff, version, astral_mirror_url)?
             }
             BinVersion::Latest => {
                 // Fetch the latest version from the manifest
@@ -140,6 +142,7 @@ pub async fn format(
                     Binary::Ruff,
                     None,
                     exclude_newer,
+                    astral_mirror_url,
                     &client,
                     &retry_policy,
                 )
@@ -154,6 +157,7 @@ pub async fn format(
                     Binary::Ruff,
                     Some(&constraints),
                     exclude_newer,
+                    astral_mirror_url,
                     &client,
                     &retry_policy,
                 )

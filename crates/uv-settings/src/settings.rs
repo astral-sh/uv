@@ -1479,6 +1479,27 @@ pub struct ResolverInstallerSchema {
 #[serde(rename_all = "kebab-case")]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct PythonInstallMirrors {
+    /// Base URL for the Astral release mirror.
+    ///
+    /// Replaces `https://releases.astral.sh` for CPython downloads, Ruff and ty metadata
+    /// and downloads, and `uv self update`. uv preserves any path prefix and does not fall
+    /// back to GitHub when a mirror is set.
+    ///
+    /// `UV_ASTRAL_MIRROR_URL` overrides this setting. More specific sources, such as
+    /// `python-install-mirror` for CPython, take precedence over both.
+    ///
+    /// `uv self update` ignores project configuration. It reads this setting from user and
+    /// system configuration or a file passed with `--config-file`.
+    #[option(
+        default = "None",
+        value_type = "str",
+        uv_toml_only = true,
+        example = r#"
+            astral-mirror-url = "https://mirror.example.com/astral"
+        "#
+    )]
+    pub astral_mirror_url: Option<String>,
+
     /// Mirror URL for downloading managed Python installations.
     ///
     /// By default, managed Python installations are downloaded from [`python-build-standalone`](https://github.com/astral-sh/python-build-standalone).
@@ -1561,6 +1582,7 @@ impl PythonInstallMirrors {
     /// Return the mirrors to use for managed Python downloads.
     pub fn mirrors(&self) -> PythonDownloadMirrors<'_> {
         PythonDownloadMirrors {
+            astral: self.astral_mirror_url.as_deref(),
             cpython: self.python_install_mirror.as_deref(),
             pypy: self.pypy_install_mirror.as_deref(),
             graalpy: self.graalpy_install_mirror.as_deref(),
@@ -1571,6 +1593,7 @@ impl PythonInstallMirrors {
     #[must_use]
     pub fn combine(self, other: Self) -> Self {
         Self {
+            astral_mirror_url: self.astral_mirror_url.or(other.astral_mirror_url),
             python_install_mirror: self.python_install_mirror.or(other.python_install_mirror),
             pypy_install_mirror: self.pypy_install_mirror.or(other.pypy_install_mirror),
             graalpy_install_mirror: self.graalpy_install_mirror.or(other.graalpy_install_mirror),
@@ -2819,6 +2842,7 @@ struct OptionsWire {
 
     // #[serde(flatten)]
     // install_mirror: PythonInstallMirrors,
+    astral_mirror_url: Option<String>,
     python_install_mirror: Option<String>,
     pypy_install_mirror: Option<String>,
     graalpy_install_mirror: Option<String>,
@@ -2882,6 +2906,7 @@ impl TryFrom<OptionsWire> for Options {
             preview_features,
             python_preference,
             python_downloads,
+            astral_mirror_url,
             python_install_mirror,
             pypy_install_mirror,
             graalpy_install_mirror,
@@ -3023,6 +3048,7 @@ impl TryFrom<OptionsWire> for Options {
             required_environments,
             minimum_libc_version,
             install_mirrors: PythonInstallMirrors {
+                astral_mirror_url,
                 python_install_mirror,
                 pypy_install_mirror,
                 graalpy_install_mirror,
