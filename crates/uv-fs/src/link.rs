@@ -781,10 +781,12 @@ impl HardlinkRoots {
         // Allow for the separator so uv can still uninstall by full path.
         let prefix = src.as_os_str().len().max(dst.as_os_str().len());
         let max_relative_len = (PATH_MAX - 2).checked_sub(prefix)?;
+        // Strip trailing separators and "." so O_NOFOLLOW applies to the
+        // last named directory. Keep the original lengths for the path limit.
         Some(Self {
             max_relative_len,
-            src: open(src, flags, Mode::empty()).ok()?,
-            dst: open(dst, flags, Mode::empty()).ok()?,
+            src: open(src.components().as_path(), flags, Mode::empty()).ok()?,
+            dst: open(dst.components().as_path(), flags, Mode::empty()).ok()?,
         })
     }
 
@@ -1214,19 +1216,34 @@ mod tests {
         handles.release();
         assert_matches!(handles, HardlinkHandles::Disabled);
 
-        // The relative file fits, but with a parent just short of PATH_MAX
-        // a full-path unlink would fail. Simulate that without creating a deep tree.
-        let leaf = "x".repeat(200);
-        fs_err::write(src.path().join(&leaf), b"uninstallable").unwrap();
-        let long = dst
-            .path()
-            .join("./".repeat(4000_usize.saturating_sub(dst.path().as_os_str().len()) / 2));
+        let alias = dst.path().join("alias");
+        create_symlink(src.path(), &alias).unwrap();
+        assert!(HardlinkRoots::open(&alias.join("."), dst.path()).is_none());
+        assert!(HardlinkRoots::open(src.path(), &alias.join("")).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_hardlink_path_limit() {
+        let src = test_tempdir();
+        let dst = test_tempdir();
+        // Pad the path without creating a deep tree. Leave a short leaf so
+        // only the total path length can hit a filesystem limit.
+        fs_err::create_dir(dst.path().join("dir")).unwrap();
+        let padding = "./".repeat(4000_usize.saturating_sub(dst.path().as_os_str().len()) / 2);
+        let long = dst.path().join(padding).join("dir");
         let roots = HardlinkRoots::open(src.path(), &long).unwrap();
+        let mut leaf = "x".repeat(4095 - long.as_os_str().len() - 1);
+        fs_err::write(src.path().join(&leaf), b"valid").unwrap();
+        roots.link(Path::new(&leaf)).unwrap();
+        fs_err::remove_file(long.join(&leaf)).unwrap();
+        leaf.push('x');
+        fs_err::write(src.path().join(&leaf), b"too long").unwrap();
         assert_eq!(
             roots.link(Path::new(&leaf)),
             Err(rustix::io::Errno::NAMETOOLONG)
         );
-        assert!(!dst.path().join(leaf).exists());
+        assert!(!dst.path().join("dir").join(leaf).exists());
     }
 
     #[cfg(target_os = "linux")]
@@ -1255,6 +1272,7 @@ mod tests {
         let state = LinkState::new(LinkMode::Hardlink).mode_working();
         handles.link(src.path(), dst.path(), &path, record, state, &options)?;
         assert_matches!(handles, HardlinkHandles::Closed);
+        assert_eq!(fs_err::read(dst.path().join(record))?, b"original");
         fs_err::write(dst.path().join(record), b"modified")?;
         assert_eq!(fs_err::read(&path)?, b"original");
         Ok(())
