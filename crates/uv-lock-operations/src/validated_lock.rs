@@ -313,6 +313,7 @@ impl ValidatedLock {
             workspace_default_groups,
             dependency_metadata,
             indexes,
+            options.index_strategy,
             interpreter.tags()?,
             interpreter.markers(),
             &options.build_options,
