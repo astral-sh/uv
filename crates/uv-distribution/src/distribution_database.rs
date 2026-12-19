@@ -1655,10 +1655,9 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                 .is_some_and(|dir| archive.join(dir).join("RECORD").is_file())
         };
 
-        // WSL1 can refuse to rename a directory after a file has been hardlinked out
-        // of it, so skip file sharing there. Also skip it for trees we expect to
-        // discard. `persist_with_id` rechecks before reusing the archive.
-        let temp_dir = if uv_fs::is_wsl1() || can_reuse(&cache.archive(&id)) {
+        // Avoid relinking a temporary tree we are about to discard. The extraction
+        // remains complete and persist_with_id rechecks before reusing the archive.
+        let temp_dir = if can_reuse(&cache.archive(&id)) {
             temp_dir
         } else {
             let file_cache = cache.clone();

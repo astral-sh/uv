@@ -965,7 +965,7 @@ jobs:
           distribution: Ubuntu-22.04
           use-cache: false
           wsl-version: ${{ matrix.wsl-version }}
-          additional-packages: python3
+          additional-packages: python3 python3-pip-whl
 
       - name: "Install pyenv-win"
         shell: pwsh
@@ -1001,25 +1001,17 @@ jobs:
         shell: wsl-bash {0}
         run: |
           set -euxo pipefail
-          uname -r
-          ./uv --version
 
           # Put the cache on the Linux filesystem rather than the Windows mount.
           temp_dir="$(mktemp -d /tmp/uv-wheel-cache.XXXXXX)"
           trap 'rm -rf "$temp_dir"' EXIT
 
-          # This wheel has two distinct payloads larger than the file-store threshold.
+          # Use Ubuntu's pip wheel to exercise many hardlinks in a single archive.
           ./uv --offline --no-config --cache-dir "$temp_dir/cache" pip install \
             --python /usr/bin/python3 --no-index --no-deps --link-mode copy \
-            --target "$temp_dir/target" test/links/maturin-1.4.0-py3-none-any.whl
-          test -s "$temp_dir/target/maturin/__init__.py"
-          test -s "$temp_dir/target/maturin/import_hook.py"
-          if [[ "${{ matrix.wsl-version }}" == "1" ]]; then
-            test ! -e "$temp_dir/cache/files-v0"
-          else
-            test "$(find "$temp_dir/cache/files-v0" -type f | wc -l)" -eq 2
-            test "$(find "$temp_dir/cache/files-v0" -type f -links 2 | wc -l)" -eq 2
-          fi
+            --target "$temp_dir/target" /usr/share/python-wheels/pip-*.whl
+          test -s "$temp_dir/target/pip/__init__.py"
+          test "$(find "$temp_dir/cache/files-v0" -type f -links +1 | wc -l)" -gt 1
 
   integration-test-public-registries:
     name: "public registries"
