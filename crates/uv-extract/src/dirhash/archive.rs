@@ -177,11 +177,8 @@ impl HashedFile {
             });
         }
         fs_err::remove_file(&path).map_err(Error::CachedFileDetach)?;
-        create_new_file(&path, &self.path)
-            .map_err(|err| match err {
-                Error::Io(err) => Error::CachedFileDetach(err),
-                err => err,
-            })?
+        fs_err::File::create_new(&path)
+            .map_err(Error::CachedFileDetach)?
             .write_all(buffer)
             .map_err(Error::CachedFileDetach)?;
         self.linked = false;
@@ -267,30 +264,28 @@ pub(super) fn validate_file_entry(
     Ok(())
 }
 
-/// An entry size that leaves room in the buffer for an extra byte.
-pub(crate) struct BufferedSize(usize);
-
-impl BufferedSize {
-    pub(crate) fn new(size: u64) -> Option<Self> {
-        let size = usize::try_from(size).ok()?;
-        (size < super::HASH_BUFFER_SIZE).then_some(Self(size))
-    }
-}
-
 /// A small ZIP entry whose uncompressed size and CRC have been verified.
 pub(crate) struct BufferedEntry<'a> {
     bytes: &'a [u8],
 }
 
 impl<'a> BufferedEntry<'a> {
-    pub(crate) async fn read<R: futures::AsyncBufRead + Unpin>(
+    /// Leave room for an extra byte to detect an understated size.
+    pub(crate) fn read_limit(size: u64) -> Option<usize> {
+        let size = usize::try_from(size).ok()?;
+        (size < super::HASH_BUFFER_SIZE).then(|| size + 1)
+    }
+
+    /// Validate a small entry. Leave the reader untouched if it won't fit.
+    pub(crate) async fn try_read<R: futures::AsyncBufRead + Unpin>(
         reader: &mut ZipEntryReader<'_, R, WithEntry<'_>>,
         path: &SanitizedArchivePath,
         buffer: &'a mut Vec<u8>,
-        size: BufferedSize,
-    ) -> Result<Self, Error> {
-        let limit = size.0 + 1;
+    ) -> Result<Option<Self>, Error> {
         let size = reader.entry().uncompressed_size();
+        let Some(limit) = Self::read_limit(size) else {
+            return Ok(None);
+        };
         buffer.resize(super::HASH_BUFFER_SIZE, 0);
         let read = super::read_exact_or_eof(
             std::pin::pin!((&mut *reader).compat()),
@@ -312,9 +307,9 @@ impl<'a> BufferedEntry<'a> {
             reader.compute_hash(),
             reader.entry().crc32(),
         )?;
-        Ok(Self {
+        Ok(Some(Self {
             bytes: &buffer[..read],
-        })
+        }))
     }
 
     pub(crate) fn size(&self) -> u64 {

@@ -22,8 +22,8 @@ use uv_distribution_filename::{LegacySourceDistExtension, SourceDistExtension};
 
 use crate::archive_path::SanitizedArchivePath;
 use crate::dirhash::{
-    BufferedEntry, BufferedSize, DirhashTree, ExtractedEntry, HashedFile, UnhashedFile,
-    UnzipOutput, blake3_copy_with_buffer, directory_tree_from_extracted,
+    BufferedEntry, DirhashTree, ExtractedEntry, HashedFile, UnhashedFile, UnzipOutput,
+    blake3_copy_with_buffer, directory_tree_from_extracted,
 };
 use crate::{Error, FileLookup, insecure_no_validate};
 
@@ -304,11 +304,9 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
 
             let (actual_uncompressed_size, actual_crc32, payload) = if let Some(lookup) = lookup
                 && !expected_data_descriptor
-                && let Some(size) = BufferedSize::new(expected_uncompressed_size)
+                && let Some(entry) =
+                    BufferedEntry::try_read(entry.reader_mut(), &relpath, &mut copy_buffer).await?
             {
-                let entry =
-                    BufferedEntry::read(entry.reader_mut(), &relpath, &mut copy_buffer, size)
-                        .await?;
                 // The buffered reader already finalized and verified the CRC.
                 (
                     entry.size(),

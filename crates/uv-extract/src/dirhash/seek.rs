@@ -18,8 +18,8 @@ use tracing::warn;
 use uv_threads::initialize_rayon_once;
 
 use super::{
-    BufferedEntry, BufferedSize, DirhashTree, ExtractedEntry, HashedFile, UnhashedFile,
-    UnzipOutput, blake3_copy_with_buffer, directory_tree_from_extracted,
+    BufferedEntry, DirhashTree, ExtractedEntry, HashedFile, UnhashedFile, UnzipOutput,
+    blake3_copy_with_buffer, directory_tree_from_extracted,
 };
 use crate::archive_path::SanitizedArchivePath;
 
@@ -251,17 +251,15 @@ fn extract_file_entry(
         .unix_permissions()
         .is_some_and(|mode| mode & 0o111 != 0);
     let size = entry.uncompressed_size();
+    // Don't open another ZIP reader for entries too large to buffer.
     if let Some(lookup) = job.lookup
-        && let Some(size) = BufferedSize::new(size)
+        && BufferedEntry::read_limit(size).is_some()
     {
-        let buffered = block_on(pin!(read_buffered_entry(
-            job,
-            file_number,
-            &enclosed_name,
-            size,
-        )))?;
-        let file = buffered.extract(enclosed_name, path, executable, lookup)?;
-        return Ok(ExtractedEntry::Hashed(file));
+        let buffered = block_on(pin!(read_buffered_entry(job, file_number, &enclosed_name)))?;
+        if let Some(buffered) = buffered {
+            let file = buffered.extract(enclosed_name, path, executable, lookup)?;
+            return Ok(ExtractedEntry::Hashed(file));
+        }
     }
 
     let outfile = if job.hash_contents {
@@ -325,10 +323,9 @@ async fn read_buffered_entry<'a>(
     job: &'a mut ExtractionJob<'_>,
     file_number: usize,
     relpath: &SanitizedArchivePath,
-    size: BufferedSize,
-) -> Result<BufferedEntry<'a>, Error> {
+) -> Result<Option<BufferedEntry<'a>>, Error> {
     let mut reader = job.archive.reader_with_entry(file_number).await?;
-    BufferedEntry::read(&mut reader, relpath, &mut job.buffer, size).await
+    BufferedEntry::try_read(&mut reader, relpath, &mut job.buffer).await
 }
 
 /// Copy an entry without computing a content digest.
