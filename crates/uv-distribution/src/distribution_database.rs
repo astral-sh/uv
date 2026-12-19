@@ -1658,7 +1658,11 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             // If the caller cancels, discard the temporary directory before
             // releasing the store, including when the worker has already finished.
             let pending = (temp_dir, objects);
+            // Publication creates shard directories. Retain a temporary cache
+            // only while writing, so we never recreate its root after cleanup.
+            let temporary_cache = cache.is_temporary().then(|| cache.clone());
             let (temp_dir, _) = tokio::task::spawn_blocking(move || {
+                let _temporary_cache = temporary_cache;
                 let (dir, objects) = &pending;
                 persist_archive_files(objects, dir.path(), &files).map_err(Error::CacheWrite)?;
                 Ok::<_, Error>(pending)
