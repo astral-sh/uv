@@ -272,13 +272,12 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
         } else {
             let buffered = if let Some(writes) = &mut writes
                 && output_paths.directories.len() >= writes::MIN_DIRECTORIES
-                && !expected_data_descriptor
             {
                 writes
                     .try_buffer(
                         entry.reader_mut().compat(),
                         &relpath,
-                        expected_uncompressed_size,
+                        (!expected_data_descriptor).then_some(expected_uncompressed_size),
                     )
                     .await?
             } else {
@@ -289,7 +288,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
             } else {
                 write_entry(
                     entry.reader_mut(),
-                    &target.join(relpath.as_path()),
+                    target,
                     &relpath,
                     expected_uncompressed_size,
                     hash_contents,
@@ -801,14 +800,14 @@ impl OutputPaths {
 /// Write an entry directly to disk while reading it from the stream.
 async fn write_entry(
     reader: &mut (impl futures::AsyncRead + Unpin),
-    path: &Path,
+    target: &Path,
     relpath: &SanitizedArchivePath,
     size: u64,
     hash_contents: bool,
     skip_validation: bool,
     copy_buffer: &mut Vec<u8>,
 ) -> Result<(u64, Option<blake3::Hash>), Error> {
-    let file = match create_new_file(path, relpath) {
+    let file = match create_new_file(target, relpath) {
         Ok(file) => file,
         // Only unhashed extraction accepts duplicates. Even when their bytes match,
         // two entries may disagree on the executable bit.
@@ -817,7 +816,7 @@ async fn write_entry(
                 "Found duplicate local file header for: {}",
                 relpath.as_path().display()
             );
-            let existing = fs_err::read(path).map_err(Error::Io)?;
+            let existing = fs_err::read(target.join(relpath.as_path())).map_err(Error::Io)?;
             let mut bytes = Vec::with_capacity(existing.len());
             reader
                 .read_to_end(&mut bytes)
@@ -863,11 +862,11 @@ async fn write_entry(
     Ok((bytes_read, None))
 }
 
-fn create_new_file(path: &Path, relpath: &SanitizedArchivePath) -> Result<fs_err::File, Error> {
+fn create_new_file(target: &Path, relpath: &SanitizedArchivePath) -> Result<fs_err::File, Error> {
     fs_err::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(path)
+        .open(target.join(relpath.as_path()))
         .map_err(|err| match err.kind() {
             io::ErrorKind::AlreadyExists => Error::DuplicateOutputPath {
                 path: relpath.to_path_buf(),

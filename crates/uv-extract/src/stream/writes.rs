@@ -71,7 +71,7 @@ impl Batch {
 
     fn write(mut self, target: &Path) -> Result<Self, Error> {
         for (path, bytes) in self.files.drain(..) {
-            super::create_new_file(&target.join(path.as_path()), &path)?
+            super::create_new_file(target, &path)?
                 .write_all(&self.bytes[bytes])
                 .map_err(Error::Io)?;
         }
@@ -95,14 +95,19 @@ impl Writes<'_, '_> {
         &mut self,
         reader: impl AsyncRead,
         path: &SanitizedArchivePath,
-        size: u64,
+        size: Option<u64>,
     ) -> Result<Option<blake3::Hash>, Error> {
-        let Ok(size) = usize::try_from(size) else {
+        let Some(size) = size
+            .and_then(|size| usize::try_from(size).ok())
+            .filter(|size| *size <= MAX_FILE_SIZE)
+        else {
+            // A large entry or one with a data descriptor can take arbitrarily
+            // long to download. Start earlier writes before we wait for its bytes.
+            if !self.current.files.is_empty() {
+                self.submit()?;
+            }
             return Ok(None);
         };
-        if size > MAX_FILE_SIZE {
-            return Ok(None);
-        }
         if size > BATCH_SIZE - self.current.len() {
             self.submit()?;
         }

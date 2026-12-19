@@ -67,15 +67,35 @@ async fn write_error_interrupts_a_stalled_stream() -> anyhow::Result<()> {
     let target = tempfile::tempdir()?;
     fs_err::write(target.path().join("conflict"), b"original")?;
 
-    // Even if the next header is truncated before the worker runs, report the
-    // failed write so uv doesn't download the same bad wheel a second time.
+    // The reader occupies the only worker, so the single full batch cannot
+    // run until after the next header has failed and the scope joins.
     let bytes = zip.inner_mut().as_slice();
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
     let incomplete = tempfile::tempdir()?;
     fs_err::write(incomplete.path().join("conflict"), b"original")?;
-    let err = pool.install(|| unzip(bytes, incomplete.path()).err());
+    let err = pool.install(|| unzip(bytes.chain(&b"PK\x03\x04"[..]), incomplete.path()).err());
     assert_matches!(err, Some(Error::DuplicateOutputPath { path }) if path == Path::new("conflict"));
 
+    let err = stalled_error(zip, target).await?;
+    assert_matches!(err, Error::DuplicateOutputPath { path } if path == Path::new("conflict"));
+    Ok(())
+}
+
+/// The reader must not wait for a large payload with an earlier error
+/// sitting in a partially filled batch.
+#[tokio::test]
+async fn submit_before_direct_write() -> anyhow::Result<()> {
+    let mut zip = archive().await?;
+    let small = ZipEntryBuilder::new("conflict".into(), Compression::Stored);
+    zip.write_entry_whole(small, b"x").await?;
+    let large = ZipEntryBuilder::new("large".into(), Compression::Stored);
+    zip.write_entry_whole(large, &vec![0; MAX_FILE_SIZE + 1])
+        .await?;
+    let bytes = zip.inner_mut();
+    bytes.truncate(bytes.len() - MAX_FILE_SIZE);
+
+    let target = tempfile::tempdir()?;
+    fs_err::write(target.path().join("conflict"), b"original")?;
     let err = stalled_error(zip, target).await?;
     assert_matches!(err, Error::DuplicateOutputPath { path } if path == Path::new("conflict"));
     Ok(())

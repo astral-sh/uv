@@ -121,7 +121,12 @@ async fn streamed_tree_matches_written_files() -> anyhow::Result<()> {
                         size = 128 * 1024 + 1
                     if i == 182:
                         size = 0
-                    archive.writestr(f"pkg/{parent}/{i}", bytes([i % 256]) * size)
+                    name = f"pkg/{parent}/{i}"
+                    if i == 319:
+                        name = zipfile.ZipInfo(name)
+                        name.create_system = 3
+                        name.external_attr = 0o100755 << 16
+                    archive.writestr(name, bytes([i % 256]) * size)
             sys.stdout.buffer.write(buffer.getvalue())
         "#})
         .assert()
@@ -133,6 +138,14 @@ async fn streamed_tree_matches_written_files() -> anyhow::Result<()> {
     )
     .await?;
     assert_eq!(files.len(), 320);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs_err::metadata(target.path().join("pkg/shared/4/319"))?
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0o111);
+    }
     assert_eq!(
         tree.hash(),
         uv_extract::dirhash::dirhash_path(target.path())?
