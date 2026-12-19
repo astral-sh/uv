@@ -26,6 +26,8 @@ use windows::Win32::Foundation::HANDLE;
 #[cfg(windows)]
 use windows::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
 
+#[cfg(windows)]
+use crate::copy_windows::copy_to_tempfile;
 pub use crate::locked_file::*;
 pub use crate::named_temp_file::{
     NamedTempFile, PersistError, tempfile_in, tempfile_in_with_permissions,
@@ -35,6 +37,8 @@ pub use crate::read::ValidatedReader;
 pub use crate::space::{PhysicalSpaceError, physical_space, supports_fine_grained_accounting};
 
 pub mod cachedir;
+#[cfg(windows)]
+mod copy_windows;
 #[cfg(target_os = "macos")]
 mod hardlink_macos;
 pub mod link;
@@ -594,9 +598,19 @@ pub fn copy_atomic_sync(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io
     let to = to.as_ref();
     let parent = to.parent().expect("Write path must have a parent");
 
-    // On Linux, `io::copy` can use `copy_file_range` without reopening the temporary file.
-    #[cfg(target_os = "linux")]
-    let temp_file = copy_to_tempfile(from, parent).map_err(|source| {
+    // Both CopyFileExW and the final MoveFileExW take NUL-terminated paths.
+    #[cfg(windows)]
+    if from.as_os_str().as_encoded_bytes().contains(&0)
+        || to.as_os_str().as_encoded_bytes().contains(&0)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "NUL in file path",
+        ));
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    let temp_path = copy_to_tempfile(from, parent).map_err(|source| {
         #[derive(Debug, thiserror::Error)]
         #[error("failed to copy file from {} to {}", from.display(), to.display())]
         struct CopyError {
@@ -615,20 +629,20 @@ pub fn copy_atomic_sync(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io
         )
     })?;
 
-    // Keep `fs::copy` for native operations like `fcopyfile` on macOS and `CopyFileEx` on Windows.
-    #[cfg(not(target_os = "linux"))]
-    let temp_file = {
+    // Keep `fs::copy` for native operations like `fcopyfile` on macOS.
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let temp_path = {
         let temp_file = tempfile_in(parent)?;
         fs_err::copy(from, &temp_file)?;
-        temp_file
+        temp_file.into_temp_path()
     };
 
-    persist_with_retry_sync(temp_file, to)
+    persist_path_with_retry_sync(temp_path, to)
 }
 
 /// Copy a regular file into a new temporary file in `parent` with the source permissions.
 #[cfg(target_os = "linux")]
-fn copy_to_tempfile(from: &Path, parent: &Path) -> io::Result<NamedTempFile> {
+fn copy_to_tempfile(from: &Path, parent: &Path) -> io::Result<TempPath> {
     let source = fs_err::File::open(from)?;
     let metadata = source.metadata()?;
     if !metadata.is_file() {
@@ -643,7 +657,7 @@ fn copy_to_tempfile(from: &Path, parent: &Path) -> io::Result<NamedTempFile> {
     // Match fs::copy even when the umask restricts the initial permissions.
     target.set_permissions(metadata.permissions())?;
     io::copy(&mut source.file(), &mut target)?;
-    Ok(temp_file)
+    Ok(temp_file.into_temp_path())
 }
 
 #[cfg(windows)]
@@ -1162,6 +1176,20 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+
+    #[test]
+    fn copy_atomic_sync_missing_source_keeps_destination() -> io::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let source = tempdir.path().join("missing");
+        let destination = tempdir.path().join("destination");
+        fs_err::write(&destination, "original")?;
+
+        let error = copy_atomic_sync(&source, &destination).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(fs_err::read_to_string(&destination)?, "original");
+        assert_eq!(fs_err::read_dir(tempdir.path())?.count(), 1);
+        Ok(())
+    }
 
     #[cfg(all(unix, feature = "tokio"))]
     #[tokio::test]
