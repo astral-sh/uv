@@ -86,6 +86,7 @@ fn show_settings_returns_before_running_commands() {
     }
     CacheSettings {
         no_cache: false,
+        centralized_project_envs: false,
         cache_dir: Some(
             "[CACHE_DIR]/",
         ),
@@ -225,6 +226,7 @@ fn pip_compile_baseline() {
     }
     CacheSettings {
         no_cache: false,
+        centralized_project_envs: false,
         cache_dir: Some(
             "[CACHE_DIR]/",
         ),
@@ -444,6 +446,7 @@ fn publish_resolved_settings() -> anyhow::Result<()> {
     }
     CacheSettings {
         no_cache: false,
+        centralized_project_envs: false,
         cache_dir: Some(
             "[CACHE_DIR]/",
         ),
@@ -640,6 +643,7 @@ fn pip_install_baseline() {
     }
     CacheSettings {
         no_cache: false,
+        centralized_project_envs: false,
         cache_dir: Some(
             "[CACHE_DIR]/",
         ),
@@ -858,6 +862,7 @@ fn lock_baseline() {
     }
     CacheSettings {
         no_cache: false,
+        centralized_project_envs: false,
         cache_dir: Some(
             "[CACHE_DIR]/",
         ),
@@ -992,6 +997,7 @@ fn version_baseline() {
     }
     CacheSettings {
         no_cache: false,
+        centralized_project_envs: false,
         cache_dir: Some(
             "[CACHE_DIR]/",
         ),
@@ -1141,6 +1147,7 @@ fn tool_install_baseline() {
     }
     CacheSettings {
         no_cache: false,
+        centralized_project_envs: false,
         cache_dir: Some(
             "[CACHE_DIR]/",
         ),
@@ -6258,9 +6265,9 @@ fn no_cache_env_override() -> anyhow::Result<()> {
      CacheSettings {
     -    no_cache: true,
     +    no_cache: false,
+         centralized_project_envs: false,
          cache_dir: Some(
              \"[CACHE_DIR]/\",
-         ),
     ...
     ");
 

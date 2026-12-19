@@ -215,7 +215,8 @@ fn create_venv_preserves_existing_distutils_patch() -> Result<()> {
 
 #[test]
 fn create_centralized_project_environment_bypasses() -> Result<()> {
-    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_user_config("centralized-project-envs = true");
 
     // Centralized environments are only enabled for projects.
     uv_snapshot!(context.filters(), context.venv()
@@ -491,6 +492,7 @@ async fn create_venv_project_environment_lock_symlink() -> Result<()> {
 #[test]
 fn create_centralized_project_environment() -> Result<()> {
     let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_user_config("centralized-project-envs = true")
         .with_filtered_centralized_environment_hashes();
     context
         .temp_dir
@@ -570,20 +572,24 @@ fn create_centralized_project_environment() -> Result<()> {
     let cache_marker = target.join("marker");
     assert!(cache_marker.is_file());
 
-    // Without the preview, `--allow-existing` operates on the environment through the link.
-    context.venv().arg("--allow-existing").assert().success();
+    // Without centralization, `--allow-existing` operates on the environment through the link.
+    context
+        .venv()
+        .args(["--no-config", "--allow-existing"])
+        .assert()
+        .success();
     assert_link_target(&environment, &target);
     assert!(cache_marker.is_file());
 
-    // Without the preview, `.venv` is replaced locally without clearing its cached target.
-    context.venv().assert().success();
+    // Without centralization, `.venv` is replaced locally without clearing its cached target.
+    context.venv().arg("--no-config").assert().success();
 
     environment.assert(predicates::path::is_dir());
     assert!(cache_marker.is_file());
     let local_marker = environment.child("local-marker");
     local_marker.touch()?;
 
-    // With the preview, `--allow-existing` operates on the cached environment.
+    // With centralization, `--allow-existing` operates on the cached environment.
     context
         .venv()
         .arg("--allow-existing")
@@ -615,6 +621,7 @@ fn create_centralized_project_environment() -> Result<()> {
 #[test]
 fn create_centralized_project_environment_path_file() -> Result<()> {
     let context = uv_test::test_context_with_versions!(&["3.11", "3.12"])
+        .with_user_config("centralized-project-envs = true")
         .with_filtered_centralized_environment_hashes();
     context
         .temp_dir
@@ -644,7 +651,7 @@ fn create_centralized_project_environment_path_file() -> Result<()> {
     uv_fs::remove_virtualenv(environment.path())?;
     environment.write_str(&target.to_string_lossy())?;
 
-    // With the preview, `--allow-existing` selects the root for the requested interpreter.
+    // With centralization, `--allow-existing` selects the root for the requested interpreter.
     uv_snapshot!(context.filters(), context.venv()
         .arg("--preview-features")
         .arg("centralized-project-envs")
@@ -663,8 +670,12 @@ fn create_centralized_project_environment_path_file() -> Result<()> {
     uv_fs::remove_virtualenv(environment.path())?;
     environment.write_str(&target.to_string_lossy())?;
 
-    // Without the preview, `--allow-existing` replaces the path file without clearing its target.
-    context.venv().arg("--allow-existing").assert().success();
+    // Without centralization, `--allow-existing` replaces the path file without clearing its target.
+    context
+        .venv()
+        .args(["--no-config", "--allow-existing"])
+        .assert()
+        .success();
     assert!(uv_fs::is_virtualenv_base(environment.path()));
     assert!(marker.is_file());
     Ok(())
@@ -673,6 +684,7 @@ fn create_centralized_project_environment_path_file() -> Result<()> {
 #[test]
 fn create_centralized_project_environment_link_failure() -> Result<()> {
     let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_user_config("centralized-project-envs = true")
         .with_filtered_centralized_environment_hashes();
     context
         .temp_dir
@@ -721,7 +733,8 @@ fn create_centralized_project_environment_link_failure() -> Result<()> {
 
 #[test]
 fn create_centralized_project_environment_no_cache() -> Result<()> {
-    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_user_config("centralized-project-envs = true");
     context
         .temp_dir
         .child("pyproject.toml")
@@ -739,7 +752,7 @@ fn create_centralized_project_environment_no_cache() -> Result<()> {
         .arg("centralized-project-envs"), @r#"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: The `centralized-project-envs` feature has no effect when `--no-cache` is enabled
+    warning: The `centralized-project-envs` setting has no effect when `--no-cache` is enabled
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     Creating virtual environment at: .venv
     Activate with: source .venv/[BIN]/activate
@@ -756,6 +769,7 @@ fn create_centralized_project_environment_no_cache() -> Result<()> {
 #[cfg(feature = "test-pypi")]
 fn create_centralized_project_environment_with_seed_packages() -> Result<()> {
     let context = uv_test::test_context_with_versions!(&["3.12"])
+        .with_user_config("centralized-project-envs = true")
         .with_filtered_centralized_environment_hashes();
     context
         .temp_dir

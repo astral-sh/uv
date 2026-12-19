@@ -8198,6 +8198,7 @@ async fn run_malware_detected() {
 #[test]
 fn run_centralized_environment_no_sync_uses_incompatible_python() -> Result<()> {
     let context = uv_test::test_context_with_versions!(&["3.11", "3.12"])
+        .with_user_config("centralized-project-envs = true")
         .with_filtered_centralized_environment_hashes();
     context
         .temp_dir
@@ -8268,6 +8269,7 @@ fn run_centralized_environment_no_sync_uses_incompatible_python() -> Result<()> 
 #[test]
 fn run_centralized_environment_path_file() -> Result<()> {
     let context = uv_test::test_context_with_versions!(&["3.11", "3.12"])
+        .with_user_config("centralized-project-envs = true")
         .with_filtered_centralized_environment_hashes();
     context
         .temp_dir

@@ -212,7 +212,8 @@ fn tree_reuses_settings_workspace_discovery() -> Result<()> {
 
 #[test]
 fn tree_centralized_environment_no_cache() -> Result<()> {
-    let context = uv_test::test_context!("3.12");
+    let context =
+        uv_test::test_context!("3.12").with_user_config("centralized-project-envs = true");
     fs_err::remove_dir_all(&context.venv)?;
     context
         .temp_dir
@@ -234,7 +235,7 @@ fn tree_centralized_environment_no_cache() -> Result<()> {
     project v0.1.0
 
     ----- stderr -----
-    warning: The `centralized-project-envs` feature has no effect when `--no-cache` is enabled
+    warning: The `centralized-project-envs` setting has no effect when `--no-cache` is enabled
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     Resolved 1 package in [TIME]
     ");
