@@ -251,11 +251,18 @@ impl SafeUrl {
         }
 
         // Check for the suspicious pattern.
-        if !has_credential_like_pattern(url.path())
-            && !url.fragment().is_some_and(has_credential_like_pattern)
-        {
+        let suspicious_path = has_credential_like_pattern(url.path());
+        if !suspicious_path && !url.fragment().is_some_and(has_credential_like_pattern) {
             return Ok(());
         }
+
+        // If the ambiguity is in the path, an `@` in a query credential must not become the
+        // apparent end of the authority. The fragment case still needs the original input.
+        let input = if suspicious_path {
+            input.split_once('?').map_or(input, |(path, _)| path)
+        } else {
+            input
+        };
 
         // If the previous check passed, we should always expect to find these in the given URL.
         let (Some(col_pos), Some(at_pos)) = (input.find(':'), input.rfind('@')) else {
@@ -270,7 +277,10 @@ impl SafeUrl {
         // Our ambiguous URL probably has credentials in it, so we don't want to blast it out in
         // the error message. We somewhat aggressively replace everything between the scheme's
         // ':' and the lastmost `@` with `***`.
-        let redacted_path = format!("{}***{}", &input[0..=col_pos], &input[at_pos..]);
+        // Query parameters can contain credentials too. They are not useful when explaining an
+        // ambiguous authority, so omit them from the diagnostic.
+        let suffix = input[at_pos..].split(['?', '#']).next().unwrap_or("");
+        let redacted_path = format!("{}***{suffix}", &input[0..=col_pos]);
         Err(SafeUrlError::AmbiguousAuthority(redacted_path))
     }
 
@@ -1079,6 +1089,19 @@ mod tests {
             }
             SafeUrlError::Url(_) => panic!("expected AmbiguousAuthority error"),
         }
+    }
+
+    /// An `@` in a query value must not be mistaken for the end of the authority.
+    #[test_case("https://user/name:password@domain/a/b/c?sig=signature"; "query")]
+    #[test_case("https://user/name:password@domain/a/b/c?sig=sign@ature"; "query_with_at_sign")]
+    #[test_case("https://user\\name:password@domain/a/b/c?sig=signature"; "backslash_with_query")]
+    #[test_case("https://user#name:password@domain/a/b/c?sig=signature"; "ambiguous_fragment_with_query_like_suffix")]
+    #[test_case("https://user/name:password@domain/a/b/c#fragment"; "fragment")]
+    fn parse_url_ambiguous_omits_query_and_fragment(input: &str) {
+        assert_eq!(
+            SafeUrl::parse(input).expect_err("ambiguous URL"),
+            SafeUrlError::AmbiguousAuthority("https:***@domain/a/b/c".to_owned()),
+        );
     }
 
     // https://github.com/astral-sh/uv/issues/16756
