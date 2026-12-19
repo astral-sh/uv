@@ -14,10 +14,9 @@ use crate::Error;
 use crate::archive_path::SanitizedArchivePath;
 use crate::dirhash::read_exact_or_eof;
 
-// Overlap writes once creating directories or files accounts for enough work
-// to offset dispatching batches. Most wheels stay on the serial path.
+// When a wheel puts thousands of files in a few directories, concurrent
+// writers contend on the same parents. Keep those wheels on the serial path.
 pub(super) const MIN_DIRECTORIES: usize = 128;
-pub(super) const MIN_ENTRIES: usize = 2048;
 
 // Bound both the bytes and the number of paths, even for wheels full of empty files.
 pub(super) const BATCH_SIZE: usize = 128 * 1024;

@@ -283,8 +283,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
             }
         } else {
             let (actual_uncompressed_size, digest) = if let Some(writes) = &mut writes
-                && (directories.len() >= writes::MIN_DIRECTORIES
-                    || local_headers.len() >= writes::MIN_ENTRIES)
+                && directories.len() >= writes::MIN_DIRECTORIES
                 && !expected_data_descriptor
                 && let Ok(size) = usize::try_from(expected_uncompressed_size)
                 && size <= writes::BATCH_SIZE
