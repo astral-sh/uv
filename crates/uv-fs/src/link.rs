@@ -317,9 +317,11 @@ impl LinkState {
     }
 }
 
-/// Error type for copy operations.
+/// An error encountered while linking a directory tree.
 #[derive(Debug, thiserror::Error)]
 pub enum LinkError {
+    #[error("Link source `{}` is no longer a directory", path.display())]
+    SourceNotDirectory { path: PathBuf },
     #[error("Failed to read directory `{}`", path.display())]
     WalkDir {
         path: PathBuf,
@@ -596,14 +598,9 @@ impl<F: Fn(&Path) -> bool + Sync> Workers<'_, F> {
         // As with follow_root_links(false), a worker must not follow a
         // directory that was replaced with a symlink while it was queued.
         if !fs_err::symlink_metadata(src)?.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotADirectory,
-                format!(
-                    "Wheel directory `{}` changed during installation",
-                    src.display()
-                ),
-            )
-            .into());
+            return Err(LinkError::SourceNotDirectory {
+                path: src.to_path_buf(),
+            });
         }
         let mut split = true;
         for entry in fs_err::read_dir(src)? {
