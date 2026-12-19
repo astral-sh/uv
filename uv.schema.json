@@ -477,7 +477,7 @@
       ]
     },
     "no-proxy": {
-      "description": "A list of hosts to exclude from proxying.",
+      "description": "A list of hosts to exclude from proxying.\n\nFor proxies configured with `http-proxy` or `https-proxy`, the `NO_PROXY` environment\nvariable replaces this list. If `NO_PROXY` is unset, uv checks `no_proxy` instead.\nAn empty value clears the list, so all hosts use the configured proxy.",
       "type": [
         "array",
         "null"

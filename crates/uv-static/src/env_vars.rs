@@ -944,6 +944,9 @@ impl EnvVars {
     pub const ALL_PROXY: &'static str = "ALL_PROXY";
 
     /// Comma-separated list of hostnames (e.g., `example.com`) and/or patterns (e.g., `192.168.1.0/24`) that should bypass the proxy.
+    ///
+    /// This overrides `no-proxy` in `uv.toml`, even when set to an empty string. If `NO_PROXY`
+    /// is unset, uv checks `no_proxy`.
     #[attr_added_in("0.1.38")]
     pub const NO_PROXY: &'static str = "NO_PROXY";
 

@@ -460,6 +460,10 @@ pub struct GlobalOptions {
     )]
     pub https_proxy: Option<ProxyUrl>,
     /// A list of hosts to exclude from proxying.
+    ///
+    /// For proxies configured with `http-proxy` or `https-proxy`, the `NO_PROXY` environment
+    /// variable replaces this list. If `NO_PROXY` is unset, uv checks `no_proxy` instead.
+    /// An empty value clears the list, so all hosts use the configured proxy.
     #[option(
         default = "None",
         value_type = "list[str]",

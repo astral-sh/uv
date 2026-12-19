@@ -1403,6 +1403,7 @@ mod tests {
     /// The environment takes precedence over proxy exclusions in `uv.toml`.
     #[test_case("127.0.0.1", None, StatusCode::OK; "bypass the configured proxy")]
     #[test_case("other.example", Some("127.0.0.1"), StatusCode::FORBIDDEN; "override no-proxy")]
+    #[test_case("", Some("127.0.0.1"), StatusCode::FORBIDDEN; "clear configured exclusions")]
     #[tokio::test]
     async fn configured_proxy_respects_no_proxy_env(
         env: &str,
