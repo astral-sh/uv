@@ -6,7 +6,7 @@ mod windows;
 
 pub use configuration::{ConfigurationUpdate, update_configuration_file};
 pub use runnable::WindowsRunnable;
-pub use shlex::{escape_posix_for_single_quotes, shlex_posix, shlex_windows};
+pub use shlex::{escape_posix_for_single_quotes, quote_path_argument, shlex_posix, shlex_windows};
 #[cfg(windows)]
 pub use windows::prepend_path;
 
@@ -283,7 +283,7 @@ impl Shell {
             )),
             Self::Powershell => Some(format!(
                 "$env:PATH = \"{};$env:PATH\"",
-                backtick_escape(&path.simplified_display().to_string()),
+                escape_powershell_string(&path.simplified_display().to_string()),
             )),
             Self::Cmd => Some(format!(
                 "set PATH=\"{};%PATH%\"",
@@ -339,22 +339,25 @@ fn backslash_escape(s: &str) -> Cow<'_, str> {
     Cow::Owned(escaped)
 }
 
-/// Escape a string for use in a `PowerShell` command by inserting backticks.
-fn backtick_escape(s: &str) -> Cow<'_, str> {
-    if !s
-        .chars()
-        .any(|c| matches!(c, '"' | '`' | '\u{201C}' | '\u{201D}' | '\u{201E}' | '$'))
-    {
+/// Escape text for a double-quoted string in `PowerShell`.
+fn escape_powershell_string(s: &str) -> Cow<'_, str> {
+    // PowerShell treats these Unicode double quotes as string delimiters too.
+    let needs_backtick = |c| matches!(c, '"' | '`' | '\u{201C}' | '\u{201D}' | '\u{201E}' | '$');
+    if !s.chars().any(|c| needs_backtick(c) || c.is_control()) {
         return Cow::Borrowed(s);
     }
 
     let mut escaped = String::with_capacity(s.len());
     for c in s.chars() {
-        match c {
-            // Need to also escape unicode double quotes that PowerShell treats
-            // as the ASCII double quote.
-            '"' | '`' | '\u{201C}' | '\u{201D}' | '\u{201E}' | '$' => escaped.push('`'),
-            _ => {}
+        // Spell out control characters so the terminal can display the entire argument.
+        if c.is_control() {
+            escaped.push_str("$([char]");
+            escaped.push_str(&u32::from(c).to_string());
+            escaped.push(')');
+            continue;
+        }
+        if needs_backtick(c) {
+            escaped.push('`');
         }
         escaped.push(c);
     }

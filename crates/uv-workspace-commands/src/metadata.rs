@@ -183,7 +183,7 @@ pub async fn metadata(
                     preview,
                 )
                 .with_refresh(&refresh)
-                .execute(target),
+                .execute(target, project_dir),
             )
             .await
             {

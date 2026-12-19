@@ -188,7 +188,7 @@ pub async fn audit(
             printer,
             preview,
         )
-        .execute(target),
+        .execute(target, project_dir),
     )
     .await
     {
