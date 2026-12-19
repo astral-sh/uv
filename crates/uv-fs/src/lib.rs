@@ -593,6 +593,8 @@ pub fn copy_atomic_sync(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io
     let from = from.as_ref();
     let to = to.as_ref();
     let parent = to.parent().expect("Write path must have a parent");
+
+    // On Linux, `io::copy` can use `copy_file_range` without reopening the temporary file.
     #[cfg(target_os = "linux")]
     let temp_file = copy_to_tempfile(from, parent).map_err(|source| {
         #[derive(Debug, thiserror::Error)]
@@ -612,18 +614,19 @@ pub fn copy_atomic_sync(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io
             },
         )
     })?;
-    // Other platforms use specialized operations such as fcopyfile and CopyFileEx.
+
+    // Keep `fs::copy` for native operations like `fcopyfile` on macOS and `CopyFileEx` on Windows.
     #[cfg(not(target_os = "linux"))]
     let temp_file = {
         let temp_file = tempfile_in(parent)?;
         fs_err::copy(from, &temp_file)?;
         temp_file
     };
+
     persist_with_retry_sync(temp_file, to)
 }
 
-/// On Linux, `fs::copy` reopens and truncates the temporary file. Passing the
-/// underlying file handles to `io::copy` still allows `copy_file_range`.
+/// Copy a regular file into a new temporary file in `parent` with the source permissions.
 #[cfg(target_os = "linux")]
 fn copy_to_tempfile(from: &Path, parent: &Path) -> io::Result<NamedTempFile> {
     let source = fs_err::File::open(from)?;
