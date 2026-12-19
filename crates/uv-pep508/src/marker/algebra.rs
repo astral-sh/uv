@@ -1607,19 +1607,20 @@ impl Edges {
     where
         T: Clone + Ord,
     {
-        // This is similar to the routine in `apply_ranges` except we only care about disjointness,
-        // not the resulting edges.
+        // An edge whose child is false cannot contribute to an
+        // intersection, regardless of whether its range overlaps.
         for (left_range, left_child) in left_edges {
+            let left_child = left_child.negate(left_parent);
+            if left_child.is_false() {
+                continue;
+            }
             for (right_range, right_child) in right_edges {
-                if right_range.is_disjoint(left_range) {
+                let right_child = right_child.negate(right_parent);
+                if right_child.is_false() || right_range.is_disjoint(left_range) {
                     continue;
                 }
 
-                // Ensure the intersection is disjoint.
-                if !interner.disjointness(
-                    left_child.negate(left_parent),
-                    right_child.negate(right_parent),
-                ) {
+                if !interner.disjointness(left_child, right_child) {
                     return false;
                 }
             }

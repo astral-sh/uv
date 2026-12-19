@@ -2760,6 +2760,32 @@ mod test {
     }
 
     #[test]
+    fn disjoint_range_children() {
+        let parse = |s: &str| s.parse::<MarkerTree>().unwrap();
+        let extra = parse("extra == 'dev'");
+        let mut markers = Vec::new();
+        for interval in [
+            "python_full_version < '3.12'",
+            "python_full_version == '3.12'",
+            "python_full_version > '3.12' and python_full_version < '3.13'",
+            "python_full_version >= '3.13.0'",
+            "implementation_name != 'cpython'",
+        ]
+        .map(parse)
+        {
+            for child in [MarkerTree::TRUE, extra, extra.negate()] {
+                let marker = interval.and(child);
+                markers.extend([marker, marker.negate()]);
+            }
+        }
+        for &a in &markers {
+            for &b in &markers {
+                assert_eq!(a.is_disjoint(b), a.and(b).is_false());
+            }
+        }
+    }
+
+    #[test]
     fn restrict() {
         let environment = m(
             "(platform_machine == 'x86_64' and sys_platform == 'darwin') or \
