@@ -1357,7 +1357,7 @@ mod tests {
 
         let source = src_dir.path().join("script");
         fs_err::write(&source, "new content")?;
-        fs_err::set_permissions(&source, std::fs::Permissions::from_mode(0o751))?;
+        fs_err::set_permissions(&source, std::fs::Permissions::from_mode(0o771))?;
 
         let destination = dst_dir.path().join("script");
         fs_err::write(dst_dir.path().join("original"), "original content")?;
@@ -1376,7 +1376,7 @@ mod tests {
         assert_eq!(fs_err::read_to_string(&destination)?, "new content");
         assert_eq!(
             fs_err::metadata(&destination)?.permissions().mode() & 0o777,
-            0o751
+            0o771
         );
         assert_eq!(
             fs_err::read_to_string(dst_dir.path().join("original"))?,
