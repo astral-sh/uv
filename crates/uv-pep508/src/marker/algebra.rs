@@ -451,43 +451,57 @@ impl InternerGuard<'_> {
             "`and_nontrivial` requires a non-trivial conjunction"
         );
 
-        // Conjunction is commutative, so either operand order shares one entry.
-        let key = if xi < yi { (xi, yi) } else { (yi, xi) };
-        if let Some(result) = self.state.cache.get(&key) {
-            return *result;
+        if let Some(&result) = self.state.cache.get(&xi.and_key(yi)) {
+            return result;
         }
+        self.and_uncached(xi, yi)
+    }
 
-        let (x, y) = (self.shared.node(xi), self.shared.node(yi));
-
-        // Perform Shannon Expansion of the higher order variable.
-        let (func, children) = match x.var.cmp(&y.var) {
-            // X is higher order than Y, apply Y to every child of X.
-            Ordering::Less => {
-                let children = x.children.map(xi, |node| self.and(node, yi));
-                (x.var.clone(), children)
+    /// Compute a missing conjunction, keeping the traversal's stack frame off the cache-hit path.
+    #[inline(never)]
+    fn and_uncached(&mut self, xi: NodeId, yi: NodeId) -> NodeId {
+        // A flat marker can have one decision per term. Use an explicit stack to
+        // finish each child conjunction before interning its parent.
+        let mut pending = SmallVec::from_slice(&[(xi, yi)]);
+        while let Some(&(xi, yi)) = pending.last() {
+            let key = xi.and_key(yi);
+            // The root is uncached, but a sibling may have cached a pending child.
+            if pending.len() > 1 && self.state.cache.contains_key(&key) {
+                pending.pop();
+                continue;
             }
-            // Y is higher order than X, apply X to every child of Y.
-            Ordering::Greater => {
-                let children = y.children.map(yi, |node| self.and(node, xi));
-                (y.var.clone(), children)
+
+            let start = pending.len();
+            let mut and = |left: NodeId, right: NodeId| {
+                if let Some(result) = left.and_trivial(right) {
+                    return result;
+                }
+                if let Some(&result) = self.state.cache.get(&left.and_key(right)) {
+                    return result;
+                }
+                // Both edge operations visit every child. Discard the temporary edges
+                // and rebuild them once all missing conjunctions are cached.
+                pending.push((left, right));
+                NodeId::FALSE
+            };
+
+            let (x, y) = (self.shared.node(xi), self.shared.node(yi));
+            let (var, children) = match x.var.cmp(&y.var) {
+                Ordering::Less => (&x.var, x.children.map(xi, |node| and(node, yi))),
+                Ordering::Greater => (&y.var, y.children.map(yi, |node| and(node, xi))),
+                Ordering::Equal => (&x.var, x.children.apply(xi, &y.children, yi, and)),
+            };
+            if pending.len() > start {
+                // Visit siblings in edge order so the first occurrence of a shared node wins.
+                pending[start..].reverse();
+                continue;
             }
-            // X and Y represent the same variable, merge their children.
-            Ordering::Equal => {
-                let children = x.children.apply(xi, &y.children, yi, |x, y| self.and(x, y));
-                (x.var.clone(), children)
-            }
-        };
 
-        // Create the output node.
-        let node = self.create_node(func, children);
-
-        // Memoize the result of this operation.
-        //
-        // ADDs often contain duplicated subgraphs in distinct branches due to the restricted
-        // variable ordering. Memoizing allows ADD operations to remain polynomial time.
-        self.state.cache.insert(key, node);
-
-        node
+            let node = self.create_node(var.clone(), children);
+            self.state.cache.insert(key, node);
+            pending.pop();
+        }
+        self.state.cache[&xi.and_key(yi)]
     }
 
     /// Returns `true` if there is no environment in which both marker trees can apply,
@@ -1221,6 +1235,16 @@ impl NodeId {
     /// Returns `true` if this node represents a trivially `true` node.
     pub(crate) fn is_true(self) -> bool {
         self == Self::TRUE
+    }
+
+    /// Sort only the conjunction cache key. When equal version bounds have different spellings
+    /// (e.g. `3.8` and `3.8.0`), operand order determines which one survives intersection.
+    fn and_key(self, other: Self) -> (Self, Self) {
+        if self < other {
+            (self, other)
+        } else {
+            (other, self)
+        }
     }
 
     /// Returns the conjunction if it can be determined without inspecting the interner.
