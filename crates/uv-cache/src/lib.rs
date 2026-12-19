@@ -171,11 +171,9 @@ impl Deref for CacheShard {
 #[derive(Debug, Clone)]
 pub struct ArchiveFiles {
     root: PathBuf,
-    // A blocking task can outlive the cache that started it. Keep the store
-    // locked until its temporary hardlinks are gone. As in Cache, release the
-    // lock before dropping the temporary cache directory on Windows.
+    // A blocking task can outlive the caller. Keep the persistent store
+    // locked until the task removes its temporary hardlinks.
     _lock_file: Option<Arc<LockedFile>>,
-    _temp_dir: Option<Arc<tempfile::TempDir>>,
 }
 
 impl ArchiveFiles {
@@ -277,13 +275,17 @@ impl Cache {
             removal_accounting,
         } = self;
 
-        // Release the existing lock, avoid deadlocks from a cloned cache.
+        // Release the existing lock before waiting for an exclusive lock.
         if let Some(lock_file) = lock_file {
-            drop(
-                Arc::try_unwrap(lock_file).expect(
-                    "cloning the cache before acquiring an exclusive lock causes a deadlock",
+            let lock_file = Arc::try_unwrap(lock_file).map_err(|_| LockedFileError::Lock {
+                resource: root.simplified_display().to_string(),
+                path: root.join(".lock"),
+                source: io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Drop the other cache and file store handles before taking an exclusive lock",
                 ),
-            );
+            })?;
+            drop(lock_file);
         }
         let lock_file = LockedFile::acquire(
             root.join(".lock"),
@@ -366,11 +368,18 @@ impl Cache {
     }
 
     /// Return the shared file store for wheel archives.
+    ///
+    /// This retains the lock on a persistent cache. Temporary caches are private
+    /// to the command, which must be able to remove them even if a blocking
+    /// worker is still running when the process exits.
     pub fn archive_files(&self) -> ArchiveFiles {
         ArchiveFiles {
             root: self.bucket(CacheBucket::Files),
-            _lock_file: self.lock_file.clone(),
-            _temp_dir: self.temp_dir.clone(),
+            _lock_file: if self.is_temporary() {
+                None
+            } else {
+                self.lock_file.clone()
+            },
         }
     }
 
