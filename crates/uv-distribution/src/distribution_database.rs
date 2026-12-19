@@ -18,7 +18,7 @@ use tokio::sync::Semaphore;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tracing::{Instrument, debug, info_span, instrument, warn};
 
-use uv_cache::{ArchiveId, Cache, CacheBucket, CacheEntry, WheelCache};
+use uv_cache::{ArchiveFiles, ArchiveId, CacheBucket, CacheEntry, WheelCache};
 use uv_cache_info::{CacheInfo, Timestamp};
 use uv_client::{
     BoundedDownload, CacheControl, CachedClientError, Connectivity, DataWithCachePolicy,
@@ -1627,7 +1627,12 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
     ) -> Result<ArchiveId, Error> {
         let (temp_dir, hashed_wheel) = extracted.into_parts();
         let cache = self.build_context.cache();
-        let Some(HashedWheel { files, tree }) = hashed_wheel else {
+        let Some(HashedWheel {
+            files,
+            tree,
+            objects,
+        }) = hashed_wheel
+        else {
             return cache
                 .persist(temp_dir.path(), target)
                 .await
@@ -1650,13 +1655,16 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         let temp_dir = if can_reuse(&cache.archive(&id)) {
             temp_dir
         } else {
-            let file_cache = cache.clone();
-            tokio::task::spawn_blocking(move || {
-                persist_archive_files(&file_cache, temp_dir.path(), &files)
-                    .map_err(Error::CacheWrite)?;
-                Ok::<_, Error>(temp_dir)
+            // If the caller cancels, discard the temporary directory before
+            // releasing the store, including when the worker has already finished.
+            let pending = (temp_dir, objects);
+            let (temp_dir, _) = tokio::task::spawn_blocking(move || {
+                let (dir, objects) = &pending;
+                persist_archive_files(objects, dir.path(), &files).map_err(Error::CacheWrite)?;
+                Ok::<_, Error>(pending)
             })
-            .await??
+            .await??;
+            temp_dir
         };
 
         cache
@@ -1734,14 +1742,17 @@ fn wheel_index_hashes(dist: &BuiltDist) -> &[HashDigest] {
 }
 
 /// Share wheel payloads while keeping the unpublished archive complete.
-fn persist_archive_files(cache: &Cache, archive: &Path, files: &[HashedFile]) -> io::Result<()> {
+fn persist_archive_files(
+    objects: &ArchiveFiles,
+    archive: &Path,
+    files: &[HashedFile],
+) -> io::Result<()> {
     initialize_rayon_once();
-    let objects = cache.archive_files();
     let targets = files
         .par_iter()
         .filter(|file| !file.is_linked())
         .filter_map(|file| {
-            let target = shared_file_path(&objects, file)?;
+            let target = shared_file_path(objects, file)?;
             Some((archive.join(file.path()), target))
         })
         .collect::<Vec<_>>();

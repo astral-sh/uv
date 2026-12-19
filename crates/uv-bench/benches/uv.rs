@@ -9,13 +9,12 @@ use std::hint::black_box;
 use std::io;
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::Arc;
 use std::task::Poll;
 
 use async_zip::base::write::ZipFileWriter;
 use async_zip::{Compression, ZipEntryBuilder};
 use criterion::{
-    BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main,
+    BatchSize, Bencher, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main,
     measurement::WallTime,
 };
 use fastrand::Rng;
@@ -24,12 +23,11 @@ use futures::TryStreamExt;
 use futures::executor::block_on;
 use futures::io::AllowStdIo;
 use futures::stream;
-use rustc_hash::FxHashMap;
 use sha2::{Digest, Sha256};
 use tar_codec::{ArchiveBuilder as _, EntryMetadata, TarEncoder};
 use tokio::io::AsyncRead;
 use tokio_util::compat::{FuturesAsyncReadCompatExt, FuturesAsyncWriteCompatExt};
-use uv_cache::Cache;
+use uv_cache::{ArchiveFiles, Cache};
 use uv_client::{BaseClientBuilder, Connectivity, RegistryClientBuilder};
 use uv_distribution_filename::{SourceDistExtension, WheelFilename};
 use uv_distribution_types::Requirement;
@@ -354,14 +352,9 @@ fn install_wheel_many_files(c: &mut Criterion<WallTime>) {
         &filename,
     );
 
-    bench_install(
-        c,
-        "install_wheel_many_files",
-        extracted_wheel.path(),
-        &filename,
-        None,
-        None,
-    );
+    c.bench_function("install_wheel_many_files", |b| {
+        bench_install(b, extracted_wheel.path(), &filename, None, None);
+    });
 }
 
 /// Time streaming and installation separately. Reuse the payload from an earlier
@@ -371,36 +364,50 @@ fn nested_wheel(c: &mut Criterion<WallTime>) {
         return;
     }
 
-    let wheel = create_nested_wheel();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("Failed to create Tokio runtime");
-    let extract = |target, lookup| {
-        runtime
-            .block_on(uv_extract::stream::unzip_and_hash(
-                hash_reader_stream(&wheel, 16 * 1024),
-                target,
-                lookup,
-            ))
-            .expect("Failed to extract wheel")
-    };
+    // Criterion calls this function even when its filter selects another
+    // benchmark. Build each fixture once, before the first timed iteration.
+    let extract = LazyCell::new(|| {
+        let wheel = create_nested_wheel();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("Failed to create Tokio runtime");
+        move |target, lookup| {
+            runtime
+                .block_on(uv_extract::stream::unzip_and_hash(
+                    hash_reader_stream(&wheel, 16 * 1024),
+                    target,
+                    lookup,
+                ))
+                .expect("Failed to extract wheel")
+        }
+    });
     let directory = || tempfile::tempdir().expect("Failed to create wheel extraction directory");
-    let (source, files, _) = extract(directory(), None);
-    let objects: Arc<FxHashMap<_, _>> = Arc::new(
-        files
+    let source = LazyCell::new(|| extract(directory(), None));
+    let lookup = |objects: &ArchiveFiles| -> Box<FileLookup<'static>> {
+        let objects = objects.clone();
+        Box::new(move |file: &HashedFile| {
+            file.path()
+                .starts_with("manyfiles")
+                .then(|| objects.file(&file.object_digest_hex()))
+        })
+    };
+    let cached = LazyCell::new(|| {
+        // Use the persistent store layout in a disposable directory.
+        let root = directory();
+        let objects = Cache::from_path(root.path()).archive_files();
+        let (wheel, files, _) = LazyCell::force(&source);
+        for file in files
             .iter()
             .filter(|file| file.path().starts_with("manyfiles"))
-            .map(|file| (file.object_digest_hex(), source.path().join(file.path())))
-            .collect(),
-    );
-    let lookup = || -> Box<FileLookup<'static>> {
-        let objects = Arc::clone(&objects);
-        Box::new(move |file: &HashedFile| objects.get(&file.object_digest_hex()).cloned())
-    };
-    // The extractor can fall back to private files when hardlinks fail.
-    // Check the hit count once, only if the cached benchmark runs.
-    let check_hits = LazyCell::new(|| {
-        let (_, files, _) = extract(directory(), Some(lookup()));
+        {
+            let object = objects.file(&file.object_digest_hex());
+            fs_err::create_dir_all(object.parent().expect("Missing cache shard"))
+                .expect("Failed to create cache shard");
+            fs_err::hard_link(wheel.path().join(file.path()), &object)
+                .expect("Failed to seed cached wheel files");
+        }
+        // Extraction silently falls back to private files if linking fails.
+        let (_, files, _) = extract(directory(), Some(lookup(&objects)));
         let hits = files
             .iter()
             .filter(|file| file.path().starts_with("manyfiles") && file.is_linked())
@@ -409,90 +416,91 @@ fn nested_wheel(c: &mut Criterion<WallTime>) {
             hits, 512,
             "The cached streaming benchmark requires working hardlinks and ZIP validation"
         );
+        (objects, root)
     });
 
-    for (name, cached) in [
+    for (name, use_cache) in [
         ("stream_nested_wheel", false),
         ("stream_nested_wheel_cached_files", true),
     ] {
         c.bench_function(name, |b| {
-            if cached {
-                LazyCell::force(&check_hits);
-            }
+            let extract = LazyCell::force(&extract);
+            let objects = use_cache.then(|| &LazyCell::force(&cached).0);
             b.iter_batched(
-                || (directory(), cached.then(lookup)),
+                || (directory(), objects.map(lookup)),
                 |(target, lookup)| black_box(extract(target, lookup)),
                 BatchSize::PerIteration,
             );
         });
     }
 
-    let filename =
-        WheelFilename::from_str(MANY_FILES_WHEEL_FILENAME).expect("Invalid wheel filename");
-    // The installer calls the wheel linker from a Rayon worker.
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .build()
-        .expect("Failed to create install workers");
-    bench_install(
-        c,
-        "install_nested_wheel",
-        source.path(),
-        &filename,
-        Some(LinkMode::Hardlink),
-        Some(&pool),
-    );
+    let installer = LazyCell::new(|| {
+        let filename =
+            WheelFilename::from_str(MANY_FILES_WHEEL_FILENAME).expect("Invalid wheel filename");
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .expect("Failed to create install workers");
+        (filename, pool)
+    });
+    c.bench_function("install_nested_wheel", |b| {
+        let (wheel, _, _) = LazyCell::force(&source);
+        let (filename, pool) = LazyCell::force(&installer);
+        bench_install(
+            b,
+            wheel.path(),
+            filename,
+            Some(LinkMode::Hardlink),
+            Some(pool),
+        );
+    });
 }
 
 fn bench_install(
-    c: &mut Criterion<WallTime>,
-    name: &str,
+    b: &mut Bencher<'_>,
     wheel: &Path,
     filename: &WheelFilename,
     link_mode: Option<LinkMode>,
     pool: Option<&rayon::ThreadPool>,
 ) {
-    c.bench_function(name, |b| {
-        b.iter_batched(
-            || {
-                let environment =
-                    tempfile::tempdir().expect("Failed to create installation directory");
-                let layout = layout(environment.path());
-                fs_err::create_dir_all(&layout.scheme.purelib)
-                    .expect("Failed to create site-packages directory");
-                (environment, layout)
-            },
-            |(environment, layout)| {
-                let state = InstallState::new(Preview::default());
-                let install = || {
-                    uv_install_wheel::install_wheel(
-                        &layout,
-                        false,
-                        wheel,
-                        filename,
-                        None,
-                        None::<&()>,
-                        None::<&()>,
-                        Some("uv"),
-                        InstallerMetadata::Direct,
-                        link_mode,
-                        &state,
-                    )
-                };
-                if let Some(pool) = pool {
-                    pool.install(install)
-                } else {
-                    install()
-                }
-                .expect("Failed to install wheel");
-                state
-                    .warn_package_conflicts()
-                    .expect("Failed to check for package conflicts");
-                black_box((environment, layout))
-            },
-            BatchSize::SmallInput,
-        );
-    });
+    b.iter_batched(
+        || {
+            let environment = tempfile::tempdir().expect("Failed to create installation directory");
+            let layout = layout(environment.path());
+            fs_err::create_dir_all(&layout.scheme.purelib)
+                .expect("Failed to create site-packages directory");
+            (environment, layout)
+        },
+        |(environment, layout)| {
+            let state = InstallState::new(Preview::default());
+            let install = || {
+                uv_install_wheel::install_wheel(
+                    &layout,
+                    false,
+                    wheel,
+                    filename,
+                    None,
+                    None::<&()>,
+                    None::<&()>,
+                    Some("uv"),
+                    InstallerMetadata::Direct,
+                    link_mode,
+                    &state,
+                )
+            };
+            if let Some(pool) = pool {
+                pool.install(install)
+            } else {
+                install()
+            }
+            .expect("Failed to install wheel");
+            state
+                .warn_package_conflicts()
+                .expect("Failed to check for package conflicts");
+            black_box((environment, layout))
+        },
+        BatchSize::SmallInput,
+    );
 }
 
 fn prepare_wheel(

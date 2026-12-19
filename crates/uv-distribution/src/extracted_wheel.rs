@@ -17,6 +17,7 @@ use crate::Error;
 pub(crate) struct HashedWheel {
     pub(crate) files: Vec<HashedFile>,
     pub(crate) tree: DirhashTree,
+    pub(crate) objects: ArchiveFiles,
 }
 
 /// A temporary directory and configuration for extracting a wheel.
@@ -70,6 +71,7 @@ impl WheelExtractor {
                 .await
                 .is_ok_and(|metadata| metadata.is_dir());
             let lookup: Option<Box<uv_extract::FileLookup<'static>>> = if has_store {
+                let objects = objects.clone();
                 Some(Box::new(move |file| shared_file_path(&objects, file)))
             } else {
                 None
@@ -78,7 +80,11 @@ impl WheelExtractor {
                 uv_extract::stream::unzip_and_hash(reader, self.temp_dir, lookup).await?;
             Ok(ExtractedWheel {
                 temp_dir,
-                files: ExtractedFiles::Hashed(HashedWheel { files, tree }),
+                files: ExtractedFiles::Hashed(HashedWheel {
+                    files,
+                    tree,
+                    objects,
+                }),
             })
         } else {
             let (temp_dir, files) = uv_extract::stream::unzip(reader, self.temp_dir).await?;
@@ -94,23 +100,31 @@ impl WheelExtractor {
         self,
         reader: fs_err::File,
     ) -> Result<ExtractedWheel, uv_extract::Error> {
-        let files = if let Some(objects) = self.objects {
+        if let Some(objects) = self.objects {
+            // Drop the temporary hardlinks before releasing the store on error.
+            let temp_dir = self.temp_dir;
             // Skip per-file lookups when the cache has no file store yet.
             let lookup = |file: &HashedFile| shared_file_path(&objects, file);
             let (files, tree) = uv_extract::unzip_and_hash(
                 reader,
-                self.temp_dir.path(),
+                temp_dir.path(),
                 objects.root().is_dir().then_some(&lookup),
             )?;
-            ExtractedFiles::Hashed(HashedWheel { files, tree })
+            Ok(ExtractedWheel {
+                temp_dir,
+                files: ExtractedFiles::Hashed(HashedWheel {
+                    files,
+                    tree,
+                    objects,
+                }),
+            })
         } else {
             let files = uv_extract::unzip(reader, self.temp_dir.path())?;
-            ExtractedFiles::Unhashed(files)
-        };
-        Ok(ExtractedWheel {
-            temp_dir: self.temp_dir,
-            files,
-        })
+            Ok(ExtractedWheel {
+                temp_dir: self.temp_dir,
+                files: ExtractedFiles::Unhashed(files),
+            })
+        }
     }
 }
 

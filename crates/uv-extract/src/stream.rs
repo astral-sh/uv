@@ -149,14 +149,18 @@ async fn unzip_streaming_inner<R: tokio::io::AsyncRead + Unpin>(
 
     // Allow the download to get ahead while the worker decompresses and writes files.
     let (sender, receiver) = tokio::io::duplex(PIPE_BUFFER_SIZE);
+    // The lookup can own the cache lock. On failure or cancellation, remove
+    // temporary hardlinks before dropping it, even if the result goes unread.
+    let pending = (target, lookup);
     let mut extraction = tokio::task::spawn_blocking(move || {
+        let (target, lookup) = &pending;
         let extracted = block_on(Box::pin(unzip_inner(
             receiver,
             target.path(),
             hash_contents,
             lookup.as_deref(),
         )))?;
-        Ok::<_, Error>((target, extracted))
+        Ok::<_, Error>((pending, extracted))
     });
     let download = async {
         // Own the write end so EOF, errors and cancellation all close the pipe.
@@ -188,7 +192,8 @@ async fn unzip_streaming_inner<R: tokio::io::AsyncRead + Unpin>(
         // Stop reading even if the server stalls after sending an invalid ZIP entry.
         extraction = &mut extraction => extraction,
     };
-    extraction.map_err(|err| Error::Io(io::Error::other(err)))?
+    let ((target, _), extracted) = extraction.map_err(|err| Error::Io(io::Error::other(err)))??;
+    Ok((target, extracted))
 }
 
 async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
