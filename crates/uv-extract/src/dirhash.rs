@@ -76,11 +76,11 @@ use uv_threads::initialize_rayon_once;
 mod archive;
 mod seek;
 
-pub(crate) use archive::directory_tree_from_extracted;
 #[cfg(unix)]
 pub(crate) use archive::make_executable;
 pub use archive::{ArchiveDigest, FileLookup, HashedFile, UnhashedFile};
 pub(crate) use archive::{BufferedEntry, ExtractedEntry, UnzipOutput};
+pub(crate) use archive::{create_new_file, directory_tree_from_extracted};
 pub(crate) use seek::{unzip, unzip_and_hash};
 
 // Read repeatedly until the whole buffer is full, similar to `read_exact`. But if EOF is
