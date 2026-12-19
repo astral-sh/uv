@@ -46,19 +46,27 @@ fn create_new(path: &Path) -> io::Result<fs_err::File> {
 
 fn copy_into(from: &Path, file: &fs_err::File) -> io::Result<()> {
     let source = fs_err::File::open(from)?;
-    let metadata = source.metadata()?;
-
-    if can_copy_data(&source, &metadata) {
+    if let Ok(metadata) = source.metadata()
+        && can_set_write_time(metadata.last_write_time())
+        && let Ok(modified) = metadata.modified()
+        && can_copy_data(&source, &metadata)
+    {
         io::copy(&mut source.file(), &mut file.file())?;
         // CopyFileExW preserves the modification time, but leaves creation and
         // access times to the new file.
-        file.set_modified(metadata.modified()?)?;
+        file.set_modified(modified)?;
     } else {
         drop(source);
         fs_err::copy(from, file.path())?;
     }
 
     Ok(())
+}
+
+// A filesystem without write times reports zero. Windows also reserves negative
+// values for controlling timestamp updates. Leave those cases to CopyFileExW.
+fn can_set_write_time(time: u64) -> bool {
+    time.cast_signed() > 0
 }
 
 /// Only bypass `CopyFileExW` when the unnamed data stream and modification time suffice.
@@ -118,6 +126,15 @@ mod tests {
 
     use super::*;
     use crate::copy_atomic_sync;
+
+    #[test]
+    fn write_time_must_be_positive() {
+        assert!(!can_set_write_time(0));
+        assert!(!can_set_write_time(u64::MAX));
+        assert!(!can_set_write_time(u64::MAX - 1));
+        assert!(can_set_write_time(1));
+        assert!(can_set_write_time(i64::MAX.cast_unsigned()));
+    }
 
     #[test]
     fn copy_atomic_sync_normalizes_source_paths() -> io::Result<()> {
