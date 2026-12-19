@@ -238,9 +238,9 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
         // Drain earlier writes before handling paths that can alias other entries.
         if writes.is_some()
             && relpath.requires_ordered_writes()
-            && let Some(mut writes) = writes.take()
+            && let Some(writes) = writes.take()
         {
-            writes.flush()?;
+            writes.finish()?;
         }
 
         let file_offset = zip_entry.file_offset();
@@ -454,8 +454,8 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
     drop(output_paths);
 
     // The central directory sets permissions on the extracted files.
-    if let Some(mut writes) = writes {
-        writes.flush()?;
+    if let Some(writes) = writes {
+        writes.finish()?;
     }
 
     // Record the actual number of entries in the central directory.

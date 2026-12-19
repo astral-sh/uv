@@ -230,8 +230,15 @@ impl Writes<'_, '_> {
         Ok(())
     }
 
-    /// Finish pending writes before processing an unbounded payload or
-    /// applying permissions. A completed batch can be reused after the flush.
+    /// Release both buffers once no more entries can be batched.
+    pub(super) fn finish(mut self) -> Result<(), Error> {
+        self.flush()?;
+        // The caller retains this batch for error handling after the scope joins.
+        *self.current = Batch::default();
+        Ok(())
+    }
+
+    /// Wait before an unbounded read and retain both buffers for later entries.
     pub(super) fn flush(&mut self) -> Result<(), Error> {
         if !self.current.files.is_empty() {
             *self.current = std::mem::take(self.current).write(self.target)?;

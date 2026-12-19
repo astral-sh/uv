@@ -18,7 +18,7 @@ fn unzip(reader: impl AsyncRead + Unpin, target: &Path) -> Result<UnzipOutput, E
 async fn archive() -> anyhow::Result<ZipFileWriter<Vec<u8>>> {
     let mut zip = ZipFileWriter::new(Vec::new());
     for i in 0..MIN_DIRECTORIES {
-        let entry = ZipEntryBuilder::new(format!("d{i}/file").into(), Compression::Stored);
+        let entry = ZipEntryBuilder::new(format!("d{i}/").into(), Compression::Stored);
         zip.write_entry_whole(entry, b"").await?;
     }
     Ok(zip)
@@ -165,9 +165,27 @@ async fn interrupted_buffered_entry_preserves_a_local_conflict() -> anyhow::Resu
 }
 
 #[tokio::test]
-async fn truncated_zip_preserves_the_download_error() -> anyhow::Result<()> {
+async fn distinguish_download_and_write_errors() -> anyhow::Result<()> {
     let error = interrupted_download(tempfile::tempdir()?).await?;
     assert_matches!(error, Error::Io(err) if err.kind() == std::io::ErrorKind::TimedOut);
+
+    // A broken output must not be mistaken for a failed download.
+    let (mut writer, receiver) = tokio::io::duplex(1);
+    drop(receiver);
+    let mut buffer = Vec::new();
+    let errors = [
+        crate::dirhash::copy_with_buffer(&b"x"[..], &mut writer, &mut buffer)
+            .await
+            .unwrap_err(),
+        crate::dirhash::blake3_copy_with_buffer(&b"x"[..], &mut writer, &mut buffer)
+            .await
+            .unwrap_err(),
+    ];
+    for err in errors {
+        let err = err.into_extract_error(Path::new("output"));
+        assert!(!err.is_http_streaming_failed());
+        assert_matches!(err, Error::WriteEntry { path, source } if path == Path::new("output") && source.kind() == std::io::ErrorKind::BrokenPipe);
+    }
     Ok(())
 }
 
