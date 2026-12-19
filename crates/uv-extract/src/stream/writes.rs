@@ -23,13 +23,44 @@ const BATCH_SIZE: usize = 512 * 1024;
 const MAX_FILES: usize = 64;
 
 pub(super) fn enabled() -> bool {
-    // Windows can allocate a short alias for a long name before the ZIP
-    // ever mentions that alias. Preserve all creation order there.
-    if cfg!(windows) {
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
         return false;
     }
     uv_threads::initialize_rayon_once();
     rayon::current_num_threads() > 1
+}
+
+/// FAT and some network filesystems allocate short names in creation order.
+/// A later ZIP member can use an alias before we even know we need to preserve
+/// that order. Only batch on known filesystems that don't allocate such names.
+#[cfg(target_os = "linux")]
+fn supports_batching(path: &Path) -> bool {
+    use nix::sys::statfs::{
+        BTRFS_SUPER_MAGIC, EXT4_SUPER_MAGIC, F2FS_SUPER_MAGIC, OVERLAYFS_SUPER_MAGIC, TMPFS_MAGIC,
+        XFS_SUPER_MAGIC, statfs,
+    };
+    statfs(path).is_ok_and(|fs| {
+        matches!(
+            fs.filesystem_type(),
+            BTRFS_SUPER_MAGIC
+                | EXT4_SUPER_MAGIC
+                | F2FS_SUPER_MAGIC
+                | OVERLAYFS_SUPER_MAGIC
+                | TMPFS_MAGIC
+                | XFS_SUPER_MAGIC
+        )
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn supports_batching(path: &Path) -> bool {
+    nix::sys::statfs::statfs(path)
+        .is_ok_and(|fs| matches!(fs.filesystem_type_name(), "apfs" | "hfs"))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn supports_batching(_: &Path) -> bool {
+    false
 }
 
 /// Join all writes before releasing the temporary directory, including when
@@ -42,6 +73,7 @@ pub(super) fn unzip(reader: impl AsyncRead + Unpin, target: &Path) -> Result<Unz
             scope,
             target,
             failure: &failure,
+            supported: None,
             current: &mut partial,
             spare: Batch::default(),
             pending: None,
@@ -95,6 +127,8 @@ pub(super) struct Writes<'a, 'scope> {
     scope: &'a Scope<'scope>,
     target: &'scope Path,
     failure: &'scope tokio::sync::mpsc::Sender<Error>,
+    /// Check the target filesystem only when the first entry is eligible.
+    supported: Option<bool>,
     current: &'a mut Batch,
     /// The second buffer when neither batch is in flight.
     spare: Batch,
@@ -118,6 +152,12 @@ impl Writes<'_, '_> {
             self.flush()?;
             return Ok(None);
         };
+        if !*self
+            .supported
+            .get_or_insert_with(|| supports_batching(self.target))
+        {
+            return Ok(None);
+        }
         if size > BATCH_SIZE - self.current.len() {
             self.submit()?;
         }

@@ -160,32 +160,38 @@ async fn truncated_zip_preserves_the_download_error() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Handle an earlier conflict before touching the next entry, whether all
-/// its bytes are ready or the download stalls in the middle of it.
-#[test_case::test_case("large"; "direct")]
-#[test_case::test_case("../ignored"; "skipped")]
-#[tokio::test]
-async fn flush_before_unbuffered_entry(name: &str) -> anyhow::Result<()> {
+/// A partial batch with a conflict followed by an entry too large to buffer.
+async fn conflict_before(
+    name: &str,
+) -> anyhow::Result<(ZipFileWriter<Vec<u8>>, tempfile::TempDir)> {
     let mut zip = archive().await?;
     let small = ZipEntryBuilder::new("conflict".into(), Compression::Stored);
     zip.write_entry_whole(small, b"x").await?;
     let large = ZipEntryBuilder::new(name.into(), Compression::Stored);
     zip.write_entry_whole(large, &vec![0; MAX_FILE_SIZE + 1])
         .await?;
-
     let target = tempfile::tempdir()?;
     fs_err::write(target.path().join("conflict"), b"original")?;
-    let err = if name == "large" {
-        let bytes = zip.close().await?;
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
-        let err = pool.install(|| unzip(bytes.as_slice(), target.path()).err());
-        assert!(!target.path().join(name).try_exists()?);
-        err.expect("a conflict must stop the reader before the direct write")
-    } else {
-        let bytes = zip.inner_mut();
-        bytes.truncate(bytes.len() - MAX_FILE_SIZE);
-        stalled_error(zip, target).await?
-    };
+    Ok((zip, target))
+}
+
+#[tokio::test]
+async fn flush_before_ready_direct_write() -> anyhow::Result<()> {
+    let (zip, target) = conflict_before("large").await?;
+    let bytes = zip.close().await?;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+    let err = pool.install(|| unzip(bytes.as_slice(), target.path()).err());
+    assert_matches!(err, Some(Error::DuplicateOutputPath { path }) if path == Path::new("conflict"));
+    assert!(!target.path().join("large").try_exists()?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn flush_before_stalled_skipped_entry() -> anyhow::Result<()> {
+    let (mut zip, target) = conflict_before("../ignored").await?;
+    let bytes = zip.inner_mut();
+    bytes.truncate(bytes.len() - MAX_FILE_SIZE);
+    let err = stalled_error(zip, target).await?;
     assert_matches!(err, Error::DuplicateOutputPath { path } if path == Path::new("conflict"));
     Ok(())
 }
