@@ -40,6 +40,8 @@ pub enum Error {
         computed: u64,
         expected: u64,
     },
+    #[error("ZIP entry exceeds its declared uncompressed size of {expected} bytes: {}", path.display())]
+    UncompressedSizeExceeded { path: PathBuf, expected: u64 },
     #[error("Bad compressed size (got {computed:08x}, expected {expected:08x}) for file: {}", path.display())]
     BadCompressedSize {
         path: PathBuf,

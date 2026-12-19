@@ -2,6 +2,16 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::{Error, validate_archive_member_name};
 
+/// An alternate data stream or resource fork can modify an existing inode
+/// even when the destination is opened with exclusive creation.
+pub(crate) fn may_name_stream(name: &str) -> bool {
+    name.contains(':')
+        || (name.contains("..")
+            && name
+                .split(['/', '\\'])
+                .any(|component| component.eq_ignore_ascii_case("..namedfork")))
+}
+
 /// A normalized, relative path that is safe to extract from an archive.
 #[derive(Debug, Clone, Eq, Hash, PartialEq)]
 pub(crate) struct SanitizedArchivePath(PathBuf);

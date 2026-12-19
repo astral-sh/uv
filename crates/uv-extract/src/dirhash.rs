@@ -85,7 +85,7 @@ pub(crate) use seek::{unzip, unzip_and_hash};
 
 // Read repeatedly until the whole buffer is full, similar to `read_exact`. But if EOF is
 // encountered, return `Ok(n)` with a short length instead of reporting an error.
-async fn read_exact_or_eof(
+pub(crate) async fn read_exact_or_eof(
     mut reader: Pin<&mut impl AsyncRead>,
     mut buf: &mut [u8],
 ) -> io::Result<usize> {

@@ -94,3 +94,42 @@ async fn reject_data_descriptor_conflicting_compressed_size() -> anyhow::Result<
     "#);
     Ok(())
 }
+
+/// The reported tree must describe the files on disk when buffered writes and
+/// direct writes populate the same directories.
+#[tokio::test]
+async fn streamed_tree_matches_written_files() -> anyhow::Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let archive = context
+        .python_command()
+        .arg("-c")
+        .arg(indoc! {r#"
+            import io
+            import sys
+            import zipfile
+
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+                for i in range(320):
+                    # Visit enough directories to start queuing writes. Then populate
+                    # a few new directories from several batches and a direct write.
+                    parent = str(i) if i < 128 else f"shared/{i % 5}"
+                    size = {180: 128 * 1024, 181: 128 * 1024 + 1, 182: 0}.get(i, i)
+                    archive.writestr(f"pkg/{parent}/{i}", bytes([i % 256]) * size)
+            sys.stdout.buffer.write(buffer.getvalue())
+        "#})
+        .assert()
+        .success();
+
+    let (target, files, tree) = uv_extract::stream::unzip_and_hash(
+        archive.get_output().stdout.as_slice(),
+        tempfile::tempdir()?,
+    )
+    .await?;
+    assert_eq!(files.len(), 320);
+    assert_eq!(
+        tree.hash(),
+        uv_extract::dirhash::dirhash_path(target.path())?
+    );
+    Ok(())
+}
