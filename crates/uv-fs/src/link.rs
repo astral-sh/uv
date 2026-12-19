@@ -698,31 +698,26 @@ impl HardlinkHandles {
 
     fn has_headroom() -> bool {
         use rustix::process::{Resource, getrlimit};
+        use std::os::unix::fs::MetadataExt;
         let Some(limit) = getrlimit(Resource::Nofile).current else {
             return true;
         };
-        let Ok(status) = fs_err::read_to_string("/proc/self/status") else {
+        // Use stat so the probe itself needs no spare descriptor. Linux
+        // reports the open descriptor count as the size of the fd directory
+        // and each thread adds a link to the task directory.
+        let Ok(fds) = fs_err::metadata("/proc/self/fd") else {
             return false;
         };
-        Self::can_open(limit, &status)
+        let Ok(tasks) = fs_err::metadata("/proc/self/task") else {
+            return false;
+        };
+        Self::can_open(limit, fds.len(), tasks.nlink().saturating_sub(2))
     }
 
-    fn can_open(limit: u64, status: &str) -> bool {
-        let field = |key: &str| {
-            status
-                .lines()
-                .find_map(|line| line.strip_prefix(key))?
-                .trim()
-                .parse::<u64>()
-                .ok()
-        };
-        let (Some(slots), Some(threads)) = (field("FDSize:"), field("Threads:")) else {
-            return false;
-        };
-        // FDSize includes every allocated slot, even holes below an inherited
-        // descriptor. Leave space above it for every thread to open ten
-        // directory streams, both roots and the files needed for an atomic copy.
-        threads > 0 && limit.saturating_sub(slots) / 16 >= threads
+    fn can_open(limit: u64, used: u64, threads: u64) -> bool {
+        // Leave each thread room for ten directory streams, both roots and
+        // an atomic copy. Older kernels may not report the descriptor count.
+        used > 0 && threads > 0 && limit.saturating_sub(used) / 16 >= threads
     }
 }
 
@@ -765,6 +760,7 @@ impl HardlinkRoots {
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), derive(Clone, Copy))]
 enum HardlinkTarget<'a> {
     Path(&'a Path),
     #[cfg(target_os = "linux")]
@@ -1192,10 +1188,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn test_hardlink_headroom() {
-        let status = "FDSize:\t128\nThreads:\t4\n";
-        assert!(!HardlinkHandles::can_open(139, status));
-        assert!(HardlinkHandles::can_open(192, status));
-        assert!(!HardlinkHandles::can_open(1024, "Threads:\t4\n"));
+        assert!(!HardlinkHandles::can_open(191, 128, 4));
+        assert!(HardlinkHandles::can_open(192, 128, 4));
+        assert!(!HardlinkHandles::can_open(1024, 0, 4));
+        assert!(!HardlinkHandles::can_open(1024, 128, 0));
         let mut handles = HardlinkHandles::Disabled;
         handles.release();
         assert_matches!(handles, HardlinkHandles::Disabled);
