@@ -114,7 +114,13 @@ async fn streamed_tree_matches_written_files() -> anyhow::Result<()> {
                     # Visit enough directories to start queuing writes. Then populate
                     # a few new directories from several batches and a direct write.
                     parent = str(i) if i < 128 else f"shared/{i % 5}"
-                    size = {180: 128 * 1024, 181: 128 * 1024 + 1, 182: 0}.get(i, i)
+                    # Four full-sized files plus the preceding short files
+                    # make one entry spill into the next batch.
+                    size = 128 * 1024 if 175 <= i < 179 else i
+                    if i == 181:
+                        size = 128 * 1024 + 1
+                    if i == 182:
+                        size = 0
                     archive.writestr(f"pkg/{parent}/{i}", bytes([i % 256]) * size)
             sys.stdout.buffer.write(buffer.getvalue())
         "#})

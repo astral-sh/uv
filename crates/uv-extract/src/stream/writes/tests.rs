@@ -67,6 +67,15 @@ async fn write_error_interrupts_a_stalled_stream() -> anyhow::Result<()> {
     let target = tempfile::tempdir()?;
     fs_err::write(target.path().join("conflict"), b"original")?;
 
+    // Even if the next header is truncated before the worker runs, report the
+    // failed write so uv doesn't download the same bad wheel a second time.
+    let bytes = zip.inner_mut().as_slice();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+    let incomplete = tempfile::tempdir()?;
+    fs_err::write(incomplete.path().join("conflict"), b"original")?;
+    let err = pool.install(|| unzip(bytes, incomplete.path()).err());
+    assert_matches!(err, Some(Error::DuplicateOutputPath { path }) if path == Path::new("conflict"));
+
     let err = stalled_error(zip, target).await?;
     assert_matches!(err, Error::DuplicateOutputPath { path } if path == Path::new("conflict"));
     Ok(())
@@ -110,20 +119,20 @@ async fn first_directory_spelling_wins() -> anyhow::Result<()> {
 
 #[cfg(windows)]
 #[tokio::test]
-async fn reserve_literal_short_names_in_zip_order() -> anyhow::Result<()> {
+async fn windows_creates_files_in_zip_order() -> anyhow::Result<()> {
+    // When 8.3 names are enabled the directory must get the second short
+    // name. Otherwise LONGFI~2 simply denotes another directory.
     let mut zip = archive().await?;
-    let short = ZipEntryBuilder::new("LONGFI~1.TXT".into(), Compression::Stored);
-    zip.write_entry_whole(short, b"literal").await?;
-    let long = ZipEntryBuilder::new("LongFilename.txt".into(), Compression::Deflate);
-    zip.write_entry_whole(long, &vec![0; MAX_FILE_SIZE + 1])
-        .await?;
+    for path in ["LongFileAlpha", "LongFileBeta/file", "LONGFI~2/child"] {
+        let entry = ZipEntryBuilder::new(path.into(), Compression::Stored);
+        zip.write_entry_whole(entry, path.as_bytes()).await?;
+    }
     let bytes = zip.close().await?;
-    let target = tempfile::tempdir()?;
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
-    pool.install(|| unzip(bytes.as_slice(), target.path()))?;
+    let (target, _, _) =
+        crate::stream::unzip_and_hash(bytes.as_slice(), tempfile::tempdir()?).await?;
     assert_eq!(
-        fs_err::read(target.path().join("LONGFI~1.TXT"))?,
-        b"literal"
+        fs_err::read(target.path().join("LONGFI~2/child"))?,
+        b"LONGFI~2/child"
     );
     Ok(())
 }

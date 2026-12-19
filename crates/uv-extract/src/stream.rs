@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -186,7 +187,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
     let mut zip = async_zip::base::read::stream::ZipFileReader::new(&mut reader);
 
     let mut local_headers = FxHashMap::default();
-    let mut output_paths = OutputPaths::default();
+    let mut output_paths = OutputPaths::new();
     let mut files = Vec::new();
     let mut hashed_files = Vec::new();
     let mut digest_directories = FxHashSet::default();
@@ -270,7 +271,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
             }
         } else {
             let buffered = if let Some(writes) = &mut writes
-                && output_paths.directories >= writes::MIN_DIRECTORIES
+                && output_paths.directories.len() >= writes::MIN_DIRECTORIES
                 && !expected_data_descriptor
             {
                 writes
@@ -710,21 +711,32 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
-/// A file may be waiting to be written, and a directory can exist without a ZIP entry.
-enum OutputKind {
+/// A file can be waiting to be written. A directory can exist without
+/// a ZIP entry if it was created as another entry's parent.
+enum OutputPath {
     File,
-    Directory,
-    ImplicitDirectory,
+    Directory(usize),
 }
 
-/// Track both declared entries and the parents we created on disk.
 #[derive(Default)]
+struct OutputDirectory {
+    explicit: bool,
+    entries: FxHashMap<OsString, OutputPath>,
+}
+
+/// Track each path component once, including implicit directories. Use indices
+/// so deeply nested paths don't require recursion or a copy of every prefix.
 struct OutputPaths {
-    entries: FxHashMap<PathBuf, OutputKind>,
-    directories: usize,
+    directories: Vec<OutputDirectory>,
 }
 
 impl OutputPaths {
+    fn new() -> Self {
+        Self {
+            directories: vec![OutputDirectory::default()],
+        }
+    }
+
     fn prepare(
         &mut self,
         target: &Path,
@@ -732,48 +744,54 @@ impl OutputPaths {
         is_dir: bool,
         hash_contents: bool,
     ) -> Result<(), Error> {
-        let directory = if is_dir { Some(path) } else { path.parent() };
-        if let Some(directory) = directory {
-            let mut missing = 0;
-            for parent in directory.ancestors() {
-                match self.entries.get(parent) {
-                    Some(OutputKind::Directory | OutputKind::ImplicitDirectory) => break,
-                    // A file in a partial batch may not exist on disk yet.
-                    Some(OutputKind::File) => {
-                        return Err(Error::DuplicateOutputPath {
-                            path: parent.to_owned(),
-                        });
-                    }
-                    None => missing += 1,
+        let dir = if is_dir {
+            path
+        } else {
+            path.parent().unwrap_or(Path::new(""))
+        };
+        let mut current = 0;
+        let count = self.directories.len();
+        for (depth, name) in dir.iter().enumerate() {
+            match self.directories[current].entries.get(name) {
+                Some(OutputPath::File) => {
+                    return Err(Error::DuplicateOutputPath {
+                        path: dir.iter().take(depth + 1).collect(),
+                    });
+                }
+                Some(OutputPath::Directory(index)) => current = *index,
+                None => {
+                    let index = self.directories.len();
+                    self.directories[current]
+                        .entries
+                        .insert(name.to_owned(), OutputPath::Directory(index));
+                    self.directories.push(OutputDirectory::default());
+                    current = index;
                 }
             }
-            if missing > 0 {
-                // The first entry determines a directory's spelling on a case-insensitive
-                // volume. Create the directories here, in ZIP order.
-                fs_err::create_dir_all(target.join(directory)).map_err(Error::Io)?;
-                for parent in directory.ancestors().take(missing) {
-                    self.entries
-                        .insert(parent.to_owned(), OutputKind::ImplicitDirectory);
-                }
-                self.directories += missing;
-            }
+        }
+        if self.directories.len() != count {
+            // The first entry determines the spelling on a case-insensitive volume.
+            fs_err::create_dir_all(target.join(dir)).map_err(Error::Io)?;
         }
 
         if hash_contents {
-            let kind = if is_dir {
-                OutputKind::Directory
+            let directory = &mut self.directories[current];
+            let duplicate = if is_dir {
+                // An explicit directory entry may follow a file in that directory.
+                std::mem::replace(&mut directory.explicit, true)
+            } else if let Some(name) = path.file_name() {
+                directory
+                    .entries
+                    .insert(name.to_owned(), OutputPath::File)
+                    .is_some()
             } else {
-                OutputKind::File
+                // An empty normalized path already names the output directory.
+                true
             };
-            match self.entries.insert(path.to_owned(), kind) {
-                None => {}
-                // A ZIP directory entry may follow a file in that directory.
-                Some(OutputKind::ImplicitDirectory) if is_dir => {}
-                Some(_) => {
-                    return Err(Error::DuplicateOutputPath {
-                        path: path.to_owned(),
-                    });
-                }
+            if duplicate {
+                return Err(Error::DuplicateOutputPath {
+                    path: path.to_owned(),
+                });
             }
         }
         Ok(())

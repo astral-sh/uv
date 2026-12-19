@@ -23,6 +23,11 @@ const BATCH_SIZE: usize = 512 * 1024;
 const MAX_FILES: usize = 64;
 
 pub(super) fn enabled() -> bool {
+    // Windows can allocate a short alias for a long name before the ZIP
+    // ever mentions that alias. Preserve all creation order there.
+    if cfg!(windows) {
+        return false;
+    }
     uv_threads::initialize_rayon_once();
     rayon::current_num_threads() > 1
 }
@@ -31,7 +36,7 @@ pub(super) fn enabled() -> bool {
 /// validation fails. A write error must wake a reader waiting on the download.
 pub(super) fn unzip(reader: impl AsyncRead + Unpin, target: &Path) -> Result<UnzipOutput, Error> {
     let (failure, mut failed) = tokio::sync::mpsc::channel(1);
-    rayon::in_place_scope_fifo(|scope| {
+    let result = rayon::in_place_scope_fifo(|scope| {
         let writes = Writes {
             scope,
             target,
@@ -43,14 +48,14 @@ pub(super) fn unzip(reader: impl AsyncRead + Unpin, target: &Path) -> Result<Unz
             tokio::select! {
                 biased;
                 Some(err) = failed.recv() => Err(err),
-                result = super::unzip_inner(reader, target, super::Extraction::Hashed(Some(writes))) => {
-                    // A worker sends the error before dropping its batch sender. Prefer
-                    // that error if the reader observed the disconnected channel first.
-                    result.map_err(|err| failed.try_recv().unwrap_or(err))
-                }
+                result = super::unzip_inner(reader, target, super::Extraction::Hashed(Some(writes))) => result,
             }
         }))
-    })
+    });
+    // The ZIP reader can fail while a write is still running. After joining
+    // the scope, prefer the local error to a streaming error that might retry
+    // the same bad write after downloading the wheel again.
+    result.map_err(|err| failed.try_recv().unwrap_or(err))
 }
 
 #[derive(Default)]
