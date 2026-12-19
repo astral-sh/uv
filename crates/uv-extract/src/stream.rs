@@ -321,7 +321,6 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
             }
 
             let (actual_uncompressed_size, actual_crc32, payload) = if let Some(lookup) = lookup
-                && !expected_data_descriptor
                 && let Some(entry) =
                     BufferedEntry::try_read(entry.reader_mut(), &relpath, &mut copy_buffer).await?
             {
