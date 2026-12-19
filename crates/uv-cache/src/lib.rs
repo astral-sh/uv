@@ -174,6 +174,11 @@ pub struct ArchiveFiles {
 }
 
 impl ArchiveFiles {
+    /// Return the root of the shared file store.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Return the path for a hex digest of a file's contents and executable status.
     pub fn file(&self, digest: &str) -> PathBuf {
         let shard = digest.get(..2).unwrap_or(digest);

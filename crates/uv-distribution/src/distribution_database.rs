@@ -900,11 +900,9 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                 let mut hashers = algorithms.into_iter().map(Hasher::from).collect::<Vec<_>>();
 
                 // Download and unzip the wheel to a temporary directory.
-                let extractor = WheelExtractor::new(
-                    self.build_context.cache().root(),
-                    self.content_addressed_cache,
-                )
-                .map_err(Error::CacheWrite)?;
+                let extractor =
+                    WheelExtractor::new(self.build_context.cache(), self.content_addressed_cache)
+                        .map_err(Error::CacheWrite)?;
 
                 let reader = BoundedDownload::new(reader, download_limit);
                 let mut hasher = HashReader::new(reader.compat(), &mut hashers);
@@ -1397,11 +1395,9 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         Self::validate_size(dist, expected_size, bytes_retrieved)?;
 
         // Unzip the wheel to a temporary directory.
-        let extractor = WheelExtractor::new(
-            self.build_context.cache().root(),
-            self.content_addressed_cache,
-        )
-        .map_err(Error::CacheWrite)?;
+        let extractor =
+            WheelExtractor::new(self.build_context.cache(), self.content_addressed_cache)
+                .map_err(Error::CacheWrite)?;
         let mut file = writer.into_inner();
         file.seek(io::SeekFrom::Start(0))
             .await
@@ -1513,11 +1509,9 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             let file = fs_err::tokio::File::open(path)
                 .await
                 .map_err(Error::CacheRead)?;
-            let extractor = WheelExtractor::new(
-                self.build_context.cache().root(),
-                self.content_addressed_cache,
-            )
-            .map_err(Error::CacheWrite)?;
+            let extractor =
+                WheelExtractor::new(self.build_context.cache(), self.content_addressed_cache)
+                    .map_err(Error::CacheWrite)?;
 
             let verifier = hash_policy.for_download(index_hashes);
             let algorithms = verifier.algorithms_with(output_hash);
@@ -1576,20 +1570,16 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         target: &Path,
         dist: DistRef<'_>,
     ) -> Result<ArchiveId, Error> {
-        let content_addressed_cache = self.content_addressed_cache;
-
-        let mut extracted = tokio::task::spawn_blocking({
-            let path = path.to_owned();
-            let root = self.build_context.cache().root().to_path_buf();
-            move || -> Result<_, Error> {
-                // Unzip the wheel into a temporary directory.
-                let extractor = WheelExtractor::new(&root, content_addressed_cache)
-                    .map_err(Error::CacheWrite)?;
-                let reader = fs_err::File::open(&path).map_err(Error::CacheWrite)?;
-                extractor
-                    .extract_seekable(reader)
-                    .map_err(|err| Error::Extract(path.to_string_lossy().into_owned(), err))
-            }
+        let cache = self.build_context.cache();
+        let root = cache.root().to_owned();
+        let objects = self.content_addressed_cache.then(|| cache.archive_files());
+        let path = path.to_owned();
+        let mut extracted = tokio::task::spawn_blocking(move || {
+            let extractor = WheelExtractor::new_in(&root, objects).map_err(Error::CacheWrite)?;
+            let reader = fs_err::File::open(&path).map_err(Error::CacheWrite)?;
+            extractor
+                .extract_seekable(reader)
+                .map_err(|err| Error::Extract(path.to_string_lossy().into_owned(), err))
         })
         .await??;
 
@@ -1749,6 +1739,7 @@ fn persist_archive_files(cache: &Cache, archive: &Path, files: &[HashedFile]) ->
     let objects = cache.archive_files();
     let targets = files
         .par_iter()
+        .filter(|file| !file.is_linked())
         .filter_map(|file| {
             let target = shared_file_path(&objects, file)?;
             Some((archive.join(file.path()), target))
