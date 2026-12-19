@@ -203,14 +203,14 @@ pub(crate) fn directory_tree_from_extracted<'a>(
     let mut tree = DirhashTree::default();
 
     for directory in directories {
-        let path = digest_path(directory);
+        let path = directory.to_slash_lossy();
         if !path.is_empty() {
             tree.add_empty_dir(&path)?;
         }
     }
 
     for file in files {
-        tree.add_file(&digest_path(&file.path), file.digest)?;
+        tree.add_file(&file.path.to_slash_lossy(), file.digest)?;
     }
 
     Ok(tree)
@@ -221,7 +221,7 @@ fn hash_executable_paths(files: &[HashedFile]) -> blake3::Hash {
     let mut paths = files
         .iter()
         .filter(|file| file.is_executable())
-        .map(|file| digest_path(&file.path))
+        .map(|file| file.path.to_slash_lossy())
         .collect::<Vec<_>>();
     paths.sort_unstable();
 
@@ -231,18 +231,6 @@ fn hash_executable_paths(files: &[HashedFile]) -> blake3::Hash {
         hasher.update(&[0xff]); // Cannot occur in a UTF-8 path.
     }
     hasher.finalize()
-}
-
-/// Format a sanitized archive path with platform-independent separators.
-fn digest_path(path: &SanitizedArchivePath) -> String {
-    let mut normalized = String::new();
-    for component in path.as_path() {
-        if !normalized.is_empty() {
-            normalized.push('/');
-        }
-        normalized.push_str(&component.to_string_lossy());
-    }
-    normalized
 }
 
 fn encode_digest(digest: &blake3::Hash) -> String {
@@ -272,7 +260,7 @@ mod tests {
     use crate::archive_path::SanitizedArchivePath;
 
     use super::{
-        ARCHIVE_DIGEST_LENGTH, ArchiveDigest, HashedFile, UnhashedFile, digest_path,
+        ARCHIVE_DIGEST_LENGTH, ArchiveDigest, HashedFile, UnhashedFile,
         directory_tree_from_extracted, encode_digest, hash_executable_paths,
     };
 
@@ -354,11 +342,22 @@ mod tests {
 
     #[test]
     fn digest_path_uses_normalized_archive_path() -> Result<(), Error> {
-        let path = SanitizedArchivePath::from_archive_member("example/../package/./data.txt")?;
-        assert_eq!(
-            path.as_ref().map(digest_path).as_deref(),
-            Some("package/data.txt")
-        );
+        let path = SanitizedArchivePath::from_archive_member("example/../package//./data.txt")?
+            .expect("valid path");
+        assert_eq!(path.to_slash_lossy(), "package/data.txt");
+        Ok(())
+    }
+
+    #[test]
+    fn backslashes_in_digest_paths() -> Result<(), Error> {
+        let path =
+            SanitizedArchivePath::from_archive_member(r"package\data.txt")?.expect("valid path");
+        let expected = if cfg!(windows) {
+            "package/data.txt"
+        } else {
+            r"package\data.txt"
+        };
+        assert_eq!(path.to_slash_lossy(), expected);
         Ok(())
     }
 }
