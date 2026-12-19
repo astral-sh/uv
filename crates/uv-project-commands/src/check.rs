@@ -359,8 +359,14 @@ pub async fn check(
         None
     };
 
+    let ty_name = PackageName::from_str("ty")?;
+
+    // An explicit executable or version takes precedence over any locked checker.
+    let mut ty_source = ty_path
+        .map(ty::Source::Path)
+        .or_else(|| ty_version.map(ty::Source::Version));
+
     // Select an environment and, if we found a project, sync it before running checks.
-    let mut locked_ty_path = None;
     let venv = if let Some(script) = &script {
         let extras = extras.with_defaults(DefaultExtras::default());
         let venv = if let Some(venv) = isolated_venv {
@@ -428,23 +434,15 @@ pub async fn check(
         };
 
         let marker_environment = venv.interpreter().to_resolver_marker_environment();
-        if ty_path.is_none()
-            && ty_version.is_none()
+        if ty_source.is_none()
             && result
                 .lock()
-                .dependency_selection(
-                    None,
-                    &PackageName::from_str("ty")?,
-                    marker_environment.markers(),
-                )
+                .dependency_selection(None, &ty_name, marker_environment.markers())
                 .map_err(anyhow::Error::msg)?
                 .root()
                 .is_some()
         {
-            locked_ty_path = Some(
-                venv.scripts()
-                    .join(format!("ty{}", std::env::consts::EXE_SUFFIX)),
-            );
+            ty_source = Some(ty::Source::from_environment(&venv));
         }
 
         let target = InstallTarget::Script {
@@ -617,22 +615,20 @@ pub async fn check(
         target.validate_extras(&extras)?;
         target.validate_groups(&groups)?;
 
-        if ty_path.is_none()
-            && ty_version.is_none()
+        if ty_source.is_none()
             && let Some(tool) = toolchain::find_locked_tool(
                 project,
                 result.lock(),
                 lock_interpreter,
-                &PackageName::from_str("ty")?,
+                &ty_name,
                 &DEV_DEPENDENCIES,
                 &groups,
             )?
         {
-            locked_ty_path = Some(if !tool.requires_separate_environment() && !no_sync {
+            ty_source = Some(if !tool.requires_separate_environment() && !no_sync {
                 // Synchronization will install the locked tool into the selected project or
                 // isolated environment.
-                venv.scripts()
-                    .join(format!("ty{}", std::env::consts::EXE_SUFFIX))
+                ty::Source::from_environment(&venv)
             } else {
                 // Do not modify the selected environment when synchronization is disabled or the
                 // locked tool is excluded from it. Install only the locked `ty` subgraph.
@@ -670,9 +666,7 @@ pub async fn check(
                     Err(err) => return Err(UvError::from(err).into()),
                 };
                 malware_context.record_resolution(&resolution);
-                PythonEnvironment::from(environment)
-                    .scripts()
-                    .join(format!("ty{}", std::env::consts::EXE_SUFFIX))
+                ty::Source::from_environment(&PythonEnvironment::from(environment))
             });
         }
 
@@ -750,11 +744,19 @@ pub async fn check(
     let exclude_newer = settings
         .resolver
         .exclude_newer
-        .exclude_newer_package_for_index(&PackageName::from_str("ty")?, None);
+        .exclude_newer_package_for_index(&ty_name, None);
+    let ty = ty::Ty::resolve(
+        ty_source,
+        exclude_newer,
+        show_version,
+        &client_builder,
+        cache,
+        printer,
+    )
+    .await?;
 
     ty::run(
-        ty_version,
-        ty_path.or(locked_ty_path),
+        &ty,
         fix,
         &target_dir,
         project
@@ -767,10 +769,7 @@ pub async fn check(
         explicit_targets,
         venv.as_ref().map(PythonEnvironment::root),
         python_version.as_ref(),
-        exclude_newer,
-        show_version,
         show_command,
-        &client_builder,
         cache,
         color,
         printer,
