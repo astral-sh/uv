@@ -45,6 +45,21 @@ mod read;
 mod space;
 pub mod which;
 
+/// Returns whether the current Linux process is running under WSL1.
+pub fn is_wsl1() -> bool {
+    cfg_select! {
+        target_os = "linux" => is_wsl1_release(rustix::system::uname().release().to_bytes()),
+        _ => false,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_wsl1_release(release: &[u8]) -> bool {
+    // WSL1 reports releases like `4.4.0-26100-Microsoft`. WSL2 reports a
+    // Linux kernel release, typically ending in `-microsoft-standard-WSL2`.
+    release.ends_with(b"-Microsoft")
+}
+
 /// Return the number of hardlinks to a file.
 #[cfg(unix)]
 pub fn hardlink_count(path: &Path) -> io::Result<u64> {
@@ -1163,6 +1178,15 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+
+    #[test_case(b"4.4.0-26100-Microsoft", true; "wsl1")]
+    #[test_case(b"4.4.0-19041-Microsoft", true; "older_wsl1")]
+    #[test_case(b"5.15.167.4-microsoft-standard-WSL2", false; "wsl2")]
+    #[test_case(b"4.19.104-microsoft-standard", false; "older_wsl2")]
+    #[test_case(b"6.8.0-45-generic", false; "linux")]
+    fn detect_wsl1(release: &[u8], expected: bool) {
+        assert_eq!(is_wsl1_release(release), expected);
+    }
 
     #[cfg(all(unix, feature = "tokio"))]
     #[tokio::test]
