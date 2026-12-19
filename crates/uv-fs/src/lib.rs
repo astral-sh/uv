@@ -646,16 +646,37 @@ fn copy_to_tempfile(from: &Path, parent: &Path) -> io::Result<NamedTempFile> {
         .set_permissions(metadata.permissions())?;
     #[cfg(target_os = "macos")]
     {
+        // With a null state, fcopyfile can leak its allocation if it fails to read the
+        // source ACL. Own the state so it is freed even on that early return.
+        struct CopyfileState(libc::copyfile_state_t);
+
+        impl Drop for CopyfileState {
+            fn drop(&mut self) {
+                // SAFETY: This guard owns the non-null state returned by copyfile_state_alloc.
+                #[expect(unsafe_code)]
+                unsafe {
+                    libc::copyfile_state_free(self.0);
+                }
+            }
+        }
+
+        // SAFETY: The allocator takes no arguments and we check for failure before use.
+        #[expect(unsafe_code)]
+        let state = unsafe { libc::copyfile_state_alloc() };
+        if state.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let state = CopyfileState(state);
+
         // The temporary file already exists, so it cannot be cloned with fclonefileat.
         // Copy the data, extended attributes, ACLs and stat information in one call.
-        // SAFETY: Both descriptors stay open throughout the call. A null state lets
-        // fcopyfile manage its own state since we don't need the byte count.
+        // SAFETY: Both descriptors stay open and the state is exclusive to this call.
         #[expect(unsafe_code)]
         let result = unsafe {
             libc::fcopyfile(
                 source.file().as_raw_fd(),
                 temp_file.as_file().as_raw_fd(),
-                std::ptr::null_mut(),
+                state.0,
                 libc::COPYFILE_METADATA | libc::COPYFILE_DATA,
             )
         };
