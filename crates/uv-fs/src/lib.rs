@@ -594,8 +594,9 @@ pub fn copy_atomic_sync(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io
     let to = to.as_ref();
     let parent = to.parent().expect("Write path must have a parent");
 
-    // On Linux, `io::copy` can use `copy_file_range` without reopening the temporary file.
-    #[cfg(target_os = "linux")]
+    // On Linux and FreeBSD, `fs::copy` delegates to `io::copy` after opening the destination.
+    // Pass the open files directly so Linux can still use `copy_file_range`.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     let temp_file = copy_to_tempfile(from, parent).map_err(|source| {
         #[derive(Debug, thiserror::Error)]
         #[error("failed to copy file from {} to {}", from.display(), to.display())]
@@ -616,7 +617,7 @@ pub fn copy_atomic_sync(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io
     })?;
 
     // Keep `fs::copy` for native operations like `fcopyfile` on macOS and `CopyFileEx` on Windows.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     let temp_file = {
         let temp_file = tempfile_in(parent)?;
         fs_err::copy(from, &temp_file)?;
@@ -627,7 +628,7 @@ pub fn copy_atomic_sync(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io
 }
 
 /// Copy a regular file into a new temporary file in `parent` with the source permissions.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn copy_to_tempfile(from: &Path, parent: &Path) -> io::Result<NamedTempFile> {
     let source = fs_err::File::open(from)?;
     let metadata = source.metadata()?;
@@ -1162,6 +1163,19 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_atomic_sync_rejects_special_file() -> io::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let destination = tempdir.path().join("destination");
+        fs_err::write(&destination, "original")?;
+
+        let error = copy_atomic_sync("/dev/null", &destination).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs_err::read_to_string(&destination)?, "original");
+        Ok(())
+    }
 
     #[cfg(all(unix, feature = "tokio"))]
     #[tokio::test]
