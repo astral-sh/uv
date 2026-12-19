@@ -5828,6 +5828,7 @@ dependencies = [
  "fs-err",
  "futures",
  "jiff",
+ "rayon",
  "rustc-hash",
  "serde_json",
  "sha2 0.11.0",
