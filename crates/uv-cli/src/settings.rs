@@ -26,7 +26,8 @@ use uv_configuration::{
     Override, PackageNameSpecifier, PackageOverride, PipCompileFormat, Prerelease,
     ProjectBuildBackend, ProxyUrl, PythonUpgrade, PythonUpgradeSource, Reinstall, RequiredVersion,
     RequirementsInput, ResolutionMode, TargetTriple, ToolRunCommand, TrustedHost,
-    TrustedPublishing, Upgrade, VersionControlSystem,
+    TrustedPublishing, Upgrade, VersionControlSystem, warn_on_extra_in_constraint,
+    warn_on_extra_in_override,
 };
 use uv_distribution_types::{
     ConfigSettings, DependencyMetadata, ExcludeNewerOverride, ExtraBuildVariables, Index,
@@ -3253,6 +3254,7 @@ fn workspace_overrides(filesystem: Option<&FilesystemOptions>) -> Vec<Override<R
     {
         match dependency {
             OverrideDependency::Requirement(requirement) => {
+                warn_on_extra_in_override(Some(&requirement.name), requirement.marker);
                 overrides.push(Override::Requirement(Requirement::from(
                     requirement
                         .clone()
@@ -3384,6 +3386,7 @@ impl PipCompileSettings {
                 .unwrap_or_default()
                 .into_iter()
                 .map(|requirement| {
+                    warn_on_extra_in_constraint(&requirement.name, requirement.marker);
                     Requirement::from(requirement.with_origin(RequirementOrigin::Workspace))
                 })
                 .collect()
@@ -3704,6 +3707,7 @@ impl PipInstallSettings {
                 .unwrap_or_default()
                 .into_iter()
                 .map(|requirement| {
+                    warn_on_extra_in_constraint(&requirement.name, requirement.marker);
                     Requirement::from(requirement.with_origin(RequirementOrigin::Workspace))
                 })
                 .collect()

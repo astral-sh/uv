@@ -1458,6 +1458,14 @@ impl MarkerTree {
         Self::from_operation(|interner| interner.without_extras(self.0))
     }
 
+    /// Returns whether this marker depends on `extra` after simplification.
+    #[must_use]
+    pub fn has_extras(self) -> bool {
+        INTERNER
+            .shared
+            .contains_variable(self.0, |variable| matches!(variable, Variable::Extra(_)))
+    }
+
     /// Replace extras with the conditions under which they are enabled.
     ///
     /// Extras absent from `known_extras` are false. Substitution is simultaneous: extras in a
@@ -1466,10 +1474,7 @@ impl MarkerTree {
     /// when this marker contains an `extra` expression.
     #[must_use]
     pub fn resolve_extras(self, known_extras: impl IntoIterator<Item = (ExtraName, Self)>) -> Self {
-        if !INTERNER
-            .shared
-            .contains_variable(self.0, |variable| matches!(variable, Variable::Extra(_)))
-        {
+        if !self.has_extras() {
             return self;
         }
         let known_extras: FxHashMap<_, _> = known_extras
@@ -1493,10 +1498,7 @@ impl MarkerTree {
         self,
         known_extras: impl IntoIterator<Item = (ExtraName, (Self, Self))>,
     ) -> (Self, Self) {
-        if !INTERNER
-            .shared
-            .contains_variable(self.0, |variable| matches!(variable, Variable::Extra(_)))
-        {
+        if !self.has_extras() {
             return (self, self);
         }
 

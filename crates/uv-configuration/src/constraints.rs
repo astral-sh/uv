@@ -9,6 +9,31 @@ use uv_distribution_types::{
 };
 use uv_normalize::{ExtraName, PackageName};
 use uv_pep508::{MarkerEnvironment, MarkerTree};
+use uv_warnings::warn_user_once;
+
+/// Check the constraint's own marker before it inherits any `extra` conditions from a dependency.
+pub fn warn_on_extra_in_constraint(name: &PackageName, marker: MarkerTree) {
+    warn_on_extra_marker(marker, "constraints", Some(name));
+}
+
+/// Check a global override's own marker. For unnamed URLs, omit the package name from the warning.
+pub fn warn_on_extra_in_override(name: Option<&PackageName>, marker: MarkerTree) {
+    warn_on_extra_marker(marker, "global overrides", name);
+}
+
+fn warn_on_extra_marker(marker: MarkerTree, context: &str, name: Option<&PackageName>) {
+    if marker.has_extras()
+        && let Some(marker) = marker.contents()
+    {
+        warn_user_once!(
+            "Using `extra` in {context} is deprecated. Its meaning may change in a future release.";
+            hint: match name {
+                Some(name) => format!("The `{name}` entry uses the marker `{marker}`"),
+                None => format!("An entry uses the marker `{marker}`"),
+            },
+        );
+    }
+}
 
 /// A set of constraints for a set of requirements.
 #[derive(Debug, Default, Clone)]
