@@ -2,10 +2,10 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::{Error, validate_archive_member_name};
 
-/// An alternate data stream or resource fork can modify an existing inode
-/// even when the destination is opened with exclusive creation.
-pub(crate) fn may_name_stream(name: &str) -> bool {
-    name.contains(':')
+/// Resource forks and alternate streams can modify earlier entries. A literal
+/// DOS short name also affects which aliases the filesystem assigns later.
+pub(crate) fn requires_ordered_writes(name: &str) -> bool {
+    name.contains([':', '~'])
         || (name.contains("..")
             && name
                 .split(['/', '\\'])

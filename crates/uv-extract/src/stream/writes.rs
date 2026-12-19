@@ -1,6 +1,5 @@
 //! Write batches of small files while the ZIP reader decompresses subsequent entries.
 
-use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::Path;
@@ -19,9 +18,9 @@ use crate::dirhash::{UnzipOutput, read_exact_or_eof};
 pub(super) const MIN_DIRECTORIES: usize = 128;
 
 // Bound both the bytes and the number of paths, even for wheels full of empty files.
-const BATCH_SIZE: usize = 128 * 1024;
-const MAX_FILES: usize = 16;
-const MAX_BATCHES: usize = 8;
+const MAX_FILE_SIZE: usize = 128 * 1024;
+const BATCH_SIZE: usize = 512 * 1024;
+const MAX_FILES: usize = 64;
 
 pub(super) fn enabled() -> bool {
     uv_threads::initialize_rayon_once();
@@ -38,13 +37,13 @@ pub(super) fn unzip(reader: impl AsyncRead + Unpin, target: &Path) -> Result<Unz
             target,
             failure: &failure,
             current: Batch::default(),
-            pending: VecDeque::new(),
+            pending: None,
         };
         block_on(Box::pin(async {
             tokio::select! {
                 biased;
                 Some(err) = failed.recv() => Err(err),
-                result = super::unzip_inner(reader, target, true, Some(writes)) => {
+                result = super::unzip_inner(reader, target, super::Extraction::Hashed(Some(writes))) => {
                     // A worker sends the error before dropping its batch sender. Prefer
                     // that error if the reader observed the disconnected channel first.
                     result.map_err(|err| failed.try_recv().unwrap_or(err))
@@ -75,14 +74,14 @@ impl Batch {
     }
 }
 
-/// The ZIP reader sends full batches to Rayon. Each worker returns its
-/// buffer for use by the reader.
+/// Alternate between two buffers. While the reader fills one, an
+/// install worker writes the other and returns it for reuse.
 pub(super) struct Writes<'a, 'scope> {
     scope: &'a ScopeFifo<'scope>,
     target: &'scope Path,
     failure: &'scope tokio::sync::mpsc::Sender<Error>,
     current: Batch,
-    pending: VecDeque<Receiver<Batch>>,
+    pending: Option<Receiver<Batch>>,
 }
 
 impl Writes<'_, '_> {
@@ -96,7 +95,7 @@ impl Writes<'_, '_> {
         let Ok(size) = usize::try_from(size) else {
             return Ok(None);
         };
-        if size > BATCH_SIZE {
+        if size > MAX_FILE_SIZE {
             return Ok(None);
         }
         if size > BATCH_SIZE - self.current.len() {
@@ -149,12 +148,9 @@ impl Writes<'_, '_> {
                 let _ = failure.try_send(err);
             }
         });
-        self.pending.push_back(receiver);
-
-        if self.pending.len() == MAX_BATCHES
-            && let Some(receiver) = self.pending.pop_front()
-        {
-            self.current = wait(&receiver)?;
+        // Submit before waiting so a worker can start the next batch immediately.
+        if let Some(previous) = self.pending.replace(receiver) {
+            self.current = wait(&previous)?;
         }
         Ok(())
     }
@@ -162,7 +158,7 @@ impl Writes<'_, '_> {
     /// Write the partial batch here and wait for all outstanding writes.
     pub(super) fn finish(self) -> Result<(), Error> {
         self.current.write(self.target)?;
-        for receiver in self.pending {
+        if let Some(receiver) = self.pending {
             wait(&receiver)?;
         }
         Ok(())

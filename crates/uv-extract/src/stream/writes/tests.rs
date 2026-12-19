@@ -6,7 +6,7 @@ use async_zip::base::write::ZipFileWriter;
 use async_zip::{Compression, ZipEntryBuilder};
 use tokio::io::AsyncReadExt;
 
-use super::{BATCH_SIZE, MIN_DIRECTORIES, unzip};
+use super::{BATCH_SIZE, MAX_FILE_SIZE, MIN_DIRECTORIES, unzip};
 use crate::Error;
 
 async fn archive() -> anyhow::Result<ZipFileWriter<Vec<u8>>> {
@@ -35,16 +35,13 @@ async fn reject_understated_size() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn write_error_interrupts_a_stalled_stream() -> anyhow::Result<()> {
-    let mut zip = archive().await?;
-    let entry = ZipEntryBuilder::new("conflict".into(), Compression::Deflate);
-    zip.write_entry_whole(entry, &vec![0; BATCH_SIZE]).await?;
+/// Stop between entries without sending the central directory. The only
+/// way extraction can finish is to detect the conflict before EOF.
+async fn stalled_error(
+    mut zip: ZipFileWriter<Vec<u8>>,
+    target: tempfile::TempDir,
+) -> anyhow::Result<Error> {
     let (sender, receiver) = tokio::io::duplex(1);
-    let target = tempfile::tempdir()?;
-    fs_err::write(target.path().join("conflict"), b"original")?;
-
-    // Never send the central directory. Only the worker can detect the conflict.
     let bytes = std::mem::take(zip.inner_mut());
     let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
     let extraction = tokio::task::spawn_blocking(move || {
@@ -53,7 +50,40 @@ async fn write_error_interrupts_a_stalled_stream() -> anyhow::Result<()> {
     });
     let result = tokio::time::timeout(Duration::from_secs(10), extraction).await;
     drop(sender);
-    assert_matches!(result??, Some(Error::DuplicateOutputPath { path }) if path == Path::new("conflict"));
+    Ok(result??.expect("a conflicting file must interrupt extraction"))
+}
+
+#[tokio::test]
+async fn write_error_interrupts_a_stalled_stream() -> anyhow::Result<()> {
+    let mut zip = archive().await?;
+    let entry = ZipEntryBuilder::new("conflict".into(), Compression::Deflate);
+    let bytes = vec![0; MAX_FILE_SIZE];
+    zip.write_entry_whole(entry, &bytes).await?;
+    // Fill the batch without sending the central directory.
+    for i in 1..BATCH_SIZE / MAX_FILE_SIZE {
+        let entry = ZipEntryBuilder::new(format!("filler{i}").into(), Compression::Deflate);
+        zip.write_entry_whole(entry, &bytes).await?;
+    }
+    let target = tempfile::tempdir()?;
+    fs_err::write(target.path().join("conflict"), b"original")?;
+
+    let err = stalled_error(zip, target).await?;
+    assert_matches!(err, Error::DuplicateOutputPath { path } if path == Path::new("conflict"));
+    Ok(())
+}
+
+/// Even a one-byte file must fail if an earlier entry created its path
+/// implicitly, before another header arrives to fill a batch.
+#[tokio::test]
+async fn implicit_directory_conflict_interrupts_a_stalled_stream() -> anyhow::Result<()> {
+    let mut zip = archive().await?;
+    let nested = ZipEntryBuilder::new("parent/child/file".into(), Compression::Stored);
+    zip.write_entry_whole(nested, b"").await?;
+    let conflict = ZipEntryBuilder::new("parent".into(), Compression::Stored);
+    zip.write_entry_whole(conflict, b"x").await?;
+
+    let err = stalled_error(zip, tempfile::tempdir()?).await?;
+    assert_matches!(err, Error::DuplicateOutputPath { path } if path == Path::new("parent"));
     Ok(())
 }
 
@@ -63,7 +93,7 @@ async fn first_directory_spelling_wins() -> anyhow::Result<()> {
     let small = ZipEntryBuilder::new("demo.dist-info/METADATA".into(), Compression::Stored);
     zip.write_entry_whole(small, b"Name: demo").await?;
     let large = ZipEntryBuilder::new("demo.DIST-INFO/license".into(), Compression::Deflate);
-    zip.write_entry_whole(large, &vec![0; BATCH_SIZE + 1])
+    zip.write_entry_whole(large, &vec![0; MAX_FILE_SIZE + 1])
         .await?;
     let bytes = zip.close().await?;
     let target = tempfile::tempdir()?;
@@ -75,5 +105,39 @@ async fn first_directory_spelling_wins() -> anyhow::Result<()> {
         fs_err::read_dir(target.path())?
             .any(|entry| entry.is_ok_and(|entry| entry.file_name() == "demo.dist-info"))
     );
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn reserve_literal_short_names_in_zip_order() -> anyhow::Result<()> {
+    let mut zip = archive().await?;
+    let short = ZipEntryBuilder::new("LONGFI~1.TXT".into(), Compression::Stored);
+    zip.write_entry_whole(short, b"literal").await?;
+    let long = ZipEntryBuilder::new("LongFilename.txt".into(), Compression::Deflate);
+    zip.write_entry_whole(long, &vec![0; MAX_FILE_SIZE + 1])
+        .await?;
+    let bytes = zip.close().await?;
+    let target = tempfile::tempdir()?;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+    pool.install(|| unzip(bytes.as_slice(), target.path()))?;
+    assert_eq!(
+        fs_err::read(target.path().join("LONGFI~1.TXT"))?,
+        b"literal"
+    );
+    Ok(())
+}
+
+/// A file waiting in a partial batch must not become another entry's parent.
+#[tokio::test]
+async fn buffered_file_cannot_be_a_directory() -> anyhow::Result<()> {
+    let mut zip = archive().await?;
+    let parent = ZipEntryBuilder::new("parent".into(), Compression::Stored);
+    zip.write_entry_whole(parent, b"x").await?;
+    let nested = ZipEntryBuilder::new("parent/child/file".into(), Compression::Stored);
+    zip.write_entry_whole(nested, b"x").await?;
+
+    let err = stalled_error(zip, tempfile::tempdir()?).await?;
+    assert_matches!(err, Error::DuplicateOutputPath { path } if path == Path::new("parent"));
     Ok(())
 }

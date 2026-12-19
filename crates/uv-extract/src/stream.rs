@@ -122,12 +122,12 @@ async fn unzip_streaming_inner<R: tokio::io::AsyncRead + Unpin>(
         let extracted = if hash_contents && !insecure_no_validate() && writes::enabled() {
             writes::unzip(receiver, target.path())
         } else {
-            block_on(Box::pin(unzip_inner(
-                receiver,
-                target.path(),
-                hash_contents,
-                None,
-            )))
+            let mode = if hash_contents {
+                Extraction::Hashed(None)
+            } else {
+                Extraction::Unhashed
+            };
+            block_on(Box::pin(unzip_inner(receiver, target.path(), mode)))
         }?;
         Ok::<_, Error>((target, extracted))
     });
@@ -164,21 +164,29 @@ async fn unzip_streaming_inner<R: tokio::io::AsyncRead + Unpin>(
     extraction.map_err(|err| Error::Io(io::Error::other(err)))?
 }
 
+enum Extraction<'a, 'scope> {
+    Unhashed,
+    Hashed(Option<writes::Writes<'a, 'scope>>),
+}
+
 async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
     reader: R,
     target: &Path,
-    hash_contents: bool,
-    mut writes: Option<writes::Writes<'_, '_>>,
+    mode: Extraction<'_, '_>,
 ) -> Result<UnzipOutput, Error> {
+    let (hash_contents, mut writes) = match mode {
+        Extraction::Unhashed => (false, None),
+        Extraction::Hashed(writes) => (true, writes),
+    };
+
     // Determine whether ZIP validation is disabled.
     let skip_validation = insecure_no_validate();
 
     let mut reader = futures::io::BufReader::with_capacity(DEFAULT_BUF_SIZE, reader.compat());
     let mut zip = async_zip::base::read::stream::ZipFileReader::new(&mut reader);
 
-    let mut directories = FxHashSet::default();
     let mut local_headers = FxHashMap::default();
-    let mut output_paths = FxHashSet::default();
+    let mut output_paths = OutputPaths::default();
     let mut files = Vec::new();
     let mut hashed_files = Vec::new();
     let mut digest_directories = FxHashSet::default();
@@ -214,15 +222,9 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
 
             continue;
         };
-        if hash_contents && !output_paths.insert(relpath.clone()) {
-            return Err(Error::DuplicateOutputPath {
-                path: relpath.into_path_buf(),
-            });
-        }
-
-        // Resource forks and alternate data streams can refer to earlier files.
+        // Drain earlier writes before handling paths that can alias other entries.
         if writes.is_some()
-            && crate::archive_path::may_name_stream(path)
+            && crate::archive_path::requires_ordered_writes(path)
             && let Some(writes) = writes.take()
         {
             writes.finish()?;
@@ -236,11 +238,8 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
 
         // Either create the directory or write the file to disk.
         let is_dir = zip_entry.dir()?;
+        output_paths.prepare(target, relpath.as_path(), is_dir, hash_contents)?;
         let computed = if is_dir {
-            if directories.insert(relpath.to_path_buf()) {
-                fs_err::create_dir_all(target.join(relpath.as_path())).map_err(Error::Io)?;
-            }
-
             // If this is a directory, we expect the CRC32 to be 0.
             if zip_entry.crc32() != 0 {
                 if !skip_validation {
@@ -270,17 +269,8 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                 digest: None,
             }
         } else {
-            // Create directories in ZIP order, even for files written by workers.
-            // On a case-insensitive volume the first entry determines a directory's spelling.
-            if let Some(parent) = relpath.as_path().parent()
-                && !directories.contains(parent)
-            {
-                fs_err::create_dir_all(target.join(parent)).map_err(Error::Io)?;
-                directories.insert(parent.to_owned());
-            }
-
             let buffered = if let Some(writes) = &mut writes
-                && directories.len() >= writes::MIN_DIRECTORIES
+                && output_paths.directories >= writes::MIN_DIRECTORIES
                 && !expected_data_descriptor
             {
                 writes
@@ -443,6 +433,8 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
         // Store the current offset.
         offset = zip.offset();
     }
+
+    drop(output_paths);
 
     // The central directory sets permissions on the extracted files.
     if let Some(writes) = writes {
@@ -715,6 +707,76 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
         })
     } else {
         Ok(UnzipOutput::Unhashed(files))
+    }
+}
+
+/// A file may be waiting to be written, and a directory can exist without a ZIP entry.
+enum OutputKind {
+    File,
+    Directory,
+    ImplicitDirectory,
+}
+
+/// Track both declared entries and the parents we created on disk.
+#[derive(Default)]
+struct OutputPaths {
+    entries: FxHashMap<PathBuf, OutputKind>,
+    directories: usize,
+}
+
+impl OutputPaths {
+    fn prepare(
+        &mut self,
+        target: &Path,
+        path: &Path,
+        is_dir: bool,
+        hash_contents: bool,
+    ) -> Result<(), Error> {
+        let directory = if is_dir { Some(path) } else { path.parent() };
+        if let Some(directory) = directory {
+            let mut missing = 0;
+            for parent in directory.ancestors() {
+                match self.entries.get(parent) {
+                    Some(OutputKind::Directory | OutputKind::ImplicitDirectory) => break,
+                    // A file in a partial batch may not exist on disk yet.
+                    Some(OutputKind::File) => {
+                        return Err(Error::DuplicateOutputPath {
+                            path: parent.to_owned(),
+                        });
+                    }
+                    None => missing += 1,
+                }
+            }
+            if missing > 0 {
+                // The first entry determines a directory's spelling on a case-insensitive
+                // volume. Create the directories here, in ZIP order.
+                fs_err::create_dir_all(target.join(directory)).map_err(Error::Io)?;
+                for parent in directory.ancestors().take(missing) {
+                    self.entries
+                        .insert(parent.to_owned(), OutputKind::ImplicitDirectory);
+                }
+                self.directories += missing;
+            }
+        }
+
+        if hash_contents {
+            let kind = if is_dir {
+                OutputKind::Directory
+            } else {
+                OutputKind::File
+            };
+            match self.entries.insert(path.to_owned(), kind) {
+                None => {}
+                // A ZIP directory entry may follow a file in that directory.
+                Some(OutputKind::ImplicitDirectory) if is_dir => {}
+                Some(_) => {
+                    return Err(Error::DuplicateOutputPath {
+                        path: path.to_owned(),
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 }
 
