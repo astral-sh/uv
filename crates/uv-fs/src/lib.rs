@@ -661,7 +661,19 @@ fn backoff_file_move() -> backon::ExponentialBackoff {
         .build()
 }
 
-/// Rename a file, retrying (on Windows) if it fails due to transient operating system errors.
+/// Returns whether the current process is running under WSL1.
+///
+/// WSL1 reports a kernel release like `4.4.0-20348-Microsoft`, while WSL2 reports
+/// a release like `6.18.58.1-microsoft-standard-WSL2`.
+#[cfg(all(target_os = "linux", feature = "tokio"))]
+fn is_wsl1() -> bool {
+    rustix::system::uname()
+        .release()
+        .to_bytes()
+        .ends_with(b"-Microsoft")
+}
+
+/// Rename a file or directory, retrying transient errors on Windows and WSL1.
 #[cfg(feature = "tokio")]
 pub async fn rename_with_retry(
     from: impl AsRef<Path>,
@@ -694,7 +706,25 @@ pub async fn rename_with_retry(
             })
             .await
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let result = fs_err::tokio::rename(&from, &to).await;
+
+        // When we hardlink a file out of a directory, WSL1 can keep a handle open on
+        // that file. Windows then refuses to rename the directory. We suspect the first
+        // failed rename releases the cached handle, since one immediate retry succeeds
+        // even when waiting before the first attempt doesn't help.
+        //
+        // See <https://github.com/microsoft/WSL/issues/1420#issuecomment-264733385>.
+        if let Err(err) = &result
+            && err.kind() == io::ErrorKind::PermissionDenied
+            && is_wsl1()
+        {
+            return fs_err::tokio::rename(&from, &to).await;
+        }
+        result
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         fs_err::tokio::rename(from, to).await
     }
