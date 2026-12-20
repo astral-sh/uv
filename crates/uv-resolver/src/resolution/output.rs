@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, hash_map::Entry};
+use std::sync::Arc;
 
 use petgraph::{
     Directed, Direction,
@@ -15,8 +16,9 @@ use uv_distribution_types::{
 use uv_git::GitResolver;
 use uv_normalize::PackageName;
 use uv_pep440::{Version, VersionSpecifier};
+use uv_preview::PreviewFeature;
 use uv_pypi_types::{Conflicts, HashDigests, ParsedUrl, VerbatimParsedUrl, Yanked};
-use uv_resolver_types::PackageRole;
+use uv_resolver_types::{PackageRole, ResolvedVariantsJson};
 use uv_types::HashStrategy;
 
 use crate::graph_ops::{marker_reachability, simplify_conflict_markers};
@@ -86,6 +88,7 @@ impl<'a> ResolutionGraphBuilder<'a> {
         let marker = resolution.env.try_universal_markers().unwrap_or_default();
         self.fork_markers.push(marker);
         let mut node_indices = Vec::with_capacity(resolution.nodes.len());
+        let wheel_variants = uv_preview::is_enabled(PreviewFeature::WheelVariants);
         // Add every package to the graph.
         for (package, version) in resolution.nodes {
             let node = ResolutionNode { package, version };
@@ -111,6 +114,28 @@ impl<'a> ResolutionGraphBuilder<'a> {
             } else {
                 PackageRole::Dependency
             };
+            let variant_metadata = if wheel_variants
+                && package.kind.is_base()
+                && package.url.is_none()
+                && let Some(request) = resolution
+                    .pins
+                    .variants_json(&package.name, selected.version())
+            {
+                // TODO(konsti): Pass the resolved variant metadata through from `get_dependencies`
+                // so we can eliminate the second wait and its error path.
+                debug_assert!(
+                    self.index.variants_json().get(request.key()).is_some(),
+                    "`get_dependencies` should have waited for variant metadata for {}",
+                    package.name
+                );
+                Some(
+                    request
+                        .wait()
+                        .map_err(|_| ResolveError::PackageUnavailable(package.name.clone()))?,
+                )
+            } else {
+                None
+            };
             let node = add_version(
                 &mut self.graph,
                 &mut self.diagnostics,
@@ -119,6 +144,7 @@ impl<'a> ResolutionGraphBuilder<'a> {
                 self.index,
                 package,
                 selected,
+                variant_metadata,
                 package_role,
             );
             entry.insert(node);
@@ -285,6 +311,7 @@ fn add_version(
     in_memory: &InMemoryIndex,
     package: &ResolutionPackage,
     selected: SelectedDistribution,
+    variant_metadata: Option<Arc<ResolvedVariantsJson>>,
     package_role: PackageRole,
 ) -> NodeIndex {
     let ResolutionPackage {
@@ -351,6 +378,7 @@ fn add_version(
         kind: kind.clone(),
         hashes,
         metadata,
+        variant_metadata,
         role: package_role,
         marker: UniversalMarker::TRUE,
     }))
