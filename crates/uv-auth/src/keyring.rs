@@ -224,12 +224,32 @@ impl KeyringProvider {
             } else {
                 url.host_str()?.to_string()
             };
+            // Bare-host keyring entries (e.g., `example.com`) represent HTTPS credentials;
+            // do not match them for non-HTTPS URLs on non-local hosts to avoid leaking HTTPS
+            // credentials over plaintext HTTP on scheme downgrade. Retain bare-host lookup for
+            // loopback HTTP hosts (`localhost`, `127.0.0.1`, `[::1]`) consistent with
+            // `Service::check_scheme`.
+            let allow_bare_host = url.scheme() == "https"
+                || (url.scheme() == "http"
+                    && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")));
+            if allow_bare_host {
+                trace!("Checking keyring for host {host}");
+                credentials = match self.backend {
+                    KeyringProviderBackend::Native => self.fetch_native(&host, username).await,
+                    KeyringProviderBackend::Subprocess => {
+                        self.fetch_subprocess(&host, username).await
+                    }
+                    #[cfg(test)]
+                    KeyringProviderBackend::Dummy(ref store) => {
+                        Self::fetch_dummy(store, &host, username)
+                    }
+                };
+            }
 
             // For non-HTTPS URLs, `store` includes the scheme in the service name
             // (e.g., `http://host:port`) to avoid leaking credentials across schemes.
-            // Check `scheme://host:port` before any bare-host fallback so explicit
-            // non-HTTPS entries take precedence over HTTPS bare-host entries.
-            if url.scheme() != "https" {
+            // Try `scheme://host:port` as a fallback to match those entries.
+            if credentials.is_none() && url.scheme() != "https" {
                 let scheme_host = format!("{}://{host}", url.scheme());
                 trace!("Checking keyring for scheme+host {scheme_host}");
                 credentials = match self.backend {
@@ -242,28 +262,6 @@ impl KeyringProvider {
                     #[cfg(test)]
                     KeyringProviderBackend::Dummy(ref store) => {
                         Self::fetch_dummy(store, &scheme_host, username)
-                    }
-                };
-            }
-
-            // Bare-host keyring entries (e.g., `example.com`) represent HTTPS credentials;
-            // do not match them for non-HTTPS URLs on non-local hosts to avoid leaking HTTPS
-            // credentials over plaintext HTTP on scheme downgrade. Retain bare-host lookup for
-            // loopback HTTP hosts (`localhost`, `127.0.0.1`, `[::1]`) consistent with
-            // `Service::check_scheme`.
-            let allow_bare_host = url.scheme() == "https"
-                || (url.scheme() == "http"
-                    && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")));
-            if credentials.is_none() && allow_bare_host {
-                trace!("Checking keyring for host {host}");
-                credentials = match self.backend {
-                    KeyringProviderBackend::Native => self.fetch_native(&host, username).await,
-                    KeyringProviderBackend::Subprocess => {
-                        self.fetch_subprocess(&host, username).await
-                    }
-                    #[cfg(test)]
-                    KeyringProviderBackend::Dummy(ref store) => {
-                        Self::fetch_dummy(store, &host, username)
                     }
                 };
             }
@@ -673,38 +671,6 @@ mod tests {
             ("http://localhost:8080/simple/", "local-password"),
             ("http://127.0.0.1:8080/simple/", "ipv4-password"),
             ("http://[::1]:8080/simple/", "ipv6-password"),
-        ] {
-            let url = SafeUrl::parse(raw_url).unwrap();
-            assert_eq!(
-                keyring.fetch(&url, Some("user")).await,
-                Some(Credentials::basic(
-                    Some("user".to_string()),
-                    Some(expected_password.to_string())
-                ))
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn fetch_http_localhost_prefers_scheme_host_over_bare_host() {
-        // On loopback `http://`, an explicit `http://host[:port]` entry takes precedence
-        // over a bare-host entry (which may hold HTTPS credentials).
-        let keyring = KeyringProvider::dummy([
-            ("localhost:8080", "user", "https-local-password"),
-            ("http://localhost:8080", "user", "http-local-password"),
-            ("127.0.0.1:8080", "user", "https-ipv4-password"),
-            ("http://127.0.0.1:8080", "user", "http-ipv4-password"),
-            ("[::1]:8080", "user", "https-ipv6-password"),
-            ("http://[::1]:8080", "user", "http-ipv6-password"),
-        ]);
-
-        for (raw_url, expected_password) in [
-            ("http://localhost:8080/simple/", "http-local-password"),
-            ("https://localhost:8080/simple/", "https-local-password"),
-            ("http://127.0.0.1:8080/simple/", "http-ipv4-password"),
-            ("https://127.0.0.1:8080/simple/", "https-ipv4-password"),
-            ("http://[::1]:8080/simple/", "http-ipv6-password"),
-            ("https://[::1]:8080/simple/", "https-ipv6-password"),
         ] {
             let url = SafeUrl::parse(raw_url).unwrap();
             assert_eq!(
