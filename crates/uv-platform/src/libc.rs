@@ -15,7 +15,6 @@ use std::str::FromStr;
 use std::{env, fmt};
 use target_lexicon::Endianness;
 use tracing::trace;
-use uv_fs::Simplified;
 use uv_static::EnvVars;
 
 #[derive(Debug, thiserror::Error)]
@@ -153,7 +152,7 @@ impl From<&uv_platform_tags::Os> for Libc {
 /// inspecting core binaries.
 fn detect_linux_libc() -> Result<LibcVersion, LibcDetectionError> {
     let ld_path = find_ld_path()?;
-    trace!("Found `ld` path: {}", ld_path.user_display());
+    trace!("Found `ld` path: {}", ld_path.display());
 
     match detect_musl_version(&ld_path) {
         Ok(os) => return Ok(os),
@@ -174,7 +173,7 @@ fn detect_linux_libc() -> Result<LibcVersion, LibcDetectionError> {
         Err(err) => {
             trace!(
                 "Tried to find glibc version from `{} --version`, but failed: {}",
-                ld_path.simplified_display(),
+                ld_path.display(),
                 err
             );
         }
@@ -189,7 +188,7 @@ fn detect_glibc_version_from_ld(ld_so: &Path) -> Result<LibcVersion, LibcDetecti
         .output()
         .map_err(|err| LibcDetectionError::FailedToRun {
             libc: "glibc",
-            program: format!("{} --version", ld_so.user_display()),
+            program: format!("{} --version", ld_so.display()),
             err,
         })?;
     if let Some(os) = glibc_ld_output_to_version("stdout", &output.stdout) {
@@ -350,10 +349,7 @@ fn find_ld_path_from_root_and_arch(root: &Path, architecture: Arch) -> Option<Pa
 
     for path in &paths {
         if std::fs::exists(path).ok() == Some(true) {
-            trace!(
-                "Found dynamic linker on filesystem: {}",
-                path.user_display()
-            );
+            trace!("Found dynamic linker on filesystem: {}", path.display());
             return Some(path.clone());
         }
     }
@@ -363,7 +359,7 @@ fn find_ld_path_from_root_and_arch(root: &Path, architecture: Arch) -> Option<Pa
         architecture,
         paths
             .iter()
-            .map(|path| path.user_display().to_string())
+            .map(|path| path.display().to_string())
             .collect::<Vec<_>>()
             .join(", ")
     );
@@ -442,7 +438,7 @@ fn find_ld_path_at(path: impl AsRef<Path>) -> Option<PathBuf> {
         Err(err) => {
             trace!(
                 "Could not parse ELF file at `{}`: `{}`",
-                path.user_display(),
+                path.display(),
                 err
             );
             return None;
@@ -451,7 +447,7 @@ fn find_ld_path_at(path: impl AsRef<Path>) -> Option<PathBuf> {
     let Some(elf_interpreter) = elf.interpreter else {
         trace!(
             "Couldn't find ELF interpreter path from `{}`",
-            path.user_display()
+            path.display()
         );
         return None;
     };

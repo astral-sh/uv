@@ -40,6 +40,9 @@ walkdir = { workspace = true }
 [target.'cfg(any(unix, target_os = "wasi", target_os = "redox"))'.dependencies]
 rustix = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+uv-platform = { workspace = true, optional = true }
+
 [target.'cfg(all(target_os = "linux", not(any(target_arch = "sparc", target_arch = "sparc64"))))'.dependencies]
 linux-raw-sys = { workspace = true }
 
@@ -56,7 +59,7 @@ windows = { workspace = true }
 [features]
 default = []
 clap = ["dep:clap"]
-tokio = ["dep:tokio", "fs-err/tokio"]
+tokio = ["dep:tokio", "dep:uv-platform", "fs-err/tokio"]
 
 [dev-dependencies]
 test-case = { workspace = true }
