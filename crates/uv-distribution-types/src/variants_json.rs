@@ -172,6 +172,10 @@ impl VariantsJsonContent {
         }
     }
 
+    pub fn contains_variant(&self, label: &VariantLabel) -> bool {
+        self.variants.contains_key(label)
+    }
+
     fn is_abi_dependency(&self, namespace: &VariantNamespace) -> bool {
         let Some(VariantProvider {
             kind: ProviderKind::Builtin { builtin },

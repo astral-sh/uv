@@ -516,6 +516,8 @@ impl PrioritizedDist {
         compatibility: WheelCompatibility,
         minimum_libc_version: Option<MinimumLibcVersion>,
     ) {
+        // TODO(konsti): Account for variant wheels in universal platform coverage so we
+        // can lock releases without an ordinary wheel or source distribution.
         if compatibility.is_compatible()
             && (!self.0.python_markers.is_true()
                 || !self.0.markers.iter().all(|markers| markers.is_true()))
