@@ -574,10 +574,10 @@ impl<'a> BaseClientBuilder<'a> {
         };
         let dangerous_client = RedirectClientWithMiddleware {
             client: self.apply_middleware(raw_dangerous_client.clone()),
-            tls_redirect_policy: Some(TlsRedirectPolicy {
+            tls_redirect_policy: Some(Arc::new(TlsRedirectPolicy {
                 secure_client,
                 allow_insecure_host: self.allow_insecure_host.clone(),
-            }),
+            })),
             redirect_policy: self.redirect_policy,
             cross_origin_credentials_policy: self.cross_origin_credential_policy,
         };
@@ -611,10 +611,10 @@ impl<'a> BaseClientBuilder<'a> {
         };
         let dangerous_client = RedirectClientWithMiddleware {
             client: self.apply_middleware(existing.raw_dangerous_client.clone()),
-            tls_redirect_policy: Some(TlsRedirectPolicy {
+            tls_redirect_policy: Some(Arc::new(TlsRedirectPolicy {
                 secure_client,
                 allow_insecure_host: self.allow_insecure_host.clone(),
-            }),
+            })),
             redirect_policy: self.redirect_policy,
             cross_origin_credentials_policy: self.cross_origin_credential_policy,
         };
@@ -694,6 +694,9 @@ impl<'a> BaseClientBuilder<'a> {
         let reqwest_redirect_policy = match (security, redirect_policy) {
             (Security::Insecure, RedirectPolicy::BypassMiddleware) => {
                 let allow_insecure_host = self.allow_insecure_host.clone();
+                // `raw_dangerous_client` has `danger_accept_invalid_certs(true)` and cannot swap
+                // clients mid-request inside `reqwest::redirect::Policy`, so refuse redirects to
+                // non-allowlisted HTTPS hosts instead of silently bypassing TLS verification.
                 reqwest::redirect::Policy::custom(move |attempt| {
                     if attempt.previous().len() >= DEFAULT_MAX_REDIRECTS as usize {
                         attempt.error("too many redirects")
@@ -1038,7 +1041,7 @@ impl Middleware for PerHostClient {
 }
 
 /// TLS verification fallback applied when a request starts on `dangerous_client`.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct TlsRedirectPolicy {
     /// Client that enforces TLS certificate validation for non-allowlisted redirect targets.
     secure_client: ClientWithMiddleware,
@@ -1060,7 +1063,7 @@ pub struct RedirectClientWithMiddleware {
     client: ClientWithMiddleware,
     /// When `client` skips TLS verification (`--allow-insecure-host`), redirects to hosts outside
     /// `allow_insecure_host` switch back to `secure_client` so TLS validation is enforced.
-    tls_redirect_policy: Option<TlsRedirectPolicy>,
+    tls_redirect_policy: Option<Arc<TlsRedirectPolicy>>,
     redirect_policy: RedirectPolicy,
     /// Whether credentials should be preserved during cross-origin redirects.
     ///
