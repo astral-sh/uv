@@ -28,15 +28,20 @@ use tokio::io::AsyncRead;
 use tokio_util::compat::{FuturesAsyncReadCompatExt, FuturesAsyncWriteCompatExt};
 use uv_cache::Cache;
 use uv_client::{BaseClientBuilder, Connectivity, RegistryClientBuilder};
+use uv_configuration::{Constraints, DependencyModifiers, Upgrade};
 use uv_distribution_filename::{SourceDistExtension, WheelFilename};
-use uv_distribution_types::Requirement;
+use uv_distribution_types::{IndexLocations, Requirement};
 use uv_extract::dirhash::UnhashedFile;
 use uv_extract::hash::{HashReader, Hasher};
 use uv_install_wheel::{InstallState, InstallerMetadata, Layout};
+use uv_lock::{Lock, ResolverManifest};
+use uv_pep440::Version;
+use uv_platform_tags::Tags;
 use uv_preview::Preview;
 use uv_pypi_types::{HashAlgorithm, Scheme};
 use uv_python_interpreter::PythonEnvironment;
-use uv_resolver::Manifest;
+use uv_resolve_operations::locked_requirements::read_lock_requirements;
+use uv_resolver::{Exclusions, Manifest, Preferences, ResolverEnvironment, ResolverOutput};
 
 const MANY_FILES_WHEEL_FILENAME: &str = "manyfiles-0.0.0-py3-none-any.whl";
 const MANY_FILES_WHEEL_FILE_COUNT: usize = 10_000;
@@ -425,6 +430,62 @@ fn resolve_warm_jupyter_universal(c: &mut Criterion<WallTime>) {
     c.bench_function("resolve_warm_jupyter_universal", |b| b.iter(&run));
 }
 
+fn resolve_warm_jupyter_incremental(c: &mut Criterion<WallTime>) {
+    let requirement = |value: &str| {
+        Requirement::from(uv_pep508::Requirement::from_str(value).expect("valid requirement"))
+    };
+
+    // Removing the direct core pin lets a fresh solve select 5.7.2, while a
+    // compatible lock preference should keep 5.7.1 across the Jupyter upgrade.
+    let seed = Manifest::simple(vec![
+        requirement("jupyter==1.0.0"),
+        requirement("jupyter-core==5.7.1"),
+    ]);
+    let root = env::current_dir().expect("benchmark working directory");
+    // Universal locking must allow Windows-only wheels such as pywin32.
+    let resolve_seed = setup_resolution(seed, true, None);
+    let lock = Lock::from_resolution(
+        &resolve_seed(),
+        ResolverManifest::default(),
+        &root,
+        Vec::new(),
+        &IndexLocations::default(),
+        false,
+    )
+    .expect("create the initial Jupyter lock");
+    drop(resolve_seed);
+    let locked = read_lock_requirements(&lock, &root, &Upgrade::default())
+        .expect("read Jupyter lock preferences");
+
+    let manifest = Manifest::new(
+        vec![requirement("jupyter==1.1.1")],
+        Constraints::default(),
+        DependencyModifiers::default(),
+        Preferences::from_iter(locked.preferences, &ResolverEnvironment::universal(vec![])),
+        None,
+        None,
+        Exclusions::default(),
+        Vec::new(),
+    );
+    let run = setup_resolution(manifest, true, None);
+    let output = run();
+    for (name, version) in [
+        ("jupyter", Version::new([1, 1, 1])),
+        ("jupyter-core", Version::new([5, 7, 1])),
+    ] {
+        assert!(
+            output
+                .base_dists()
+                .any(|(_, dist)| dist.name.as_str() == name && dist.version == version),
+            "expected {name}=={version} after incremental resolution"
+        );
+    }
+    drop(output);
+    c.bench_function("resolve_warm_jupyter_incremental", |b| {
+        b.iter(|| drop(run()));
+    });
+}
+
 fn resolve_warm_airflow(c: &mut Criterion<WallTime>) {
     let manifest = Manifest::simple(vec![
         Requirement::from(uv_pep508::Requirement::from_str("apache-airflow[all]==2.9.3").unwrap()),
@@ -468,11 +529,21 @@ criterion_group! {
         install_wheel_many_files,
         resolve_warm_jupyter,
         resolve_warm_jupyter_universal,
+        resolve_warm_jupyter_incremental,
         resolve_warm_airflow
 }
 criterion_main!(uv);
 
 fn setup(manifest: Manifest, universal: bool) -> impl Fn() {
+    let run = setup_resolution(manifest, universal, Some(&resolver::TAGS));
+    move || drop(run())
+}
+
+fn setup_resolution(
+    manifest: Manifest,
+    universal: bool,
+    tags: Option<&'static Tags>,
+) -> impl Fn() -> ResolverOutput {
     let runtime = tokio::runtime::Builder::new_current_thread()
         // CodSpeed limits the total number of threads to 500
         .max_blocking_threads(256)
@@ -502,6 +573,7 @@ fn setup(manifest: Manifest, universal: bool) -> impl Fn() {
                 black_box(&client),
                 &interpreter,
                 universal,
+                tags,
             ))
             .unwrap();
     }
@@ -522,8 +594,9 @@ fn setup(manifest: Manifest, universal: bool) -> impl Fn() {
                 black_box(&client),
                 &interpreter,
                 universal,
+                tags,
             ))
-            .unwrap();
+            .expect("resolve cached requirements")
     }
 }
 
@@ -580,7 +653,7 @@ mod resolver {
         Arch::Aarch64,
     );
 
-    static TAGS: LazyLock<Tags> = LazyLock::new(|| {
+    pub(super) static TAGS: LazyLock<Tags> = LazyLock::new(|| {
         Tags::from_env(
             PLATFORM.clone(),
             (3, 11),
@@ -597,6 +670,7 @@ mod resolver {
         client: &RegistryClient,
         interpreter: &Interpreter,
         universal: bool,
+        tags: Option<&Tags>,
     ) -> Result<ResolverOutput> {
         let build_isolation = BuildIsolation::default();
         let extra_build_requires = ExtraBuildRequires::default();
@@ -676,7 +750,7 @@ mod resolver {
             markers,
             interpreter.markers(),
             conflicts,
-            Some(&TAGS),
+            tags,
             &flat_index,
             &index,
             &hashes,
