@@ -565,13 +565,19 @@ impl<'a> BaseClientBuilder<'a> {
         };
 
         // Wrap in any relevant middleware and handle connectivity.
+        let secure_client = self.apply_middleware(raw_client.clone());
         let client = RedirectClientWithMiddleware {
-            client: self.apply_middleware(raw_client.clone()),
+            client: secure_client.clone(),
+            tls_redirect_policy: None,
             redirect_policy: self.redirect_policy,
             cross_origin_credentials_policy: self.cross_origin_credential_policy,
         };
         let dangerous_client = RedirectClientWithMiddleware {
             client: self.apply_middleware(raw_dangerous_client.clone()),
+            tls_redirect_policy: Some(TlsRedirectPolicy {
+                secure_client,
+                allow_insecure_host: self.allow_insecure_host.clone(),
+            }),
             redirect_policy: self.redirect_policy,
             cross_origin_credentials_policy: self.cross_origin_credential_policy,
         };
@@ -596,13 +602,19 @@ impl<'a> BaseClientBuilder<'a> {
     /// Share the underlying client between two different middleware configurations.
     pub(crate) fn wrap_existing(&self, existing: &BaseClient) -> BaseClient {
         // Wrap in any relevant middleware and handle connectivity.
+        let secure_client = self.apply_middleware(existing.raw_client.clone());
         let client = RedirectClientWithMiddleware {
-            client: self.apply_middleware(existing.raw_client.clone()),
+            client: secure_client.clone(),
+            tls_redirect_policy: None,
             redirect_policy: self.redirect_policy,
             cross_origin_credentials_policy: self.cross_origin_credential_policy,
         };
         let dangerous_client = RedirectClientWithMiddleware {
             client: self.apply_middleware(existing.raw_dangerous_client.clone()),
+            tls_redirect_policy: Some(TlsRedirectPolicy {
+                secure_client,
+                allow_insecure_host: self.allow_insecure_host.clone(),
+            }),
             redirect_policy: self.redirect_policy,
             cross_origin_credentials_policy: self.cross_origin_credential_policy,
         };
@@ -679,6 +691,30 @@ impl<'a> BaseClientBuilder<'a> {
         security: Security,
         redirect_policy: RedirectPolicy,
     ) -> Result<Client, ClientBuildError> {
+        let reqwest_redirect_policy = match (security, redirect_policy) {
+            (Security::Insecure, RedirectPolicy::BypassMiddleware) => {
+                let allow_insecure_host = self.allow_insecure_host.clone();
+                reqwest::redirect::Policy::custom(move |attempt| {
+                    if attempt.previous().len() >= DEFAULT_MAX_REDIRECTS as usize {
+                        attempt.error("too many redirects")
+                    } else if attempt.url().scheme() == "http"
+                        || allow_insecure_host
+                            .iter()
+                            .any(|host| host.matches(SafeUrl::ref_cast(attempt.url())))
+                    {
+                        attempt.follow()
+                    } else {
+                        let message = format!(
+                            "Refusing to follow redirect from an insecure host to `{}` without TLS verification",
+                            SafeUrl::ref_cast(attempt.url())
+                        );
+                        attempt.error(message)
+                    }
+                })
+            }
+            _ => redirect_policy.reqwest_policy(),
+        };
+
         // Configure the builder.
         let client_builder = ClientBuilder::new()
             .http1_title_case_headers()
@@ -686,7 +722,7 @@ impl<'a> BaseClientBuilder<'a> {
             .pool_max_idle_per_host(20)
             .read_timeout(read_timeout)
             .connect_timeout(connect_timeout)
-            .redirect(redirect_policy.reqwest_policy());
+            .redirect(reqwest_redirect_policy);
 
         let client_builder = if self.preview.is_enabled(PreviewFeature::Http2KeepAlive) {
             client_builder
@@ -991,12 +1027,8 @@ impl Middleware for PerHostClient {
         extensions: &mut Extensions,
         _next: Next<'_>,
     ) -> reqwest_middleware::Result<Response> {
-        // TODO(konsti): There's still a gap here: If you use `--allow-insecure-host` with a
-        // sigstore domain, and then sigstore redirects you to another domain, we'll also not
-        // validate the cert for that domain. That does however require an unlikely event
-        // sequence, namely using `--allow-insecure-host` with a sigstore domain, sigstore doing
-        // a redirect and then only the second connection being attacked, while the first
-        // `--allow-insecure-host` was fine.
+        // Redirects out of `allow_insecure_host` are refused by `raw_dangerous_client`'s custom
+        // redirect policy so TLS validation is not bypassed on cross-host redirects.
         self.0
             .for_host(SafeUrl::ref_cast(request.url()))
             .raw_client()
@@ -1005,10 +1037,30 @@ impl Middleware for PerHostClient {
     }
 }
 
+/// TLS verification fallback applied when a request starts on `dangerous_client`.
+#[derive(Debug, Clone)]
+struct TlsRedirectPolicy {
+    /// Client that enforces TLS certificate validation for non-allowlisted redirect targets.
+    secure_client: ClientWithMiddleware,
+    /// Hosts explicitly allowed to bypass TLS certificate validation.
+    allow_insecure_host: Vec<TrustedHost>,
+}
+
+impl TlsRedirectPolicy {
+    fn is_insecure_allowed(&self, url: &SafeUrl) -> bool {
+        self.allow_insecure_host
+            .iter()
+            .any(|allow_insecure_host| allow_insecure_host.matches(url))
+    }
+}
+
 /// Wrapper around [`ClientWithMiddleware`] that manages redirects.
 #[derive(Debug, Clone)]
 pub struct RedirectClientWithMiddleware {
     client: ClientWithMiddleware,
+    /// When `client` skips TLS verification (`--allow-insecure-host`), redirects to hosts outside
+    /// `allow_insecure_host` switch back to `secure_client` so TLS validation is enforced.
+    tls_redirect_policy: Option<TlsRedirectPolicy>,
     redirect_policy: RedirectPolicy,
     /// Whether credentials should be preserved during cross-origin redirects.
     ///
@@ -1034,12 +1086,31 @@ impl RedirectClientWithMiddleware {
         RequestBuilder::new(self.client.head(url.into_unsafe_url()), self)
     }
 
+    /// Select the client for `url`, falling back to the TLS-verifying client if `url` is not
+    /// matched by `allow_insecure_host`.
+    fn client_for_url(&self, url: &SafeUrl) -> &ClientWithMiddleware {
+        if let Some(policy) = &self.tls_redirect_policy {
+            if !policy.is_insecure_allowed(url) {
+                return &policy.secure_client;
+            }
+        }
+        &self.client
+    }
+
     /// Executes a request, applying the redirect policy.
     async fn execute(&self, req: Request) -> reqwest_middleware::Result<Response> {
         match self.redirect_policy {
-            RedirectPolicy::BypassMiddleware => self.client.execute(req).await,
+            RedirectPolicy::BypassMiddleware => {
+                self.client_for_url(SafeUrl::ref_cast(req.url()))
+                    .execute(req)
+                    .await
+            }
             RedirectPolicy::RetriggerMiddleware => self.execute_with_redirect_handling(req).await,
-            RedirectPolicy::NoRedirect => self.client.execute(req).await,
+            RedirectPolicy::NoRedirect => {
+                self.client_for_url(SafeUrl::ref_cast(req.url()))
+                    .execute(req)
+                    .await
+            }
         }
     }
 
@@ -1061,8 +1132,8 @@ impl RedirectClientWithMiddleware {
         let max_redirects = DEFAULT_MAX_REDIRECTS;
 
         loop {
-            let result = self
-                .client
+            let client = self.client_for_url(SafeUrl::ref_cast(request.url()));
+            let result = client
                 .execute(request.try_clone().expect("HTTP request must be cloneable"))
                 .await;
             let Ok(response) = result else {

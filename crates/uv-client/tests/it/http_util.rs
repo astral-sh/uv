@@ -6,9 +6,9 @@ use anyhow::{Context, Result};
 use futures::future;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
-use hyper::header::USER_AGENT;
+use hyper::header::{LOCATION, USER_AGENT};
 use hyper::service::service_fn;
-use hyper::{Request, Response};
+use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder;
 use rcgen::{
@@ -184,6 +184,8 @@ pub(crate) struct TestServerBuilder<'a> {
     server_cert: Option<&'a SelfSigned>,
     // Enable mTLS Verification
     mutual_tls: bool,
+    // Optional HTTP 302 redirect target
+    redirect_location: Option<String>,
 }
 
 impl<'a> TestServerBuilder<'a> {
@@ -192,12 +194,19 @@ impl<'a> TestServerBuilder<'a> {
             server_cert: None,
             ca_cert: None,
             mutual_tls: false,
+            redirect_location: None,
         }
     }
 
     /// Provide the server certificate. This will enable TLS (HTTPS).
     fn with_server_cert(mut self, server_cert: &'a SelfSigned) -> Self {
         self.server_cert = Some(server_cert);
+        self
+    }
+
+    /// Respond with a `302 Found` redirect to `location`.
+    fn with_redirect(mut self, location: String) -> Self {
+        self.redirect_location = Some(location);
         self
     }
 
@@ -268,7 +277,17 @@ impl<'a> TestServerBuilder<'a> {
         };
 
         // Setup Response Handler
-        let svc_fn = |req: Request<Incoming>| {
+        let redirect_location = self.redirect_location;
+        let svc_fn = move |req: Request<Incoming>| {
+            if let Some(location) = &redirect_location {
+                let response = Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(LOCATION, location.as_str())
+                    .body(Full::new(Bytes::new()).map_err(|_| unreachable!()).boxed())
+                    .expect("valid redirect response");
+                return future::ok::<_, hyper::Error>(response);
+            }
+
             // Get User Agent Header and send it back in the response
             let user_agent = req
                 .headers()
@@ -287,7 +306,7 @@ impl<'a> TestServerBuilder<'a> {
 
         // Spawn the server loop in a background task
         let server_task = tokio::spawn(async move {
-            let svc = service_fn(move |req: Request<Incoming>| svc_fn(req));
+            let svc = service_fn(svc_fn);
 
             let (tcp_stream, _remote_addr) = listener
                 .accept()
@@ -338,6 +357,18 @@ pub(crate) async fn start_https_user_agent_server(
 ) -> Result<(JoinHandle<Result<()>>, SocketAddr)> {
     TestServerBuilder::new()
         .with_server_cert(server_cert)
+        .start()
+        .await
+}
+
+/// Single Request HTTPS server that responds with a `302 Found` redirect.
+pub(crate) async fn start_https_redirect_server(
+    server_cert: &SelfSigned,
+    location: String,
+) -> Result<(JoinHandle<Result<()>>, SocketAddr)> {
+    TestServerBuilder::new()
+        .with_server_cert(server_cert)
+        .with_redirect(location)
         .start()
         .await
 }

@@ -15,7 +15,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use uv_cache::Cache;
-use uv_client::{BaseClientBuilder, Certificates, RegistryClientBuilder, TlsCaStores};
+use uv_client::{
+    BaseClientBuilder, Certificates, RedirectPolicy, RegistryClientBuilder, TlsCaStores,
+};
 #[cfg(target_os = "linux")]
 use uv_client::{Connectivity, NoSystemCertificates};
 use uv_distribution_types::IndexUrl;
@@ -26,7 +28,7 @@ use uv_static::EnvVars;
 use crate::http_util::{
     SelfSigned, generate_expired_self_signed_certs_with_ca, generate_self_signed_certs_with_ca,
     generate_self_signed_certs_with_ca_custom_extensions, start_https_mtls_user_agent_server,
-    start_https_user_agent_server, test_cert_dir,
+    start_https_redirect_server, start_https_user_agent_server, test_cert_dir,
 };
 
 /// A self-signed CA together with a server certificate and a client certificate
@@ -549,6 +551,155 @@ async fn test_insecure_host_is_scoped_to_each_request() -> Result<()> {
     let response = client.get(format!("https://{signer}")).send().await;
     assert_fatal_reqwest_error(&response);
     let _ = signer_task.await;
+    Ok(())
+}
+
+/// Redirecting from an `--allow-insecure-host` host to a non-allowlisted host under
+/// `RedirectPolicy::RetriggerMiddleware` must re-enable TLS verification and reject untrusted certs.
+#[tokio::test]
+async fn test_insecure_host_redirect_retrigger_rejects_untrusted_target() -> Result<()> {
+    let cert = TestCertificate::new()?;
+    let (target_task, target) = start_https_user_agent_server(&cert.server).await?;
+    let (source_task, source) =
+        start_https_redirect_server(&cert.server, format!("https://{target}/pkg")).await?;
+
+    let client = BaseClientBuilder::default()
+        .redirect(RedirectPolicy::RetriggerMiddleware)
+        .allow_insecure_host(vec![source.to_string().parse()?])
+        .build()?;
+
+    let source_url = SafeUrl::parse(&format!("https://{source}"))?;
+    let response = client.for_host(&source_url).get(source_url).send().await;
+    assert_fatal_reqwest_error(&response);
+    source_task.await??;
+    target_task.abort();
+    Ok(())
+}
+
+/// Redirecting from an `--allow-insecure-host` host to a non-allowlisted host with a valid
+/// certificate under `RedirectPolicy::RetriggerMiddleware` must succeed with TLS verification.
+#[tokio::test]
+async fn test_insecure_host_redirect_retrigger_allows_trusted_target() -> Result<()> {
+    let untrusted_cert = TestCertificate::new()?;
+    let trusted_cert = TestCertificate::new()?;
+    let (target_task, target) = start_https_user_agent_server(&trusted_cert.server).await?;
+    let (source_task, source) =
+        start_https_redirect_server(&untrusted_cert.server, format!("https://{target}/pkg"))
+            .await?;
+
+    let client = BaseClientBuilder::default()
+        .redirect(RedirectPolicy::RetriggerMiddleware)
+        .custom_certificates(Certificates::from_file(&trusted_cert.trust_path)?)
+        .allow_insecure_host(vec![source.to_string().parse()?])
+        .build()?;
+
+    let source_url = SafeUrl::parse(&format!("https://{source}"))?;
+    client
+        .for_host(&source_url)
+        .get(source_url)
+        .send()
+        .await?
+        .error_for_status()?;
+    source_task.await??;
+    target_task.await??;
+    Ok(())
+}
+
+/// Redirecting between two hosts that are both in `--allow-insecure-host` succeeds under
+/// `RedirectPolicy::RetriggerMiddleware`.
+#[tokio::test]
+async fn test_insecure_host_redirect_retrigger_allows_allowlisted_target() -> Result<()> {
+    let cert = TestCertificate::new()?;
+    let (target_task, target) = start_https_user_agent_server(&cert.server).await?;
+    let (source_task, source) =
+        start_https_redirect_server(&cert.server, format!("https://{target}/pkg")).await?;
+
+    let client = BaseClientBuilder::default()
+        .redirect(RedirectPolicy::RetriggerMiddleware)
+        .allow_insecure_host(vec![
+            source.to_string().parse()?,
+            target.to_string().parse()?,
+        ])
+        .build()?;
+
+    let source_url = SafeUrl::parse(&format!("https://{source}"))?;
+    client
+        .for_host(&source_url)
+        .get(source_url)
+        .send()
+        .await?
+        .error_for_status()?;
+    source_task.await??;
+    target_task.await??;
+    Ok(())
+}
+
+/// Redirecting from an `--allow-insecure-host` host to a non-allowlisted HTTPS host under
+/// `RedirectPolicy::BypassMiddleware` (including `for_all_hosts`) must be refused rather than
+/// bypassing TLS verification for the target host.
+#[tokio::test]
+async fn test_insecure_host_redirect_bypass_middleware_blocks_non_allowlisted_target() -> Result<()>
+{
+    let cert = TestCertificate::new()?;
+    let (target_task, target) = start_https_user_agent_server(&cert.server).await?;
+    let (source_task_1, source_1) =
+        start_https_redirect_server(&cert.server, format!("https://{target}/pkg")).await?;
+    let (source_task_2, source_2) =
+        start_https_redirect_server(&cert.server, format!("https://{target}/pkg")).await?;
+
+    let base_client = BaseClientBuilder::default()
+        .allow_insecure_host(vec![
+            source_1.to_string().parse()?,
+            source_2.to_string().parse()?,
+        ])
+        .build()?;
+
+    let source_url_1 = SafeUrl::parse(&format!("https://{source_1}"))?;
+    let response_1 = base_client
+        .for_host(&source_url_1)
+        .get(source_url_1)
+        .send()
+        .await;
+    assert_fatal_reqwest_error(&response_1);
+    source_task_1.await??;
+
+    let response_2 = base_client
+        .for_all_hosts()
+        .get(format!("https://{source_2}"))
+        .send()
+        .await;
+    assert_fatal_reqwest_error(&response_2);
+    source_task_2.await??;
+
+    target_task.abort();
+    Ok(())
+}
+
+/// Redirecting between two hosts that are both in `--allow-insecure-host` succeeds under
+/// `RedirectPolicy::BypassMiddleware`.
+#[tokio::test]
+async fn test_insecure_host_redirect_bypass_middleware_allows_allowlisted_target() -> Result<()> {
+    let cert = TestCertificate::new()?;
+    let (target_task, target) = start_https_user_agent_server(&cert.server).await?;
+    let (source_task, source) =
+        start_https_redirect_server(&cert.server, format!("https://{target}/pkg")).await?;
+
+    let client = BaseClientBuilder::default()
+        .allow_insecure_host(vec![
+            source.to_string().parse()?,
+            target.to_string().parse()?,
+        ])
+        .build()?;
+
+    let source_url = SafeUrl::parse(&format!("https://{source}"))?;
+    client
+        .for_host(&source_url)
+        .get(source_url)
+        .send()
+        .await?
+        .error_for_status()?;
+    source_task.await??;
+    target_task.await??;
     Ok(())
 }
 
