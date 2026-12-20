@@ -329,6 +329,34 @@ impl UniversalMarker {
         self.pep508 = self.marker.without_extras();
     }
 
+    /// Construct a [`UniversalMarker`] from a raw PEP 508 marker evaluated in the context of
+    /// `package`.
+    ///
+    /// When `package` is `Some`, any unencoded `extra` expressions in `marker` are encoded as
+    /// package-scoped conflict expressions so disjointness checks account for conflicting extras.
+    /// When `package` is `None`, any unencoded `extra` expressions are discarded because they
+    /// cannot be bound to a package conflict item.
+    pub fn from_package_marker(package: Option<&PackageName>, marker: MarkerTree) -> Self {
+        let marker = marker.resolve_variants_off();
+        let Some(package) = package else {
+            return Self::new(marker.without_extras(), ConflictMarker::TRUE);
+        };
+
+        let mut encoded = Vec::new();
+        marker.visit_extras(|_, extra| {
+            let expr = MarkerExpression::Extra {
+                operator: uv_pep508::ExtraOperator::Equal,
+                name: uv_pep508::MarkerValueExtra::Extra(encode_package_extra(package, extra)),
+            };
+            encoded.push((extra.clone(), MarkerTree::expression(expr)));
+        });
+        if encoded.is_empty() {
+            return Self::new(marker, ConflictMarker::TRUE);
+        }
+
+        Self::from_combined(marker.resolve_extras(encoded))
+    }
+
     /// Returns true if this universal marker will always evaluate to `true`.
     pub fn is_true(self) -> bool {
         self.marker.is_true()

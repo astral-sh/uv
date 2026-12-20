@@ -6,6 +6,7 @@ use either::Either;
 use uv_configuration::{Constraints, DependencyModifierScope, DependencyModifiers};
 use uv_distribution_types::{Requirement, RequirementSource, ResolutionRecorder};
 use uv_normalize::PackageName;
+use uv_pep508::RequirementOrigin;
 use uv_types::RequestedRequirements;
 
 use crate::preferences::Preferences;
@@ -52,6 +53,17 @@ pub struct Manifest {
     /// determinations around "allowed" versions (for example, "allowed" URLs or "allowed"
     /// pre-release versions).
     pub(super) lookaheads: Vec<RequestedRequirements>,
+}
+
+pub(crate) fn requirement_owner(requirement: &Requirement) -> Option<&PackageName> {
+    requirement.origin.as_ref().and_then(|origin| match origin {
+        RequirementOrigin::Project(_, package) | RequirementOrigin::Group(_, Some(package), _) => {
+            Some(package)
+        }
+        RequirementOrigin::File(_)
+        | RequirementOrigin::Group(_, None, _)
+        | RequirementOrigin::Workspace => None,
+    })
 }
 
 impl Manifest {
@@ -152,14 +164,28 @@ impl Manifest {
         env: &'a ResolverEnvironment,
         mode: DependencyMode,
     ) -> impl Iterator<Item = Cow<'a, Requirement>> + 'a {
-        self.requirements(env, mode).chain(
-            self.modifiers
-                .scoped_overrides()
-                .map(Cow::Borrowed)
-                .filter(move |requirement| {
-                    requirement.evaluate_markers(env.marker_environment(), &[])
-                }),
-        )
+        self.candidate_selection_requirements_with_owner(env, mode)
+            .map(|(_, requirement)| requirement)
+    }
+
+    /// Return all requirements that affect manifest-wide candidate selection policy, paired with
+    /// the owning package when the requirement originates from a package manifest (such as a
+    /// lookahead for `[project.optional-dependencies]`).
+    pub(crate) fn candidate_selection_requirements_with_owner<'a>(
+        &'a self,
+        env: &'a ResolverEnvironment,
+        mode: DependencyMode,
+    ) -> impl Iterator<Item = (Option<&'a PackageName>, Cow<'a, Requirement>)> + 'a {
+        self.requirements_no_overrides_with_owner(env, mode)
+            .chain(self.overrides(env).map(|requirement| (None, requirement)))
+            .chain(
+                self.modifiers
+                    .scoped_overrides()
+                    .filter(move |requirement| {
+                        requirement.evaluate_markers(env.marker_environment(), &[])
+                    })
+                    .map(|requirement| (None, Cow::Borrowed(requirement))),
+            )
     }
 
     /// Like [`Self::requirements`], but without the overrides.
@@ -168,31 +194,40 @@ impl Manifest {
         env: &'a ResolverEnvironment,
         mode: DependencyMode,
     ) -> impl Iterator<Item = Cow<'a, Requirement>> + 'a {
+        self.requirements_no_overrides_with_owner(env, mode)
+            .map(|(_, requirement)| requirement)
+    }
+
+    fn requirements_no_overrides_with_owner<'a>(
+        &'a self,
+        env: &'a ResolverEnvironment,
+        mode: DependencyMode,
+    ) -> impl Iterator<Item = (Option<&'a PackageName>, Cow<'a, Requirement>)> + 'a {
         match mode {
             // Include all direct and transitive requirements, with constraints and overrides applied.
             DependencyMode::Transitive => Either::Left(
                 self.lookaheads
                     .iter()
                     .flat_map(move |lookahead| {
+                        let owner = lookahead.package();
                         self.modifiers
                             .apply(
-                                DependencyModifierScope::Package(
-                                    lookahead.package(),
-                                    lookahead.version(),
-                                ),
+                                DependencyModifierScope::Package(owner, lookahead.version()),
                                 lookahead.requirements(),
                             )
                             .filter(move |requirement| {
                                 requirement
                                     .evaluate_markers(env.marker_environment(), lookahead.extras())
                             })
+                            .map(move |requirement| (Some(owner), requirement))
                     })
                     .chain(
                         self.modifiers
                             .apply(DependencyModifierScope::Global, &self.requirements)
                             .filter(move |requirement| {
                                 requirement.evaluate_markers(env.marker_environment(), &[])
-                            }),
+                            })
+                            .map(|requirement| (None, requirement)),
                     )
                     .chain(
                         self.constraints
@@ -201,7 +236,7 @@ impl Manifest {
                             .filter(move |requirement| {
                                 requirement.evaluate_markers(env.marker_environment(), &[])
                             })
-                            .map(Cow::Borrowed),
+                            .map(|requirement| (None, Cow::Borrowed(requirement))),
                     ),
             ),
             // Include direct requirements, with constraints and overrides applied.
@@ -212,7 +247,8 @@ impl Manifest {
                     .filter(|requirement| !self.modifiers.is_excluded(&requirement.name))
                     .filter(move |requirement| {
                         requirement.evaluate_markers(env.marker_environment(), &[])
-                    }),
+                    })
+                    .map(|requirement| (None, requirement)),
             ),
         }
     }

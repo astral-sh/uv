@@ -52549,3 +52549,201 @@ fn lock_resolution_inputs_package_prerelease_constraint() -> Result<()> {
 
     Ok(())
 }
+
+/// An exact pin to a yanked version under one marker does not allow selecting that yanked version
+/// in another marker fork that only specifies an unpinned range.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_inactive_yanked_pin_does_not_leak_across_markers() -> Result<()> {
+    let server = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.pkg-c.versions."1.0.0"]
+        sdist = false
+
+        [packages.pkg-c.versions."2.0.0"]
+        sdist = false
+        yanked = true
+    "#})?;
+    let context = uv_test::test_context!("3.12").with_filters(
+        server
+            .files()
+            .map(|(filename, hash)| (hash.to_owned(), format!("[SHA256:{filename}]"))),
+    );
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "app"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = [
+            "pkg-c>=1.0.0; sys_platform == 'darwin'",
+            "pkg-c==2.0.0; sys_platform == 'win32'",
+        ]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--index-url")
+        .arg(server.index_url()), @r#"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    warning: `pkg-c==2.0.0` is yanked
+    "#);
+
+    let lock = context.read("uv.lock");
+    insta::with_settings!({ filters => context.filters() }, {
+        assert_snapshot!(lock, @r#"
+        version = 1
+        revision = 5
+        requires-python = ">=3.12"
+        resolution-markers = [
+            "sys_platform == 'win32'",
+            "sys_platform == 'darwin'",
+            "sys_platform != 'darwin' and sys_platform != 'win32'",
+        ]
+
+        [options]
+        exclude-newer = "2024-03-25T00:00:00Z"
+
+        [[package]]
+        name = "app"
+        version = "0.1.0"
+        source = { virtual = "." }
+        dependencies = [
+            { name = "pkg-c", version = "1.0.0", source = { registry = "http://[LOCALHOST]/simple/" }, marker = "sys_platform == 'darwin'" },
+            { name = "pkg-c", version = "2.0.0", source = { registry = "http://[LOCALHOST]/simple/" }, marker = "sys_platform == 'win32'" },
+        ]
+
+        [package.metadata]
+        requires-dist = [
+            { name = "pkg-c", marker = "sys_platform == 'darwin'", specifier = ">=1.0.0" },
+            { name = "pkg-c", marker = "sys_platform == 'win32'", specifier = "==2.0.0" },
+        ]
+
+        [[package]]
+        name = "pkg-c"
+        version = "1.0.0"
+        source = { registry = "http://[LOCALHOST]/simple/" }
+        resolution-markers = [
+            "sys_platform == 'darwin'",
+        ]
+        wheels = [
+            { url = "http://[LOCALHOST]/files/pkg_c-1.0.0-py3-none-any.whl", hash = "sha256:[SHA256:pkg_c-1.0.0-py3-none-any.whl]", upload-time = "2024-03-24T00:00:00Z" },
+        ]
+
+        [[package]]
+        name = "pkg-c"
+        version = "2.0.0"
+        source = { registry = "http://[LOCALHOST]/simple/" }
+        resolution-markers = [
+            "sys_platform == 'win32'",
+        ]
+        wheels = [
+            { url = "http://[LOCALHOST]/files/pkg_c-2.0.0-py3-none-any.whl", hash = "sha256:[SHA256:pkg_c-2.0.0-py3-none-any.whl]", upload-time = "2024-03-24T00:00:00Z" },
+        ]
+        "#);
+    });
+
+    Ok(())
+}
+
+/// An exact pin to a yanked version under a conflicting extra does not allow selecting that yanked
+/// version outside that extra.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_inactive_yanked_pin_does_not_leak_across_conflicting_extra() -> Result<()> {
+    let server = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.pkg-c.versions."1.0.0"]
+        sdist = false
+
+        [packages.pkg-c.versions."2.0.0"]
+        sdist = false
+        yanked = true
+    "#})?;
+    let context = uv_test::test_context!("3.12").with_filters(
+        server
+            .files()
+            .map(|(filename, hash)| (hash.to_owned(), format!("[SHA256:{filename}]"))),
+    );
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "app"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = []
+
+        [project.optional-dependencies]
+        extra-a = ["pkg-c>=1.0.0"]
+        extra-b = ["pkg-c==2.0.0"]
+
+        [tool.uv]
+        conflicts = [[{ extra = "extra-a" }, { extra = "extra-b" }]]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--index-url")
+        .arg(server.index_url()), @r#"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    warning: `pkg-c==2.0.0` is yanked
+    "#);
+
+    let lock = context.read("uv.lock");
+    insta::with_settings!({ filters => context.filters() }, {
+        assert_snapshot!(lock, @r#"
+        version = 1
+        revision = 5
+        requires-python = ">=3.12"
+        conflicts = [[
+            { package = "app", extra = "extra-a" },
+            { package = "app", extra = "extra-b" },
+        ]]
+
+        [options]
+        exclude-newer = "2024-03-25T00:00:00Z"
+
+        [[package]]
+        name = "app"
+        version = "0.1.0"
+        source = { virtual = "." }
+
+        [package.optional-dependencies]
+        extra-a = [
+            { name = "pkg-c", version = "1.0.0", source = { registry = "http://[LOCALHOST]/simple/" } },
+        ]
+        extra-b = [
+            { name = "pkg-c", version = "2.0.0", source = { registry = "http://[LOCALHOST]/simple/" } },
+        ]
+
+        [package.metadata]
+        requires-dist = [
+            { name = "pkg-c", marker = "extra == 'extra-a'", specifier = ">=1.0.0" },
+            { name = "pkg-c", marker = "extra == 'extra-b'", specifier = "==2.0.0" },
+        ]
+        provides-extras = ["extra-a", "extra-b"]
+
+        [[package]]
+        name = "pkg-c"
+        version = "1.0.0"
+        source = { registry = "http://[LOCALHOST]/simple/" }
+        wheels = [
+            { url = "http://[LOCALHOST]/files/pkg_c-1.0.0-py3-none-any.whl", hash = "sha256:[SHA256:pkg_c-1.0.0-py3-none-any.whl]", upload-time = "2024-03-24T00:00:00Z" },
+        ]
+
+        [[package]]
+        name = "pkg-c"
+        version = "2.0.0"
+        source = { registry = "http://[LOCALHOST]/simple/" }
+        wheels = [
+            { url = "http://[LOCALHOST]/files/pkg_c-2.0.0-py3-none-any.whl", hash = "sha256:[SHA256:pkg_c-2.0.0-py3-none-any.whl]", upload-time = "2024-03-24T00:00:00Z" },
+        ]
+        "#);
+    });
+
+    Ok(())
+}
