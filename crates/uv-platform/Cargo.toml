@@ -17,6 +17,7 @@ workspace = true
 
 [dependencies]
 uv-static = { workspace = true }
+uv-fs = { workspace = true }
 uv-platform-tags = { workspace = true }
 
 fs-err = { workspace = true }

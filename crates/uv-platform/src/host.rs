@@ -96,17 +96,6 @@ impl fmt::Display for OsRelease {
     }
 }
 
-/// Returns whether the current process is running under WSL1.
-///
-/// WSL1 reports a kernel release like `4.4.0-20348-Microsoft`, while WSL2 reports
-/// a release like `6.18.58.1-microsoft-standard-WSL2`.
-pub fn is_wsl1() -> bool {
-    cfg_select! {
-        target_os = "linux" => rustix::system::uname().release().to_bytes().ends_with(b"-Microsoft"),
-        _ => false,
-    }
-}
-
 /// A distribution identifier from the `ID` field in `os-release`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinuxDistributionId {

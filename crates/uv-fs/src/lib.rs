@@ -706,7 +706,10 @@ pub async fn rename_with_retry(
         // See <https://github.com/microsoft/WSL/issues/1420#issuecomment-264733385>.
         if let Err(err) = &result
             && err.kind() == io::ErrorKind::PermissionDenied
-            && uv_platform::is_wsl1()
+            && rustix::system::uname()
+                .release()
+                .to_bytes()
+                .ends_with(b"-Microsoft")
         {
             return fs_err::tokio::rename(&from, &to).await;
         }
