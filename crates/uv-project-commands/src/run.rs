@@ -70,7 +70,7 @@ use uv_settings::{
     FrozenSource, LockCheck, MalwareCheckSettings, PythonInstallMirrors, ResolverInstallerSettings,
     ResolverSettings,
 };
-use uv_shell::WindowsRunnable;
+use uv_shell::{MissingInterpreterError, WindowsRunnable, missing_spawn_interpreter};
 use uv_static::EnvVars;
 use uv_types::SourceTreeEditablePolicy;
 use uv_virtualenv::UpgradePolicy;
@@ -1202,7 +1202,7 @@ pub async fn run(
                     .flat_map(std::env::split_paths),
             ),
     )?;
-    process.env(EnvVars::PATH, new_path);
+    process.env(EnvVars::PATH, &new_path);
 
     // Increment recursion depth counter.
     process.env(
@@ -1228,9 +1228,28 @@ pub async fn run(
     // Spawn and wait for completion
     // Standard input, output, and error streams are all inherited
     // TODO(zanieb): Throw a nicer error message if the command is not found
-    let handle = process
-        .spawn()
-        .with_context(|| format!("Failed to spawn: {}", command.display_executable()))?;
+    let executable_display = command.display_executable();
+    let handle = match process.spawn() {
+        Ok(handle) => Ok(handle),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // The command may exist on the `PATH` while the interpreter its
+            // entry point refers to no longer does, which surfaces as the same
+            // `NotFound` error.
+            if let Some(missing) = missing_spawn_interpreter(
+                std::ffi::OsStr::new(executable_display.as_ref()),
+                std::env::split_paths(&new_path),
+            ) {
+                return Err(anyhow::Error::new(MissingInterpreterError::new(
+                    executable_display.clone(),
+                    missing,
+                    err,
+                )));
+            }
+            Err(err)
+        }
+        Err(err) => Err(err),
+    }
+    .with_context(|| format!("Failed to spawn: {executable_display}"))?;
 
     run_to_completion(handle).await
 }

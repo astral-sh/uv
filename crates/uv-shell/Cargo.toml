@@ -16,11 +16,13 @@ doctest = false
 workspace = true
 
 [dependencies]
+uv-errors = { workspace = true }
 uv-fs = { workspace = true }
 uv-static = { workspace = true }
 
 fs-err = { workspace = true }
 same-file = { workspace = true }
+thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
