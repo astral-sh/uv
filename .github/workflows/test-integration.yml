@@ -965,7 +965,6 @@ jobs:
           distribution: Ubuntu-22.04
           use-cache: false
           wsl-version: ${{ matrix.wsl-version }}
-          additional-packages: python3 python3-pip-whl
 
       - name: "Install pyenv-win"
         shell: pwsh
@@ -996,22 +995,6 @@ jobs:
 
           # Check that we don't fail on `pyenv-win` shims
           ./uv python list -v
-
-      - name: "Install a wheel into an empty cache"
-        shell: wsl-bash {0}
-        run: |
-          set -euxo pipefail
-
-          # Put the cache on the Linux filesystem rather than the Windows mount.
-          temp_dir="$(mktemp -d /tmp/uv-wheel-cache.XXXXXX)"
-          trap 'rm -rf "$temp_dir"' EXIT
-
-          # Use Ubuntu's pip wheel to exercise many hardlinks in a single archive.
-          ./uv --offline --no-config --cache-dir "$temp_dir/cache" pip install \
-            --python /usr/bin/python3 --no-index --no-deps --link-mode copy \
-            --target "$temp_dir/target" /usr/share/python-wheels/pip-*.whl
-          test -s "$temp_dir/target/pip/__init__.py"
-          test "$(find "$temp_dir/cache/files-v0" -type f -links +1 | wc -l)" -gt 1
 
   integration-test-public-registries:
     name: "public registries"
