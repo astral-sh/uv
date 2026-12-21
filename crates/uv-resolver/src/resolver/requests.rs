@@ -173,14 +173,19 @@ impl MetadataRequests {
         }
     }
 
+    /// Track a metadata access, including accesses served from existing pins.
+    pub(super) fn record_metadata(&self, name: &PackageName) {
+        if let Some(recorder) = &self.recorder {
+            recorder.dependency_metadata(name);
+        }
+    }
+
     /// Schedule metadata retrieval without retaining or cloning its cache identity.
     pub(crate) fn enqueue_metadata(
         &self,
         request: MetadataRequest<'_>,
     ) -> Result<(), ResolveError> {
-        if let Some(recorder) = &self.recorder {
-            recorder.dependency_metadata(request.name());
-        }
+        self.record_metadata(request.name());
         if self.index.distributions().register(request.id()) {
             self.sender.blocking_send(request.into_request())?;
         }
@@ -195,9 +200,7 @@ impl MetadataRequests {
         request: MetadataRequest<'_>,
         validate: impl FnOnce(&MetadataRequest<'_>) -> Result<(), ResolveError>,
     ) -> Result<RegisteredMetadata<'_>, ResolveError> {
-        if let Some(recorder) = &self.recorder {
-            recorder.dependency_metadata(request.name());
-        }
+        self.record_metadata(request.name());
         let entry = match self.index.distributions().register_entry(request.id()) {
             Registration::New(entry) => {
                 validate(&request)?;
@@ -260,9 +263,7 @@ impl MetadataRequests {
 
     /// Acquire metadata registered during input preparation or package visitation.
     pub(crate) fn metadata(&self, dist: &Dist) -> Result<RegisteredMetadata<'_>, ResolveError> {
-        if let Some(recorder) = &self.recorder {
-            recorder.dependency_metadata(dist.name());
-        }
+        self.record_metadata(dist.name());
         self.index
             .distributions()
             .get_registered(dist.distribution_id())

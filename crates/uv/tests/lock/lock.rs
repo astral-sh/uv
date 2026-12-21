@@ -11336,6 +11336,54 @@ fn lock_relative_and_absolute_paths_disjoint_markers() -> Result<()> {
     Ok(())
 }
 
+/// A local version selected for an extra must satisfy backtracked range constraints too.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_directory_extra_conflicts_with_transitive_range() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "app"
+        version = "1"
+        requires-python = ">=3.12"
+        dependencies = ["local[render]", "bridge"]
+
+        [tool.uv.sources]
+        local = { path = "local" }
+        bridge = { path = "bridge" }
+        "#,
+    )?;
+    context.temp_dir.child("local/pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "local"
+        version = "1"
+        [project.optional-dependencies]
+        render = []
+        "#,
+    )?;
+    context.temp_dir.child("bridge/pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "bridge"
+        version = "1"
+        dependencies = ["local>=2"]
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--offline"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because only bridge==1 is available and bridge==1 depends on local>=2, we can conclude that all versions of bridge depend on local>=2.
+             And because only local[render]==1 is available, we can conclude that all versions of bridge and all versions of local[render] are incompatible.
+             And because your project depends on bridge and local[render], we can conclude that your project's requirements are unsatisfiable.
+    ");
+
+    Ok(())
+}
+
 /// Poetry's generated URLs must not override authored relative or absolute source paths.
 ///
 /// See: <https://github.com/astral-sh/uv/issues/20477>

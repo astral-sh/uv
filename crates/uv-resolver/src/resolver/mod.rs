@@ -26,10 +26,10 @@ use uv_distribution::{
     ArchiveMetadata, DistributionDatabase, Metadata, supported_variant_properties,
 };
 use uv_distribution_types::{
-    BuiltDist, DerivationChain, Dist, DistErrorKind, Identifier, IndexCapabilities, IndexLocations,
-    IndexMetadata, IndexUrl, InstalledDist, Name, RemoteSource, RequestedDist, Requirement,
-    RequiresPython, ResolutionRecorder, ResolvedDist, SourceDist, SupportedVariantProperties,
-    VariantsJsonContent, VersionOrUrlRef,
+    BuiltDist, DerivationChain, DirectorySourceDist, Dist, DistErrorKind, Identifier,
+    IndexCapabilities, IndexLocations, IndexMetadata, IndexUrl, InstalledDist, Name, RemoteSource,
+    RequestedDist, Requirement, RequiresPython, ResolutionRecorder, ResolvedDist, SourceDist,
+    SupportedVariantProperties, VariantsJsonContent, VersionOrUrlRef,
 };
 use uv_git::GitResolver;
 use uv_normalize::PackageName;
@@ -39,7 +39,9 @@ use uv_pep508::{
 };
 use uv_platform_tags::{IncompatibleTag, TagCompatibility, Tags};
 use uv_preview::PreviewFeature;
-use uv_pypi_types::{ConflictItem, ConflictItemRef, ConflictKindRef, Conflicts, VerbatimParsedUrl};
+use uv_pypi_types::{
+    ConflictItem, ConflictItemRef, ConflictKindRef, Conflicts, ParsedUrl, VerbatimParsedUrl,
+};
 use uv_resolver_types::{PackageNodeKind, VariantsJsonMetadataError};
 use uv_static::EnvVars;
 use uv_torch::TorchStrategy;
@@ -443,6 +445,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         );
 
         'FORK: while let Some(fork) = forked_states.pop() {
+            let mut directories = SelectedDirectories::default();
             let mut state = self.materialize_fork(fork, incompatibility_arena, requests)?;
             if let Some(split) = state.env.end_user_fork_display() {
                 let requires_python = state.python_requirement.target();
@@ -608,7 +611,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                 // since we weren't sure whether it might also be a URL requirement when
                 // transforming the requirements. For that case, we do another request here
                 // (idempotent due to caching).
-                self.request_package(next_package, source, requests)?;
+                self.request_package(next_package, source, Some(&directories), requests)?;
 
                 let version = if let Some(version) = initial_version {
                     version
@@ -643,6 +646,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                             source,
                             range,
                             &mut state.pins,
+                            &mut directories,
                             &preferences,
                             &state.env,
                             &state.python_requirement,
@@ -1087,7 +1091,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             else {
                 continue;
             };
-            self.request_package(package, source, requests)?;
+            self.request_package(package, source, None, requests)?;
         }
         Ok(())
     }
@@ -1096,6 +1100,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         &self,
         package: &PubGrubPackage,
         source: PackageSource<'_>,
+        directories: Option<&SelectedDirectories>,
         requests: &MetadataRequests,
     ) -> Result<(), ResolveError> {
         // Only request real packages.
@@ -1108,6 +1113,10 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                 // Verify that the package is allowed under the hash-checking policy.
                 if !self.hasher.allows_url(&url.verbatim) {
                     return Err(ResolveError::UnhashedPackage(name.clone()));
+                }
+
+                if let Some(directory) = directories.and_then(|dirs| dirs.get(name)) {
+                    return directory.visit(requests);
                 }
 
                 // Emit a request to fetch the metadata for this distribution.
@@ -1183,6 +1192,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         source: PackageSource<'_>,
         range: &Range<Version>,
         pins: &mut FilePins<'index>,
+        directories: &mut SelectedDirectories,
         preferences: &Preferences,
         env: &ResolverEnvironment,
         python_requirement: &PythonRequirement,
@@ -1223,6 +1233,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     python_requirement,
                     pubgrub,
                     pins,
+                    directories,
                     requests,
                 ),
                 PackageSource::Registry(index) => self.choose_version_registry(
@@ -1255,12 +1266,20 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         python_requirement: &PythonRequirement,
         pubgrub: &State<UvDependencyProvider>,
         pins: &mut FilePins<'index>,
+        directories: &mut SelectedDirectories,
         requests: &'index MetadataRequests,
     ) -> Result<Option<ResolverVersion>, ResolveError> {
         debug!(
             "Searching for a compatible version of {name} @ `{}` ({range})",
             url.verbatim
         );
+
+        if let Some(directory) = directories.get(name) {
+            directory.visit(requests)?;
+            return Ok(range
+                .contains(&directory.version)
+                .then(|| ResolverVersion::Unforked(directory.version.clone())));
+        }
 
         let dist = Dist::from_url(name.clone(), url.clone())?;
         let registered = requests.metadata(&dist)?;
@@ -1367,7 +1386,18 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             }
         }
 
-        if let Dist::Built(wheel) = dist
+        if let Dist::Source(SourceDist::Directory(directory)) = dist {
+            if matches!(&url.parsed_url, ParsedUrl::Directory(source) if source.install_path.is_absolute())
+            {
+                directories.insert(
+                    name.clone(),
+                    SelectedDirectory {
+                        directory,
+                        version: version.clone(),
+                    },
+                );
+            }
+        } else if let Dist::Built(wheel) = dist
             && let Some(label) = wheel.wheel_filename().variant().cloned()
             && let Some(tags) = &self.tags
             && let Some(variant) = requests.read_wheel_variant(wheel)?
@@ -2881,6 +2911,24 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         if let Some(reporter) = self.reporter.as_ref() {
             reporter.on_complete();
         }
+    }
+}
+
+type SelectedDirectories = FxHashMap<PackageName, SelectedDirectory>;
+
+/// All extras, groups, and markers for a name in a fork use the same URL and
+/// Python requirement. A successful selection pins the metadata for that URL.
+struct SelectedDirectory {
+    directory: DirectorySourceDist,
+    version: Version,
+}
+
+impl SelectedDirectory {
+    /// Keep checking the normalized path on each request and selection.
+    fn visit(&self, requests: &MetadataRequests) -> Result<(), ResolveError> {
+        self.directory.ensure_exists()?;
+        requests.record_metadata(&self.directory.name);
+        Ok(())
     }
 }
 
