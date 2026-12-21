@@ -53,7 +53,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: astral-sh/github-actions
-          ref: a3c329d0da25d848efe9e323992f0ebee55e3084 # astral-sh/github-actions#104
+          ref: 999996b006ba2a3fc1a6de043b530ee2628f81f5 # 2026.12.20
           sparse-checkout: pull-request-review
           persist-credentials: false
 
@@ -88,13 +88,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: astral-sh/github-actions
-          ref: a3c329d0da25d848efe9e323992f0ebee55e3084 # astral-sh/github-actions#104
+          ref: 999996b006ba2a3fc1a6de043b530ee2628f81f5 # 2026.12.20
           sparse-checkout: pull-request-review
           persist-credentials: false
 
       - name: "Get repository token"
         id: token
-        uses: astral-sh/github-actions/simple-token-service@a1219d234dc374e5d5724f1295a66c59dd51e6d2 # 2026.12.19.0
+        uses: astral-sh/github-actions/simple-token-service@999996b006ba2a3fc1a6de043b530ee2628f81f5 # 2026.12.20
         with:
           exchange-url: ${{ secrets.STS_API_URL }}/exchange
           audience: ${{ secrets.STS_API_URL }}
