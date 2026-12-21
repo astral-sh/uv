@@ -95,7 +95,10 @@ jobs:
         ${{
           github.event_name == 'pull_request' &&
           github.event.pull_request.head.repo.full_name == github.repository &&
-          (github.repository == 'astral-sh/uv-dev' && 'comment' || steps.code-quality-review.outputs.format) || ''
+          (
+            github.repository == 'astral-sh/uv-dev' && 'comment' ||
+            fromJSON(steps.plan.outputs.code_quality_reviews || '{}')[github.event.pull_request.user.login]
+          ) || ''
         }}
       check-schema: ${{ steps.plan.outputs.check_schema }}
       check-crates-policies: ${{ steps.plan.outputs.check_crates_policies }}
@@ -135,28 +138,6 @@ jobs:
           PUSH_BEFORE_SHA: ${{ github.event.before }}
           UV_PYTHON_DOWNLOADS_JSON_URL: ${{ github.workspace }}/crates/uv-python-managed/download-metadata.json
         run: uv run --script scripts/cargo-vet-workspaces.py >> "$GITHUB_OUTPUT"
-
-      - name: "Validate code quality review preferences"
-        id: code-quality-review
-        # Validate changes from forks too. Only same-repository PRs get a review.
-        if: github.repository == 'astral-sh/uv' && (github.event_name == 'pull_request' || github.event_name == 'push')
-        env:
-          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
-        shell: python3 -I {0}
-        run: |
-          import json
-          import os
-          import subprocess
-
-          path = ".github/code-quality-reviews.json"
-          revision = os.environ["GITHUB_SHA"]
-          formats = json.loads(subprocess.check_output(["git", "show", f"{revision}:{path}"]))
-          if not isinstance(formats, dict) or any(mode not in ("comment", "artifact") for mode in formats.values()):
-              raise SystemExit(f'Expected {path} to map logins to "comment" or "artifact".')
-
-          review = formats.get(os.environ.get("PR_AUTHOR", ""), "")
-          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              print(f"format={review}", file=output)
 
       - name: "Plan"
         id: plan
@@ -298,6 +279,11 @@ jobs:
           [[ $has_macos_label || $has_extended_label || $on_main_branch || $build_release_binaries ]] && test_macos=1
           [[ ! $has_build_skip_label && ! $has_build_skip_docker_label && ($docker_build_changed || $has_build_push_docker_label) ]] && build_docker=1
           [[ $has_build_push_docker_label ]] && push_docker=1
+
+          if [[ $is_uv && ($is_pull_request || "$GH_EVENT_NAME" == "push") ]]; then
+            reviews=$(git show "$GITHUB_SHA:.github/code-quality-reviews.json" | python3 -I -m json.tool --compact)
+            echo "code_quality_reviews=$reviews" >> "$GITHUB_OUTPUT"
+          fi
 
           # Output (convert 1/empty to true/false for GHA)
           out() { [[ "$2" ]] && echo "$1=true" || echo "$1=false"; }
