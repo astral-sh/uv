@@ -1,4 +1,6 @@
 #[cfg(feature = "test-universal")]
+use std::collections::BTreeMap;
+#[cfg(feature = "test-universal")]
 use std::fmt::Write;
 #[cfg(all(feature = "test-universal", feature = "test-git"))]
 use std::process::Command;
@@ -17413,6 +17415,125 @@ fn lock_upgrade_drop_fork_markers() -> Result<()> {
         .success();
     let lock = context.read("uv.lock");
     assert!(!lock.contains("resolution-markers"));
+    Ok(())
+}
+
+/// The two Windows extras pin different versions of `child`. Linux can use either
+/// version and should prefer version 2 even though version 3 is available.
+/// Once Linux adds that preference, we must solve Windows again before reusing it.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_repeat_environment() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheels = context.temp_dir.child("wheels");
+    wheels.create_dir_all()?;
+
+    let parent = "parent".parse()?;
+    for (version, requirement) in [("1", "child==1"), ("2", "child==2")] {
+        let extras = BTreeMap::from([("feature".parse()?, vec![requirement.parse()?])]);
+        let (filename, wheel) = WheelBuilder::new(&parent, &version.parse()?)
+            .extras(&extras)
+            .build();
+        wheels.child(filename).write_binary(&wheel)?;
+    }
+
+    let child = "child".parse()?;
+    for version in ["1", "2", "3"] {
+        let (filename, wheel) = WheelBuilder::new(&child, &version.parse()?).build();
+        wheels.child(filename).write_binary(&wheel)?;
+    }
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "1"
+        requires-python = ">=3.12"
+        dependencies = ["child; sys_platform == 'linux'"]
+
+        [project.optional-dependencies]
+        a = ["parent[feature]==2; sys_platform == 'win32'"]
+        b = ["parent[feature]==1; sys_platform == 'win32'"]
+
+        [tool.uv]
+        conflicts = [[{ extra = "a" }, { extra = "b" }]]
+        environments = ["sys_platform == 'win32'", "sys_platform == 'linux'"]
+        no-index = true
+        find-links = ["wheels"]
+    "#})?;
+
+    // Repeat Windows on both sides of a Linux fork to exercise reuse and invalidation.
+    context.temp_dir.child("uv.lock").write_str(indoc! {r#"
+        version = 1
+        revision = 5
+        requires-python = ">=3.12"
+        resolution-markers = [
+            "sys_platform == 'win32'",
+            "sys_platform == 'win32'",
+            "sys_platform == 'win32'",
+            "sys_platform == 'linux'",
+            "sys_platform == 'win32'",
+            "sys_platform == 'linux'",
+            "sys_platform == 'win32'",
+            "sys_platform == 'linux'",
+        ]
+        supported-markers = ["sys_platform == 'win32'", "sys_platform == 'linux'"]
+        conflicts = [[{ package = "project", extra = "a" }, { package = "project", extra = "b" }]]
+
+        [[package]]
+        name = "parent"
+        version = "1"
+        source = { registry = "wheels" }
+        wheels = [{ path = "parent-1-py3-none-any.whl" }]
+
+        [[package]]
+        name = "project"
+        version = "1"
+        source = { virtual = "." }
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.lock()
+        .args(["--offline", "--upgrade-package", "child"])
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .env("RUST_LOG", "uv_resolver::resolver=info"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    INFO Reused 9 solved environments
+    INFO Solved your requirements for 24 environments
+    Resolved 5 packages in [TIME]
+    Added child v1, v2
+    Updated parent v1 -> v1, v2
+    ");
+
+    uv_snapshot!(context.filters(), context.tree()
+        .args(["--offline", "--frozen", "--python-platform", "linux"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    project v1
+    └── child v2
+    ");
+
+    uv_snapshot!(context.filters(), context.export().args([
+        "--offline", "--frozen", "--no-header", "--no-hashes", "--no-annotate", "--extra", "a",
+    ]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    child==2 ; sys_platform == 'linux' or sys_platform == 'win32'
+    parent==2 ; sys_platform == 'win32'
+    ");
+
+    uv_snapshot!(context.filters(), context.export().args([
+        "--offline", "--frozen", "--no-header", "--no-hashes", "--no-annotate", "--extra", "b",
+    ]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    child==1 ; sys_platform == 'win32'
+    child==2 ; sys_platform == 'linux'
+    parent==1 ; sys_platform == 'win32'
+    ");
+
     Ok(())
 }
 

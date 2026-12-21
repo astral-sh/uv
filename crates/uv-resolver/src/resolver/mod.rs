@@ -84,6 +84,7 @@ pub use crate::resolver::provider::{
     VariantsJsonResponse, VersionsResponse, WheelMetadataResult,
 };
 use crate::resolver::provider::{classify_metadata_error, classify_wheel_metadata_error};
+use crate::resolver::replay::ForkCache;
 pub use crate::resolver::reporter::Reporter;
 use crate::resolver::requests::{MetadataRequest, MetadataRequests};
 pub(crate) use crate::resolver::requests::{RegisteredMetadata, RegisteredVariantsJson};
@@ -109,6 +110,7 @@ mod index;
 mod indexes;
 mod package_source;
 mod provider;
+mod replay;
 mod reporter;
 mod requests;
 mod requirements;
@@ -442,7 +444,34 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             &self.git,
         );
 
+        // With `lowest-direct`, a transitive dependency in this fork could be a direct
+        // dependency in the next, where we'd prefer the lowest version.
+        let share_preferences = matches!(
+            self.options.resolution_mode,
+            ResolutionMode::Lowest | ResolutionMode::Highest
+        );
+        let mut cache = if share_preferences && self.tags.is_none() {
+            ForkCache::new(&forked_states)
+        } else {
+            None
+        };
+        let mut reused = 0;
+
         'FORK: while let Some(fork) = forked_states.pop() {
+            if let Some(cache) = &mut cache
+                && matches!(fork.action, ForkAction::Initial)
+                // Registry misses can change the available versions for later solves.
+                && self.unavailable_packages.pin().is_empty()
+                && let Some(range) = cache.begin(forked_states.len(), resolutions.num_forks())
+            {
+                reused += range.len();
+                resolutions.repeat_forks(range);
+                if let Some(next) = forked_states.last() {
+                    incompatibility_arena.rewind_to(&next.state.pubgrub);
+                }
+                continue;
+            }
+
             let mut state = self.materialize_fork(fork, incompatibility_arena, requests)?;
             if let Some(split) = state.env.end_user_fork_display() {
                 let requires_python = state.python_requirement.target();
@@ -534,19 +563,14 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
 
                             // Let later forks reuse these versions, giving pins from the lockfile
                             // precedence when the preferences would otherwise tie.
-                            //
-                            // With `lowest-direct`, a transitive dependency in this fork could be a
-                            // direct dependency in the next, where we'd prefer the lowest version.
-                            if matches!(
-                                self.options.resolution_mode,
-                                ResolutionMode::Lowest | ResolutionMode::Highest
-                            ) {
+                            let mut preferences_changed = false;
+                            if share_preferences {
                                 let marker = resolution
                                     .env
                                     .try_universal_markers()
                                     .unwrap_or(UniversalMarker::TRUE);
                                 for (package, version) in &resolution.nodes {
-                                    preferences.insert_fork(
+                                    preferences_changed |= preferences.insert_fork(
                                         package.name.clone(),
                                         package.index.clone(),
                                         marker,
@@ -569,7 +593,11 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                                 );
                             }
                             resolution.trace_resolution();
-                            resolutions.push(resolution)?;
+
+                            let edges_changed = resolutions.push(resolution)?;
+                            if let Some(cache) = &mut cache {
+                                cache.finish_fork(preferences_changed, edges_changed);
+                            }
                             continue 'FORK;
                         };
                         trace!(
@@ -915,6 +943,13 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             }
         }
         drop(incompatibility_arena);
+
+        if reused > 0 {
+            info!(
+                "Reused {reused} solved environment{}",
+                if reused == 1 { "" } else { "s" }
+            );
+        }
 
         if resolutions.num_forks() > 1 {
             info!(

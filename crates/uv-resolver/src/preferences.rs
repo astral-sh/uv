@@ -257,7 +257,7 @@ impl Preferences {
         Self(map)
     }
 
-    /// Record the version selected by a completed fork for use by later forks.
+    /// Record the version selected by a completed fork, returning whether it added a preference.
     ///
     /// Only deduplicate pins from completed forks. A prerelease pinned in the
     /// lockfile can be eligible even when the same version from another fork isn't.
@@ -267,7 +267,7 @@ impl Preferences {
         index: Option<IndexUrl>,
         marker: UniversalMarker,
         version: &Version,
-    ) {
+    ) -> bool {
         // Bound the search when many forks pick the same version with different
         // markers. Missing an older duplicate just means we store another copy.
         const LOOKBACK: usize = 32;
@@ -290,7 +290,7 @@ impl Preferences {
                 && entry.index == index
                 && entry.pin.version.release().len() == version.release().len()
             {
-                return;
+                return false;
             }
         }
 
@@ -303,6 +303,7 @@ impl Preferences {
                 source: PreferenceSource::Resolver,
             },
         );
+        true
     }
 
     /// Returns an iterator over the preferences.
