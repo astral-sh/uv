@@ -114,8 +114,8 @@ impl VersionMap {
                 requires_python,
                 included_version_cutoff,
                 available_version_cutoff,
-                included: OnceLock::new(),
                 minimum_libc_version,
+                included: OnceLock::new(),
             }),
         }
     }
@@ -517,8 +517,6 @@ struct VersionMapLazy {
     package_name: PackageName,
     /// An immutable archive-order index from version to possibly-initialized distribution.
     map: VersionMapLazyIndex,
-    /// Populated when widening needs the complete set of included versions.
-    included: OnceLock<IncludedReleases>,
     /// Whether the version map contains at least one local version.
     local: bool,
     /// The raw simple metadata from which `PrioritizedDist`s should
@@ -548,6 +546,8 @@ struct VersionMapLazy {
     requires_python: RequiresPython,
     /// The libc baselines required during universal resolution.
     minimum_libc_version: Option<MinimumLibcVersion>,
+    /// Populated when widening needs the complete set of included versions.
+    included: OnceLock<IncludedReleases>,
 }
 
 /// A registry artifact paired with its already-evaluated selection compatibility.
