@@ -3297,6 +3297,14 @@ impl Lock {
         &self.manifest.members
     }
 
+    /// Returns `true` if the lockfile records a workspace member with the given name.
+    ///
+    /// A single-project lockfile's root counts as a member even when the workspace member list is
+    /// omitted.
+    pub fn has_workspace_member(&self, name: &PackageName) -> bool {
+        self.workspace_members.contains_key(name)
+    }
+
     /// Return the recorded default groups for workspace members, if supported by the lockfile.
     ///
     /// uv-generated lockfiles omit entries for the standard `dev` default.

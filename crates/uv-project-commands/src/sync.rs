@@ -170,6 +170,20 @@ pub async fn sync(
         None
     };
 
+    // Frozen discovery ignores members that are missing on disk, so validate the selected packages
+    // against the members recorded in the lockfile instead.
+    if let Some(lock) = &frozen_lock
+        && let SyncTarget::Manifest(SyncManifest::Project(_)) = &target
+    {
+        for name in &package {
+            if !lock.has_workspace_member(name) {
+                return Err(anyhow::anyhow!(
+                    "Package `{name}` not found in lockfile workspace"
+                ));
+            }
+        }
+    }
+
     let locked_default_groups = match (&frozen_lock, package.as_slice()) {
         (Some(lock), [name]) => lock.member_default_groups(name),
         _ => None,

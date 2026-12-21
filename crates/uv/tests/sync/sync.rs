@@ -3576,6 +3576,54 @@ fn sync_non_project_frozen() -> Result<()> {
     Ok(())
 }
 
+/// With `--frozen`, `--package` should reject dependencies that aren't workspace members, regardless
+/// of how many versions of the dependency are in the lockfile.
+#[test]
+fn sync_frozen_package_not_workspace_member() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = [
+            "idna",
+            "iniconfig>=2 ; sys_platform == 'darwin'",
+            "iniconfig<2 ; sys_platform != 'darwin'",
+        ]
+        "#,
+    )?;
+
+    context.lock().assert().success();
+
+    // `iniconfig` is locked to a different version on each platform.
+    uv_snapshot!(context.filters(), context.sync().arg("--frozen").arg("--package").arg("iniconfig"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Package `iniconfig` not found in lockfile workspace
+    ");
+
+    // `idna` is locked to a single version.
+    uv_snapshot!(context.filters(), context.sync().arg("--frozen").arg("--package").arg("idna"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Package `idna` not found in lockfile workspace
+    ");
+
+    // The project is a member, even though a single-project lockfile omits the member list.
+    uv_snapshot!(context.filters(), context.sync().arg("--frozen").arg("--package").arg("project").arg("--no-install-package").arg("iniconfig"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + idna==3.6
+    ");
+
+    Ok(())
+}
+
 /// Sync dependency groups in a non-project workspace root.
 ///
 /// Here instead of leaning on `tool.uv.workspace` we use the
@@ -8054,7 +8102,7 @@ fn no_install_workspace() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--package").arg("fake").arg("--no-install-workspace").arg("--frozen"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Could not find root package `fake`
+    error: Package `fake` not found in lockfile workspace
     ");
 
     // Even if `--all-packages` is used.
