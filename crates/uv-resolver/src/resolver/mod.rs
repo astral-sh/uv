@@ -374,8 +374,18 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             debug!("Solving with exclude-newer: {}", self.options.exclude_newer);
         }
 
-        let mut visited = FxHashSet::default();
+        let initial = self.initial_forks(requests)?;
 
+        self.solve_forks(requests, initial)
+    }
+
+    // Creating the first solver state and splitting for indexes uses large temporary values.
+    // Finish that work before entering the solver's propagation loop.
+    #[inline(never)]
+    fn initial_forks<'index>(
+        &self,
+        requests: &MetadataRequests,
+    ) -> Result<InitialForks<'index>, ResolveError> {
         let root = PubGrubPackage::from(PubGrubPackageInner::Root(self.project.clone()));
         let pubgrub = State::init(root.clone(), MIN_VERSION.clone());
         let prefetcher = BatchPrefetcher::new(self.capabilities.clone(), requests.clone());
@@ -386,8 +396,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             prefetcher,
         );
         // Pending forks keep solver checkpoints; the active branch exclusively owns the arena.
-        let mut incompatibility_arena = state.pubgrub.take_incompatibility_arena();
-        let mut preferences = self.preferences.clone();
+        let incompatibility_arena = state.pubgrub.take_incompatibility_arena();
         let mut forked_states = self.env.initial_forked_states(state)?;
 
         // Fork before choosing an index, but only if the unpinned requirement spans
@@ -426,13 +435,33 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                 forked_states.sort_by(|a, b| cmp_requires_python(&a.env, &b.env));
             }
         }
-        let mut forked_states: Vec<_> = forked_states
+        let forked_states: Vec<_> = forked_states
             .into_iter()
             .map(|state| PendingFork {
                 state: Rc::new(state),
                 action: ForkAction::Initial,
             })
             .collect();
+
+        Ok(InitialForks {
+            arena: incompatibility_arena,
+            forks: forked_states,
+        })
+    }
+
+    #[inline(never)]
+    fn solve_forks<'index>(
+        self: Arc<Self>,
+        requests: &'index MetadataRequests,
+        initial: InitialForks<'index>,
+    ) -> Result<ResolverOutput, ResolveError> {
+        let InitialForks {
+            arena: mut incompatibility_arena,
+            forks: mut forked_states,
+        } = initial;
+        let mut visited = FxHashSet::default();
+        let mut preferences = self.preferences.clone();
+
         let mut resolutions = ResolutionGraphBuilder::new(
             self.project.as_ref(),
             &self.workspace_members,
@@ -2960,6 +2989,11 @@ enum ForkContinuation {
         package: Id<PubGrubPackage>,
         version: Version,
     },
+}
+
+struct InitialForks<'index> {
+    arena: IncompatibilityArena<UvDependencyProvider>,
+    forks: Vec<PendingFork<'index>>,
 }
 
 /// A pending fork shares its parent's checkpoint until it is selected for resolution.

@@ -7,6 +7,7 @@ use std::io::stdout;
 #[cfg(feature = "self-update")]
 use std::ops::Bound;
 use std::path::Path;
+use std::pin::Pin;
 use std::process::ExitCode;
 use std::str::FromStr;
 use std::sync::atomic::Ordering;
@@ -3034,6 +3035,13 @@ fn suggest_subcommand(err: &mut Error) {
     }
 }
 
+// Keep temporaries used to construct the large CLI future off the stack while
+// polling it. Deeply nested locks need that space even before resolution starts.
+#[inline(never)]
+fn main_future(cli: Cli) -> Pin<Box<impl Future<Output = Result<ExitStatus>>>> {
+    Box::pin(run(cli, GlobalInitialization::Initialize))
+}
+
 /// The main entry point for a uv invocation.
 ///
 /// # Usage
@@ -3094,8 +3102,7 @@ where
             .thread_stack_size(min_stack_size)
             .build()
             .expect("Failed building the Runtime");
-        // Box the large main future to avoid stack overflows.
-        let result = runtime.block_on(Box::pin(run(cli, GlobalInitialization::Initialize)));
+        let result = runtime.block_on(main_future(cli));
         // Avoid waiting for pending tasks to complete.
         //
         // The resolver may have kicked off HTTP requests during resolution that
