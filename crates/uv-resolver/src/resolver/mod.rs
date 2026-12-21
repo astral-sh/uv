@@ -53,7 +53,7 @@ use crate::fork_indexes::ForkIndexes;
 use crate::fork_urls::ForkUrls;
 use crate::manifest::Manifest;
 use crate::pins::FilePins;
-use crate::preferences::{PreferenceSource, Preferences};
+use crate::preferences::Preferences;
 use crate::prioritized_distribution::{
     CompatibleDist, IncompatibleDist, IncompatibleSource, IncompatibleWheel, PrioritizedDist,
     PythonRequirementKind, RegistryVariantsJson, implied_markers,
@@ -532,14 +532,11 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                             }
                             incompatibility_arena = arena;
 
-                            // Walk over the selected versions, and mark them as preferences. We have to
-                            // add forks back as to not override the preferences from the lockfile for
-                            // the next fork
+                            // Let later forks reuse these versions, giving pins from the lockfile
+                            // precedence when the preferences would otherwise tie.
                             //
-                            // If we're using a resolution mode that varies based on whether a dependency is
-                            // direct or transitive, skip preferences, as we risk adding a preference from
-                            // one fork (in which it's a transitive dependency) to another fork (in which
-                            // it's direct).
+                            // With `lowest-direct`, a transitive dependency in this fork could be a
+                            // direct dependency in the next, where we'd prefer the lowest version.
                             if matches!(
                                 self.options.resolution_mode,
                                 ResolutionMode::Lowest | ResolutionMode::Highest
@@ -549,12 +546,11 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                                     .try_universal_markers()
                                     .unwrap_or(UniversalMarker::TRUE);
                                 for (package, version) in &resolution.nodes {
-                                    preferences.insert(
+                                    preferences.insert_fork(
                                         package.name.clone(),
                                         package.index.clone(),
                                         marker,
-                                        version.clone(),
-                                        PreferenceSource::Resolver,
+                                        version,
                                     );
                                 }
                             }

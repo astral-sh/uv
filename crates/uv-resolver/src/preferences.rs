@@ -128,7 +128,7 @@ impl Preference {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PreferenceIndex {
     /// The preference should match to any index.
     Any,
@@ -274,20 +274,43 @@ impl Preferences {
         Self(map)
     }
 
-    /// Insert a preference at the back.
-    pub(crate) fn insert(
+    /// Record the version selected by a completed fork for use by later forks.
+    ///
+    /// Keep the first copy of a repeated pin so it retains its place among equally
+    /// ranked preferences. Only compare pins from completed forks, since the initial
+    /// preferences can carry hashes and affect which yanked versions we allow.
+    pub(crate) fn insert_fork(
         &mut self,
         package_name: PackageName,
         index: Option<IndexUrl>,
-        markers: UniversalMarker,
-        pin: impl Into<Pin>,
-        source: PreferenceSource,
+        marker: UniversalMarker,
+        version: &Version,
     ) {
-        self.0.entry(package_name).or_default().push(Entry {
-            marker: markers,
-            index: PreferenceIndex::from(index),
-            pin: pin.into(),
-            source,
+        // Searching every prior pin would be quadratic when each fork picks a different
+        // version. Missing an older duplicate just means we store another copy.
+        const LOOKBACK: usize = 32;
+
+        let entries = self.0.entry(package_name).or_default();
+        let index = PreferenceIndex::from(index);
+
+        // Forks can differ in their conflicting extras but still rank the same pin
+        // identically. The candidate selector only uses the PEP 508 part of the marker.
+        if entries.iter().rev().take(LOOKBACK).any(|entry| {
+            entry.source == PreferenceSource::Resolver
+                && entry.marker.pep508() == marker.pep508()
+                && entry.pin.version == *version
+                // Version equality ignores trailing zeros. Keep `1.0` and `1.0.0` distinct.
+                && entry.pin.version.release().len() == version.release().len()
+                && entry.index == index
+        }) {
+            return;
+        }
+
+        entries.push(Entry {
+            marker,
+            index,
+            pin: version.clone().into(),
+            source: PreferenceSource::Resolver,
         });
     }
 
