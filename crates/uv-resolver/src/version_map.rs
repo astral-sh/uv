@@ -281,15 +281,9 @@ impl VersionMap {
         if range.as_singleton().is_none()
             && let VersionMapInner::Lazy(lazy) = &self.inner
             && let Some(included) = lazy.included.get()
-            && included.usage == CacheUsage::WideningAndSelection
+            && let Some(entries) = included.for_selection(&lazy.map, BoundingRange::from(range))
         {
-            let bounds = lazy.map.bounds(BoundingRange::from(range));
-            either::Either::Right(
-                included
-                    .range(bounds)
-                    .iter()
-                    .map(move |i| lazy.handle(&lazy.map.entries[*i])),
-            )
+            either::Either::Right(entries.map(move |entry| lazy.handle(entry)))
         } else {
             either::Either::Left(self.iter(range).filter(|(_, dist)| dist.is_included()))
         }
@@ -574,18 +568,44 @@ enum CacheUsage {
     WideningAndSelection,
 }
 
+/// The releases that pass the upload-time cutoff for range widening.
 #[derive(Debug)]
-struct IncludedReleases {
-    positions: Box<[usize]>,
-    usage: CacheUsage,
+enum IncludedReleases {
+    /// Every release qualifies, so the version map already contains exactly the releases we need.
+    All,
+    /// At least one release was excluded. The positions refer to the full version map.
+    Filtered {
+        positions: Box<[usize]>,
+        usage: CacheUsage,
+    },
 }
 
 impl IncludedReleases {
-    /// Return the included positions within the bounds of the full version map.
-    fn range(&self, bounds: Range<usize>) -> &[usize] {
-        let start = self.positions.partition_point(|i| *i < bounds.start);
-        let end = self.positions.partition_point(|i| *i < bounds.end);
-        self.positions.get(start..end).unwrap_or_default()
+    /// Return the candidates in the range, or `None` if selection must check for undated files.
+    fn for_selection<'a>(
+        &'a self,
+        map: &'a VersionMapLazyIndex,
+        range: BoundingRange<'_>,
+    ) -> Option<impl DoubleEndedIterator<Item = &'a VersionMapLazyEntry>> {
+        match self {
+            Self::All => Some(either::Either::Left(map.range(range).iter())),
+            Self::Filtered {
+                usage: CacheUsage::WideningOnly,
+                ..
+            } => None,
+            Self::Filtered {
+                positions,
+                usage: CacheUsage::WideningAndSelection,
+            } => {
+                let bounds = map.bounds(range);
+                let start = positions.partition_point(|i| *i < bounds.start);
+                let end = positions.partition_point(|i| *i < bounds.end);
+                let selected = positions.get(start..end).unwrap_or_default();
+                Some(either::Either::Right(
+                    selected.iter().map(|i| &map.entries[*i]),
+                ))
+            }
+        }
     }
 }
 
@@ -662,38 +682,51 @@ impl VersionMapLazy {
     /// Returns an iterator over the versions with at least one file within the exclude-newer
     /// cutoffs, without materializing the distributions.
     fn included_versions(&self) -> impl DoubleEndedIterator<Item = &Version> {
-        let entries = &self.map.entries;
         let Some(cutoff) = self.upload_time_cutoff_ms() else {
-            return either::Either::Left(entries.iter().map(|e| &e.version));
+            return either::Either::Left(self.map.keys());
         };
-        let included = self.included.get_or_init(|| {
-            let mut usage = CacheUsage::WideningAndSelection;
-            let positions = entries
-                .iter()
-                .enumerate()
-                .filter_map(|(i, entry)| {
-                    // Flat-index files bypass both upload-time cutoffs.
-                    if entry.dist.flat.is_some() {
-                        return Some(i);
-                    }
-                    let simple = entry.dist.simple.as_ref()?;
-                    let mut has_undated_file = false;
-                    for inclusion in self.file_inclusions(simple, cutoff) {
-                        match inclusion {
-                            FileInclusion::Included => return Some(i),
-                            FileInclusion::TooNew => {}
-                            FileInclusion::MissingUploadTime => has_undated_file = true,
-                        }
-                    }
-                    if has_undated_file {
-                        usage = CacheUsage::WideningOnly;
-                    }
-                    None
-                })
-                .collect();
-            IncludedReleases { positions, usage }
-        });
-        either::Either::Right(included.positions.iter().map(|i| &entries[*i].version))
+        match self.included.get_or_init(|| self.included_releases(cutoff)) {
+            IncludedReleases::All => either::Either::Left(self.map.keys()),
+            IncludedReleases::Filtered { positions, .. } => {
+                either::Either::Right(positions.iter().map(|i| &self.map.entries[*i].version))
+            }
+        }
+    }
+
+    /// Allocate positions only after the first exclusion. Earlier releases form a contiguous
+    /// prefix, so we can recover their positions without rechecking their files.
+    fn included_releases(&self, cutoff: i64) -> IncludedReleases {
+        let mut usage = CacheUsage::WideningAndSelection;
+        let mut is_included = |entry: &VersionMapLazyEntry| {
+            // Flat-index files bypass both upload-time cutoffs.
+            if entry.dist.flat.is_some() {
+                return true;
+            }
+            let Some(simple) = &entry.dist.simple else {
+                return false;
+            };
+            let mut has_undated_file = false;
+            for inclusion in self.file_inclusions(simple, cutoff) {
+                match inclusion {
+                    FileInclusion::Included => return true,
+                    FileInclusion::TooNew => {}
+                    FileInclusion::MissingUploadTime => has_undated_file = true,
+                }
+            }
+            if has_undated_file {
+                usage = CacheUsage::WideningOnly;
+            }
+            false
+        };
+
+        let mut entries = self.map.entries.iter().enumerate();
+        let Some((first_excluded, _)) = entries.find(|(_, entry)| !is_included(entry)) else {
+            return IncludedReleases::All;
+        };
+        let positions = (0..first_excluded)
+            .chain(entries.filter_map(|(i, entry)| is_included(entry).then_some(i)))
+            .collect();
+        IncludedReleases::Filtered { positions, usage }
     }
 
     /// Returns whether a version should be materialized during candidate selection.
