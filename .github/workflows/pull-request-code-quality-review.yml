@@ -1,5 +1,10 @@
 on:
   workflow_call:
+    inputs:
+      publish-artifact:
+        description: "Publish one Astral code quality review artifact instead of inline comments"
+        type: boolean
+        default: false
     secrets:
       OPENAI_IDENTITY_PROVIDER_ID:
         required: true
@@ -12,6 +17,7 @@ permissions: {}
 
 env:
   UV_LOCKED: 1
+  REVIEW_ARTIFACT_NAME: &artifact-name ${{ inputs.publish-artifact && 'Astral code quality review' || '' }}
 
 jobs:
   review:
@@ -19,13 +25,7 @@ jobs:
       ${{
         github.event_name == 'pull_request' &&
         github.event.pull_request.head.repo.full_name == github.repository &&
-        (
-          github.repository == 'astral-sh/uv-dev' ||
-          (
-            github.repository == 'astral-sh/uv' &&
-            contains(fromJSON('["astral-automations-bot[bot]", "BurntSushi", "charliermarsh", "woodruffw", "zanieb", "zaniebot", "zsol"]'), github.event.pull_request.user.login)
-          )
-        )
+        (github.repository == 'astral-sh/uv' || github.repository == 'astral-sh/uv-dev')
       }}
     permissions:
       contents: read
@@ -33,6 +33,8 @@ jobs:
       issues: read
       pull-requests: read
     uses: $/.github/workflows/codex-pull-request-code-quality-review.yml
+    with:
+      artifact-name: *artifact-name
     secrets:
       OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
       OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
@@ -51,7 +53,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: astral-sh/github-actions
-          ref: 67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+          ref: 999996b006ba2a3fc1a6de043b530ee2628f81f5 # 2026.12.20
           sparse-checkout: pull-request-review
           persist-credentials: false
 
@@ -64,11 +66,15 @@ jobs:
         run: bash pull-request-review/scripts/prepare.sh
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MERGE_BASE: ${{ needs.review.outputs.merge-base }}
           REVIEW_RESULT: ${{ needs.review.outputs.result }}
 
   report:
     needs: prepare
-    if: needs.prepare.outputs.result != '' && fromJSON(needs.prepare.outputs.result).comments[0] != null
+    # A clean review replaces the previous artifact too.
+    if: >-
+      needs.prepare.outputs.result != '' &&
+      (inputs.publish-artifact || fromJSON(needs.prepare.outputs.result).comments[0] != null)
     runs-on: github-ubuntu-24.04-x86_64-4
     environment:
       name: automations
@@ -82,13 +88,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: astral-sh/github-actions
-          ref: 67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+          ref: 999996b006ba2a3fc1a6de043b530ee2628f81f5 # 2026.12.20
           sparse-checkout: pull-request-review
           persist-credentials: false
 
       - name: "Get repository token"
         id: token
-        uses: astral-sh/github-actions/simple-token-service@a1219d234dc374e5d5724f1295a66c59dd51e6d2 # 2026.12.19.0
+        uses: astral-sh/github-actions/simple-token-service@999996b006ba2a3fc1a6de043b530ee2628f81f5 # 2026.12.20
         with:
           exchange-url: ${{ secrets.STS_API_URL }}/exchange
           audience: ${{ secrets.STS_API_URL }}

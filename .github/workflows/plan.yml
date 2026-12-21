@@ -21,6 +21,9 @@ on:
       review-security:
         description: "Whether the security review should run"
         value: ${{ jobs.plan.outputs.review-security }}
+      code-quality-review:
+        description: "Code quality review format for the PR author (comment, artifact, or empty to skip)"
+        value: ${{ jobs.plan.outputs.code-quality-review }}
       check-schema:
         description: "Whether the schema check should run"
         value: ${{ jobs.plan.outputs.check-schema }}
@@ -88,6 +91,15 @@ jobs:
       cargo-vet-workspaces: ${{ steps.cargo-vet.outputs.workspaces }}
       test-code: ${{ steps.plan.outputs.test_code }}
       review-security: ${{ steps.plan.outputs.review_security }}
+      code-quality-review: >-
+        ${{
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          (
+            github.repository == 'astral-sh/uv-dev' && 'comment' ||
+            fromJSON(steps.plan.outputs.code_quality_reviews || '{}')[github.event.pull_request.user.login]
+          ) || ''
+        }}
       check-schema: ${{ steps.plan.outputs.check_schema }}
       check-crates-policies: ${{ steps.plan.outputs.check_crates_policies }}
       require-check-release: ${{ steps.plan.outputs.require_check_release }}
@@ -267,6 +279,11 @@ jobs:
           [[ $has_macos_label || $has_extended_label || $on_main_branch || $build_release_binaries ]] && test_macos=1
           [[ ! $has_build_skip_label && ! $has_build_skip_docker_label && ($docker_build_changed || $has_build_push_docker_label) ]] && build_docker=1
           [[ $has_build_push_docker_label ]] && push_docker=1
+
+          if [[ $is_uv && ($is_pull_request || "$GH_EVENT_NAME" == "push") ]]; then
+            reviews=$(git show "$GITHUB_SHA:.github/code-quality-reviews.json" | python3 -I -m json.tool --compact)
+            echo "code_quality_reviews=$reviews" >> "$GITHUB_OUTPUT"
+          fi
 
           # Output (convert 1/empty to true/false for GHA)
           out() { [[ "$2" ]] && echo "$1=true" || echo "$1=false"; }

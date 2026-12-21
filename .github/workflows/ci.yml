@@ -46,7 +46,7 @@ jobs:
     if: ${{ github.event_name == 'pull_request' && github.repository == 'astral-sh/uv' && github.event.pull_request.head.repo.full_name == github.repository && needs.plan.outputs.review-security == 'true' }}
     # N.B. despite setting this, Depot jobs allow cache writes directly through the API
     cache-mode: read
-    uses: astral-sh/github-actions/.github/workflows/pull-request-security-review.yml@ff43423cbbeb19ef26cde92fe1636bcf871232cc # 2026.12.16.0
+    uses: astral-sh/github-actions/.github/workflows/pull-request-security-review.yml@999996b006ba2a3fc1a6de043b530ee2628f81f5 # 2026.12.20
     secrets:
       OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
       OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
@@ -68,9 +68,12 @@ jobs:
         github.event_name == 'pull_request' &&
         (github.repository == 'astral-sh/uv' || github.repository == 'astral-sh/uv-dev') &&
         github.event.pull_request.head.repo.full_name == github.repository &&
-        needs.plan.outputs.run-checks == 'true'
+        needs.plan.outputs.run-checks == 'true' &&
+        contains(fromJSON('["comment", "artifact"]'), needs.plan.outputs.code-quality-review)
       }}
     uses: $/.github/workflows/pull-request-code-quality-review.yml
+    with:
+      publish-artifact: ${{ needs.plan.outputs.code-quality-review == 'artifact' }}
     secrets:
       OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
       OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}

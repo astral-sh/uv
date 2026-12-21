@@ -1,6 +1,10 @@
 # Keep Codex in a separate workflow so it cannot obtain the STS token used to publish reviews.
 on:
   workflow_call:
+    inputs:
+      artifact-name:
+        type: string
+        default: ""
     secrets:
       OPENAI_IDENTITY_PROVIDER_ID:
         required: true
@@ -9,6 +13,8 @@ on:
     outputs:
       result:
         value: ${{ jobs.review.outputs.result }}
+      merge-base:
+        value: ${{ jobs.review.outputs.merge-base }}
 
 permissions: {}
 
@@ -32,34 +38,13 @@ jobs:
       pull-requests: read
     outputs:
       result: ${{ steps.review.outputs.final-message }}
+      merge-base: ${{ steps.context.outputs.merge-base }}
     steps:
-      - name: "Checkout caller repository"
-        uses: astral-sh/github-actions/pull-request-review/checkout@a1219d234dc374e5d5724f1295a66c59dd51e6d2 # 2026.12.19.0
-
-      # Setup runs outside the Codex sandbox with OIDC access. Use the default
-      # branch for scripts and dependencies even when reviewing a stacked PR.
       - name: "Check out trusted review configuration"
-        env:
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          if [[ "${BASE_REF:?}" == "${DEFAULT_BRANCH:?}" ]]; then
-            git checkout --detach "${BASE_SHA:?}"
-          else
-            fetch_configuration() {
-              git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
-                fetch --no-tags --no-recurse-submodules "$@"
-            }
-            # The review checkout can have the commit without its tree. Keep
-            # it out of the tracking refs until the snapshot is available.
-            fetch_configuration --refmap= --filter=tree:0 origin "refs/heads/$DEFAULT_BRANCH"
-            revision="$(git rev-parse FETCH_HEAD)"
-            tree="$(git log --no-walk --format=%T "$revision" --)"
-            fetch_configuration --no-filter origin "$tree"
-            git checkout --detach "$revision"
-          fi
+        uses: astral-sh/github-actions/pull-request-review/checkout@999996b006ba2a3fc1a6de043b530ee2628f81f5 # 2026.12.20
+        with:
+          # Setup runs with OIDC access, so use trusted files even on stacked PRs.
+          ref: refs/heads/${{ github.event.repository.default_branch }}
 
       # A local action would still resolve at the PR workflow revision.
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -90,12 +75,16 @@ jobs:
           git checkout --detach "$HEAD_SHA"
 
       - name: "Collect pull request context"
-        run: bash "$REVIEW_CONFIG/collect-pull-request-review-context.sh"
+        id: context
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PULL_REQUEST_NUMBER: ${{ github.event.pull_request.number }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REVIEW_ARTIFACT_NAME: ${{ inputs.artifact-name }}
+        run: |
+          bash "$REVIEW_CONFIG/collect-pull-request-review-context.sh"
+          jaq -r '"merge-base=\(.base)"' "$REVIEW_CONFIG/context/revisions.json" >> "$GITHUB_OUTPUT"
 
       # codex-action configures these only on GitHub-hosted runners.
       - name: "Enable Linux user namespaces for bubblewrap"
