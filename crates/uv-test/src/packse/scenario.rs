@@ -198,10 +198,13 @@ where
 }
 
 /// Metadata advertised for an artifact by the Packse Simple API.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArtifactMetadata {
     pub upload_time: Option<String>,
+    /// Omit the upload time instead of supplying the default timestamp.
+    #[serde(default)]
+    pub omit_upload_time: bool,
 }
 
 /// A validated three-component compatibility tag for generated wheels.
