@@ -167,14 +167,14 @@ impl ExcludeNewerValue {
 }
 
 /// Return the current time, respecting the `UV_INTERNAL__TEST_CURRENT_TIMESTAMP` override.
-fn current_time() -> jiff::Zoned {
+fn current_time() -> jiff::ZonedDateTime {
     if let Ok(test_time) = std::env::var("UV_INTERNAL__TEST_CURRENT_TIMESTAMP") {
         test_time
             .parse::<Timestamp>()
             .expect("UV_INTERNAL__TEST_CURRENT_TIMESTAMP must be a valid RFC 3339 timestamp")
-            .to_zoned(TimeZone::UTC)
+            .to_zoned_datetime(TimeZone::UTC)
     } else {
-        Timestamp::now().to_zoned(TimeZone::UTC)
+        Timestamp::now().to_zoned_datetime(TimeZone::UTC)
     }
 }
 
@@ -278,7 +278,7 @@ impl FromStr for ExcludeNewerValue {
             Ok(date) => {
                 let timestamp = date
                     .checked_add(1.day())
-                    .and_then(|date| date.to_zoned(TimeZone::system()))
+                    .and_then(|date| date.to_zoned_datetime(TimeZone::system()))
                     .map(|zdt| zdt.timestamp())
                     .map_err(|err| {
                         format!(
@@ -301,9 +301,9 @@ impl FromStr for ExcludeNewerValue {
                     test_time
                         .parse::<Timestamp>()
                         .expect("UV_INTERNAL__TEST_CURRENT_TIMESTAMP must be a valid RFC 3339 timestamp")
-                        .to_zoned(TimeZone::UTC)
+                        .to_zoned_datetime(TimeZone::UTC)
                 } else {
-                    Timestamp::now().to_zoned(TimeZone::UTC)
+                    Timestamp::now().to_zoned_datetime(TimeZone::UTC)
                 };
 
                 if span.get_years() != 0 {

@@ -208,7 +208,7 @@ indicatif = { version = "0.18.0", default-features = false, features = ["unicode
 indoc = { version = "2.0.5", default-features = false }
 iri-string = { version = "0.7.10", default-features = false }
 itertools = { version = "0.14.0", default-features = false, features = ["use_std"] }
-jiff = { version = "0.2.0", default-features = false, features = [
+jiff = { version = "1.0.1", default-features = false, features = [
   "perf-inline",
   "serde",
   "std",

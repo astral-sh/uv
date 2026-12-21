@@ -607,7 +607,7 @@ mod resolver {
         let config_settings_package = PackageConfigSettings::default();
         let exclude_newer = ExcludeNewer::global(
             jiff::civil::date(2024, 9, 1)
-                .to_zoned(jiff::tz::TimeZone::UTC)
+                .to_zoned_datetime(jiff::tz::TimeZone::UTC)
                 .unwrap()
                 .timestamp()
                 .into(),

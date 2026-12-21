@@ -2006,7 +2006,7 @@ where
     let Some(timestamp) = timestamp else {
         return serializer.serialize_none();
     };
-    let timestamp = timestamp.to_zoned(TimeZone::UTC);
+    let timestamp = timestamp.to_zoned_datetime(TimeZone::UTC);
     let timestamp = toml_edit::Datetime {
         date: Some(toml_edit::Date {
             year: u16::try_from(timestamp.year()).map_err(serde::ser::Error::custom)?,
