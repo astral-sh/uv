@@ -4,6 +4,8 @@
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "rayon")]
+use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 
 use rustc_hash::FxHashMap;
@@ -79,7 +81,7 @@ pub fn link_dir<F>(
     options: &LinkOptions<'_, F>,
 ) -> Result<LinkMode, LinkError>
 where
-    F: Fn(&Path) -> bool,
+    F: Fn(&Path) -> bool + Sync,
 {
     match options.mode {
         LinkMode::Clone => clone_dir(src, dst, options),
@@ -142,6 +144,8 @@ pub struct LinkOptions<'a, F = fn(&Path) -> bool> {
     copy_locks: Option<&'a CopyLocks>,
     /// What to do when the destination directory already exists.
     on_existing_directory: OnExistingDirectory,
+    /// Allow workers to share newly created subdirectories.
+    parallel: bool,
     /// Name of the top-level directory to link last.
     deferred_directory: Option<&'a OsStr>,
 }
@@ -154,6 +158,7 @@ impl LinkOptions<'static> {
             needs_mutable_copy: |_| false,
             copy_locks: None,
             on_existing_directory: OnExistingDirectory::default(),
+            parallel: false,
             deferred_directory: None,
         }
     }
@@ -179,6 +184,7 @@ impl<'a, F> LinkOptions<'a, F> {
             needs_mutable_copy: f,
             copy_locks: self.copy_locks,
             on_existing_directory: self.on_existing_directory,
+            parallel: self.parallel,
             deferred_directory: self.deferred_directory,
         }
     }
@@ -200,6 +206,16 @@ impl<'a, F> LinkOptions<'a, F> {
     pub fn with_on_existing_directory(self, on_existing_directory: OnExistingDirectory) -> Self {
         Self {
             on_existing_directory,
+            ..self
+        }
+    }
+
+    /// Allow Rayon workers to link newly created subdirectories in parallel when merging.
+    #[cfg(feature = "rayon")]
+    #[must_use]
+    pub fn with_parallel_traversal(self) -> Self {
+        Self {
+            parallel: true,
             ..self
         }
     }
@@ -271,6 +287,16 @@ impl LinkState {
         }
     }
 
+    /// Whether workers can inherit the current linking strategy.
+    #[cfg(feature = "rayon")]
+    fn can_split(self) -> bool {
+        match self.mode {
+            LinkMode::Hardlink => self.attempt == LinkAttempt::Subsequent,
+            LinkMode::Copy => true,
+            LinkMode::Clone | LinkMode::Symlink => false,
+        }
+    }
+
     /// Transition to the next fallback strategy in the chain.
     ///
     /// - [`LinkMode::Clone`] → [`LinkMode::Hardlink`]
@@ -292,6 +318,8 @@ impl LinkState {
 /// An error encountered while linking a directory tree.
 #[derive(Debug, thiserror::Error)]
 pub enum LinkError {
+    #[error("Link source `{}` is no longer a directory", path.display())]
+    SourceNotDirectory { path: PathBuf },
     #[error("Failed to read directory `{}`", path.display())]
     WalkDir {
         path: PathBuf,
@@ -335,7 +363,7 @@ pub enum LinkError {
 /// automatic fallback.
 fn clone_dir<F>(src: &Path, dst: &Path, options: &LinkOptions<'_, F>) -> Result<LinkMode, LinkError>
 where
-    F: Fn(&Path) -> bool,
+    F: Fn(&Path) -> bool + Sync,
 {
     // On macOS, try to clone the entire directory in one syscall.
     #[cfg(target_os = "macos")]
@@ -367,7 +395,7 @@ fn walk_and_link<F>(
     options: &LinkOptions<'_, F>,
 ) -> Result<LinkMode, LinkError>
 where
-    F: Fn(&Path) -> bool,
+    F: Fn(&Path) -> bool + Sync,
 {
     let state = LinkState::new(mode);
     link_entries(src, dst, state, options, WalkKind::Root).map(|state| state.mode)
@@ -388,10 +416,20 @@ fn link_entries<F>(
     kind: WalkKind,
 ) -> Result<LinkState, LinkError>
 where
-    F: Fn(&Path) -> bool,
+    F: Fn(&Path) -> bool + Sync,
 {
     let root = kind == WalkKind::Root;
+    #[cfg(feature = "rayon")]
+    let parallel = root
+        && options.parallel
+        && options.on_existing_directory == OnExistingDirectory::Merge
+        && !options.mode.is_symlink()
+        && uv_threads::has_rayon_workers();
 
+    #[cfg(feature = "rayon")]
+    let mut pending = Vec::new();
+    #[cfg(feature = "rayon")]
+    let mut split_directory = false;
     let mut deferred = None;
     let mut entries = WalkDir::new(src).follow_root_links(root).into_iter();
     while let Some(entry) = entries.next() {
@@ -414,16 +452,155 @@ where
             continue;
         }
 
+        #[cfg(feature = "rayon")]
+        if entry.depth() == 1 {
+            split_directory = parallel;
+        }
+        #[cfg(feature = "rayon")]
+        if split_directory {
+            if fs_err::create_dir(&target).is_ok() {
+                if state.can_split() {
+                    pending.push(Subtree {
+                        src: entry.into_path(),
+                        dst: target,
+                    });
+                    entries.skip_current_dir();
+                }
+                continue;
+            }
+            // An existing directory could alias queued work through a symlink or a
+            // case-insensitive name. Finish that work and merge this tree serially.
+            state = link_subtrees(&mut pending, state, options)?;
+            split_directory = false;
+        }
         fs_err::create_dir_all(&target).map_err(|err| LinkError::CreateDir {
             path: target.clone(),
             err,
         })?;
     }
 
+    #[cfg(feature = "rayon")]
+    if root {
+        state = link_subtrees(&mut pending, state, options)?;
+    }
     if let Some((from, to)) = deferred {
         state = link_entries(&from, &to, state, options, WalkKind::Subtree)?;
     }
     Ok(state)
+}
+
+/// A source directory and its newly created destination.
+#[cfg(feature = "rayon")]
+struct Subtree {
+    src: PathBuf,
+    dst: PathBuf,
+}
+
+/// Link the queued subtrees in parallel and wait for all workers to finish.
+///
+/// Return the first reported error or the updated link state.
+#[cfg(feature = "rayon")]
+fn link_subtrees<F: Fn(&Path) -> bool + Sync>(
+    pending: &mut Vec<Subtree>,
+    state: LinkState,
+    options: &LinkOptions<'_, F>,
+) -> Result<LinkState, LinkError> {
+    let Some(first) = pending.pop() else {
+        return Ok(state);
+    };
+    let workers = Workers {
+        options,
+        initial: state,
+        error: OnceLock::new(),
+        fallback: OnceLock::new(),
+    };
+    // A single scope lets workers share siblings at any depth without waiting at each level.
+    rayon::scope(|scope| workers.link_subtree(scope, first, pending));
+    match workers.error.into_inner() {
+        Some(err) => Err(err),
+        None => Ok(workers.fallback.into_inner().unwrap_or(state)),
+    }
+}
+
+/// State shared by the workers linking a batch of subtrees.
+#[cfg(feature = "rayon")]
+struct Workers<'a, F> {
+    options: &'a LinkOptions<'a, F>,
+    initial: LinkState,
+    error: OnceLock<LinkError>,
+    fallback: OnceLock<LinkState>,
+}
+
+#[cfg(feature = "rayon")]
+impl<F: Fn(&Path) -> bool + Sync> Workers<'_, F> {
+    /// Link a subtree, sharing its siblings with other workers.
+    fn link_subtree<'scope>(
+        &'scope self,
+        scope: &rayon::Scope<'scope>,
+        mut subtree: Subtree,
+        pending: &mut Vec<Subtree>,
+    ) {
+        while self.error.get().is_none() {
+            for sibling in pending.drain(..) {
+                scope.spawn(move |scope| self.link_subtree(scope, sibling, &mut Vec::new()));
+            }
+
+            let state = self.fallback.get().copied().unwrap_or(self.initial);
+            match self.link_children(&subtree, state, pending) {
+                Ok(next) if next.mode != state.mode => {
+                    let _ = self.fallback.set(next);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    let _ = self.error.set(err);
+                    return;
+                }
+            }
+            // Keep one child on this worker and reuse the queue for its children.
+            let Some(child) = pending.pop() else {
+                return;
+            };
+            subtree = child;
+        }
+    }
+
+    /// Link one level of a fresh directory and queue its newly created subdirectories.
+    fn link_children(
+        &self,
+        subtree: &Subtree,
+        mut state: LinkState,
+        pending: &mut Vec<Subtree>,
+    ) -> Result<LinkState, LinkError> {
+        let Subtree { src, dst } = subtree;
+        // A directory may have been replaced by a symlink while it was queued.
+        // Check before calling read_dir, which would follow the symlink.
+        if !fs_err::symlink_metadata(src)?.is_dir() {
+            return Err(LinkError::SourceNotDirectory { path: src.clone() });
+        }
+        let mut split = true;
+        // WalkDir would open child directories even if we immediately skipped them.
+        for entry in fs_err::read_dir(src)? {
+            if self.error.get().is_some() {
+                break;
+            }
+            let entry = entry?;
+            let from = entry.path();
+            let to = dst.join(from.file_name().expect("directory entry has a filename"));
+            if !entry.file_type()?.is_dir() {
+                state = link_file(&from, &to, state, self.options)?;
+            } else if split && fs_err::create_dir(&to).is_ok() {
+                pending.push(Subtree { src: from, dst: to });
+            } else {
+                // The existing directory could alias a queued sibling. Merge in traversal order.
+                for Subtree { src, dst } in pending.drain(..) {
+                    state = link_entries(&src, &dst, state, self.options, WalkKind::Subtree)?;
+                }
+                split = false;
+                state = link_entries(&from, &to, state, self.options, WalkKind::Subtree)?;
+            }
+        }
+        Ok(state)
+    }
 }
 
 fn warn_copy_fallback(link: &str) {
