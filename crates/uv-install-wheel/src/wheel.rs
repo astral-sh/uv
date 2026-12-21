@@ -237,13 +237,14 @@ impl DistInfoName {
 /// An unpacked wheel whose data directories cannot overwrite a reserved script.
 pub(crate) struct ValidatedWheel<'wheel> {
     path: &'wheel Path,
+    dist_info_name: &'wheel DistInfoName,
 }
 
 impl<'wheel> ValidatedWheel<'wheel> {
     pub(crate) fn new(
         layout: &Layout,
         wheel: &'wheel Path,
-        dist_info_name: &DistInfoName,
+        dist_info_name: &'wheel DistInfoName,
     ) -> Result<Self, Error> {
         let data_dir = wheel.join(dist_info_name.data_dir_name());
         for (source, destination) in [
@@ -268,11 +269,18 @@ impl<'wheel> ValidatedWheel<'wheel> {
             }
         }
 
-        Ok(Self { path: wheel })
+        Ok(Self {
+            path: wheel,
+            dist_info_name,
+        })
     }
 
     pub(crate) fn as_path(&self) -> &Path {
         self.path
+    }
+
+    pub(crate) fn dist_info_name(&self) -> &DistInfoName {
+        self.dist_info_name
     }
 }
 
