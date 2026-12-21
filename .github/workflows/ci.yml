@@ -26,7 +26,7 @@ jobs:
   check-cargo-vet:
     name: "check / crates"
     needs: plan
-    uses: astral-sh/github-actions/.github/workflows/cargo-vet.yml@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
+    uses: astral-sh/github-actions/.github/workflows/cargo-vet.yml@a1219d234dc374e5d5724f1295a66c59dd51e6d2 # 2026.12.19.0
     with:
       runner: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-4' || 'ubuntu-latest' }}
       workspaces: ${{ needs.plan.outputs.cargo-vet-workspaces }}
@@ -46,7 +46,7 @@ jobs:
     if: ${{ github.event_name == 'pull_request' && github.repository == 'astral-sh/uv' && github.event.pull_request.head.repo.full_name == github.repository && needs.plan.outputs.review-security == 'true' }}
     # N.B. despite setting this, Depot jobs allow cache writes directly through the API
     cache-mode: read
-    uses: astral-sh/github-actions/.github/workflows/pull-request-security-review.yml@ff43423cbbeb19ef26cde92fe1636bcf871232cc # 2026.12.16.0
+    uses: astral-sh/github-actions/.github/workflows/pull-request-security-review.yml@a1219d234dc374e5d5724f1295a66c59dd51e6d2 # 2026.12.19.0
     secrets:
       OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
       OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
@@ -141,7 +141,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/github-actions/cargo-cooldowns@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
+      - uses: astral-sh/github-actions/cargo-cooldowns@a1219d234dc374e5d5724f1295a66c59dd51e6d2 # 2026.12.19.0
         with:
           policy: .github/cargo-cooldowns.toml
 
