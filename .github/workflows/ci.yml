@@ -26,7 +26,7 @@ jobs:
   check-cargo-vet:
     name: "check / crates"
     needs: plan
-    uses: astral-sh/github-actions/.github/workflows/cargo-vet.yml@a1219d234dc374e5d5724f1295a66c59dd51e6d2 # 2026.12.19.0
+    uses: astral-sh/github-actions/.github/workflows/cargo-vet.yml@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
     with:
       runner: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-4' || 'ubuntu-latest' }}
       workspaces: ${{ needs.plan.outputs.cargo-vet-workspaces }}
