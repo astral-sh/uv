@@ -89,8 +89,8 @@ jobs:
               (if .side == "LEFT" then $base else $head end) as $revision
               | (.path | split("/") | map(@uri) | join("/")) as $path
               | (if .start_line then "L\(.start_line)-L\(.line)" else "L\(.line)" end) as $lines
-              | "[`\($path)#\($lines)`](\($repo)/blob/\($revision)/\($path)#\($lines))"
-                + (if .side == "LEFT" then " (before change)" else "" end);
+              | (if .side == "LEFT" then "_Before this change_\n\n" else "" end)
+                + "\($repo)/blob/\($revision)/\($path)#\($lines)";
 
             {
               commit_oid: $head,
