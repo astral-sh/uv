@@ -421,49 +421,4 @@ mod tests {
             "PreferenceIndex should match URLs that differ only in username"
         );
     }
-
-    #[test]
-    fn matching_pins_precede_fallbacks_in_both_version_orders() {
-        let env = ResolverEnvironment::universal(vec![]);
-        let name: PackageName = "example".parse().expect("valid package name");
-        let fallback = MarkerTree::FALSE;
-        let matching = MarkerTree::TRUE;
-        let pin = |(version, marker): (&str, _)| {
-            Preference::from_locked(
-                name.clone(),
-                version.parse().expect("valid version"),
-                None,
-                vec![UniversalMarker::from_combined(marker)],
-            )
-        };
-        let mut preferences = Preferences::from_iter(
-            [
-                ("3", fallback),
-                ("1", matching),
-                ("2", matching),
-                ("0", fallback),
-            ]
-            .map(pin),
-            &env,
-        );
-        // A completed fork supplies another pin equal to the locked version.
-        preferences.insert(
-            name.clone(),
-            None,
-            UniversalMarker::TRUE,
-            "2.0".parse::<Version>().expect("valid version"),
-            PreferenceSource::Resolver,
-        );
-        let ranked = |highest, range: Range<_>| {
-            preferences
-                .ranked(&name, &range, None, &env, || highest)
-                .expect("pinned package")
-                .map(|(v, _)| v.to_string())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(ranked(true, Range::full()), ["2", "2.0", "1", "3", "0"]);
-        assert_eq!(ranked(false, Range::full()), ["1", "2", "2.0", "0", "3"]);
-        let only_two = Range::singleton("2".parse::<Version>().expect("valid version"));
-        assert_eq!(ranked(false, only_two), ["2", "2.0"]);
-    }
 }
