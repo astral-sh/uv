@@ -90,7 +90,7 @@ version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40c48f72fd53cd289104fc64099abca73db4166ad86ea0b4341abe65af83dadc"
 dependencies = [
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -101,7 +101,7 @@ checksum = "291e6a250ff86cd4a820112fb8898808a366d8f9f58ce16d1f538353ad55747d"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -725,7 +725,7 @@ dependencies = [
  "maybe-owned",
  "rustix",
  "rustix-linux-procfs",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
  "winx",
 ]
 
@@ -1387,7 +1387,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1539,14 +1539,14 @@ dependencies = [
 
 [[package]]
 name = "env_logger"
-version = "0.11.11"
+version = "0.11.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de671bd27a75a797dc9ae289ba1e77276e75e2026408aab65185384e2d5cd3f6"
+checksum = "82bdfc6e01c305a3ea46ed815b06ac0b379d7c5eac588fa4464048d731c4dcdf"
 dependencies = [
  "anstream",
  "anstyle",
  "env_filter",
- "jiff",
+ "jiff 1.1.1",
  "log",
 ]
 
@@ -2374,7 +2374,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20fd6de4ccfcc187e38bc21cfa543cb5a302cb86a8b114eb7f0bf0dc9f8ac00f"
 dependencies = [
  "io-lifetimes 3.0.1",
- "windows-sys 0.60.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2452,14 +2452,28 @@ version = "0.2.43"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "26699905cc795a23e3949585cc7ba3ee8ade090872a27e4316304a777297894a"
 dependencies = [
- "jiff-core",
- "jiff-static",
+ "jiff-core 0.1.8",
+ "jiff-static 0.2.43",
  "jiff-tzdb-platform",
  "log",
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "jiff"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
+dependencies = [
+ "jiff-core 1.1.1",
+ "jiff-static 1.1.1",
+ "log",
+ "portable-atomic",
+ "portable-atomic-util",
+ "serde_core",
 ]
 
 [[package]]
@@ -2472,15 +2486,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "jiff-core"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
+dependencies = [
+ "log",
+]
+
+[[package]]
 name = "jiff-static"
 version = "0.2.43"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4b4ff49b2887190c760b86207b55cdcaabbdecaf7a0660d68aa2ed6f652abf0a"
 dependencies = [
- "jiff-core",
+ "jiff-core 0.1.8",
  "proc-macro2",
  "quote",
  "syn 2.0.118",
+]
+
+[[package]]
+name = "jiff-static"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b59343d353d716f83000dd6cb7aad197cdb44001e4ada78d71f93d4e57bb851b"
+dependencies = [
+ "jiff-core 1.1.1",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -2574,7 +2609,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cde48f36530cbd91b65f050101e6c056d6eb743cea2a8f0f19beef69c6742ff8"
 dependencies = [
  "scopeguard",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2814,7 +2849,7 @@ version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "536bfad37a309d62069485248eeaba1e8d9853aaf951caaeaed0585a95346f08"
 dependencies = [
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2887,7 +2922,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3731,7 +3766,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "rustix",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3868,7 +3903,7 @@ dependencies = [
  "hex",
  "hmac 0.13.0",
  "http",
- "jiff",
+ "jiff 0.2.43",
  "log",
  "percent-encoding",
  "rsa",
@@ -4696,7 +4731,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a766e1110788c36f4fa1c2b71b387a7815aa65f88ce0229841826633d93723e"
 dependencies = [
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4913,7 +4948,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
  "rustix",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5455,7 +5490,7 @@ checksum = "f2f6fb2847f6742cd76af783a2a2c49e9375d0a111c7bef6f71cd9e738c72d6e"
 dependencies = [
  "memoffset",
  "tempfile",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5727,7 +5762,7 @@ dependencies = [
  "http",
  "indexmap",
  "insta",
- "jiff",
+ "jiff 0.2.43",
  "reqwest",
  "rkyv",
  "rustc-hash",
@@ -5827,7 +5862,7 @@ dependencies = [
  "flate2",
  "fs-err",
  "futures",
- "jiff",
+ "jiff 0.2.43",
  "rustc-hash",
  "serde_json",
  "sha2 0.11.0",
@@ -5876,7 +5911,7 @@ dependencies = [
  "astral-reqwest-retry",
  "fs-err",
  "futures",
- "jiff",
+ "jiff 0.2.43",
  "reqwest",
  "serde",
  "serde_json",
@@ -6116,7 +6151,7 @@ dependencies = [
  "clap_complete_command",
  "fs-err",
  "insta",
- "jiff",
+ "jiff 0.2.43",
  "rustc-hash",
  "serde",
  "test-case",
@@ -6167,7 +6202,7 @@ dependencies = [
  "indoc",
  "insta",
  "itertools 0.14.0",
- "jiff",
+ "jiff 0.2.43",
  "owo-colors",
  "percent-encoding",
  "rcgen",
@@ -6262,7 +6297,7 @@ dependencies = [
  "fs-err",
  "indexmap",
  "insta",
- "jiff",
+ "jiff 0.2.43",
  "reqwest",
  "rustc-hash",
  "same-file",
@@ -6497,7 +6532,7 @@ dependencies = [
  "indoc",
  "insta",
  "itertools 0.14.0",
- "jiff",
+ "jiff 0.2.43",
  "memchr",
  "owo-colors",
  "percent-encoding",
@@ -6893,7 +6928,7 @@ dependencies = [
  "insta",
  "iri-string",
  "itertools 0.14.0",
- "jiff",
+ "jiff 0.2.43",
  "memchr",
  "owo-colors",
  "percent-encoding",
@@ -7243,7 +7278,7 @@ dependencies = [
  "indicatif",
  "indoc",
  "itertools 0.14.0",
- "jiff",
+ "jiff 0.2.43",
  "owo-colors",
  "rustc-hash",
  "serde",
@@ -7406,7 +7441,7 @@ dependencies = [
  "indoc",
  "insta",
  "itertools 0.14.0",
- "jiff",
+ "jiff 0.2.43",
  "petgraph",
  "rkyv",
  "rustc-hash",
@@ -7718,7 +7753,7 @@ dependencies = [
  "fs-err",
  "indicatif",
  "itertools 0.14.0",
- "jiff",
+ "jiff 0.2.43",
  "owo-colors",
  "rkyv",
  "thiserror",
@@ -7765,7 +7800,7 @@ dependencies = [
  "indexmap",
  "insta",
  "itertools 0.14.0",
- "jiff",
+ "jiff 0.2.43",
  "owo-colors",
  "papaya",
  "petgraph",
