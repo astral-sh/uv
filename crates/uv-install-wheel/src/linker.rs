@@ -282,15 +282,21 @@ struct WheelLinkPolicy<'a> {
 
 impl LinkPolicy for WheelLinkPolicy<'_> {
     fn order(&self, name: &Path, file_type: FileType) -> LinkOrder {
-        if !file_type.is_dir() {
-            // Python runs .pth files at startup, so link the modules they import first.
-            return if name.extension().is_some_and(|ext| ext == "pth") {
-                LinkOrder::Deferred
-            } else {
-                LinkOrder::Serial
-            };
-        }
-        if name == self.dist_info_name {
+        // Startup hooks can import modules from paths added by .pth files, so defer them together.
+        let is_startup_hook = if file_type.is_dir() {
+            name.as_os_str() == "sitecustomize"
+        } else {
+            name.as_os_str() == "sitecustomize.py"
+                || name
+                    .extension()
+                    .is_some_and(|ext| ext == "pth" || ext == "start")
+        };
+
+        if is_startup_hook {
+            LinkOrder::Deferred
+        } else if !file_type.is_dir() {
+            LinkOrder::Serial
+        } else if name == self.dist_info_name {
             LinkOrder::Last
         } else if name
             .as_os_str()
