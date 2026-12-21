@@ -91,7 +91,12 @@ jobs:
       cargo-vet-workspaces: ${{ steps.cargo-vet.outputs.workspaces }}
       test-code: ${{ steps.plan.outputs.test_code }}
       review-security: ${{ steps.plan.outputs.review_security }}
-      code-quality-review: ${{ steps.code-quality-review.outputs.format }}
+      code-quality-review: >-
+        ${{
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          (github.repository == 'astral-sh/uv-dev' && 'comment' || steps.code-quality-review.outputs.format) || ''
+        }}
       check-schema: ${{ steps.plan.outputs.check_schema }}
       check-crates-policies: ${{ steps.plan.outputs.check_crates_policies }}
       require-check-release: ${{ steps.plan.outputs.require_check_release }}
@@ -131,12 +136,10 @@ jobs:
           UV_PYTHON_DOWNLOADS_JSON_URL: ${{ github.workspace }}/crates/uv-python-managed/download-metadata.json
         run: uv run --script scripts/cargo-vet-workspaces.py >> "$GITHUB_OUTPUT"
 
-      - name: "Select code quality review format"
+      - name: "Validate code quality review preferences"
         id: code-quality-review
-        if: >-
-          github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
-          (github.repository == 'astral-sh/uv' || github.repository == 'astral-sh/uv-dev')
+        # Validate changes from forks too. Only same-repository PRs get a review.
+        if: github.repository == 'astral-sh/uv' && (github.event_name == 'pull_request' || github.event_name == 'push')
         env:
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         shell: python3 -I {0}
@@ -145,17 +148,14 @@ jobs:
           import os
           import subprocess
 
-          if os.environ["GITHUB_REPOSITORY"] == "astral-sh/uv-dev":
-              review = "comment"
-          else:
-              path = ".github/code-quality-reviews.json"
-              revision = os.environ["GITHUB_SHA"]
-              authors = json.loads(subprocess.check_output(["git", "show", f"{revision}:{path}"]))
-              if not isinstance(authors, dict) or any(mode not in ("comment", "artifact") for mode in authors.values()):
-                  raise SystemExit(f'Expected {path} to map logins to "comment" or "artifact".')
-              formats = {login.lower(): mode for login, mode in authors.items()}
-              review = formats.get(os.environ["PR_AUTHOR"].lower(), "")
+          path = ".github/code-quality-reviews.json"
+          revision = os.environ["GITHUB_SHA"]
+          authors = json.loads(subprocess.check_output(["git", "show", f"{revision}:{path}"]))
+          if not isinstance(authors, dict) or any(mode not in ("comment", "artifact") for mode in authors.values()):
+              raise SystemExit(f'Expected {path} to map logins to "comment" or "artifact".')
 
+          formats = {login.lower(): mode for login, mode in authors.items()}
+          review = formats.get(os.environ.get("PR_AUTHOR", "").lower(), "")
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               print(f"format={review}", file=output)
 
