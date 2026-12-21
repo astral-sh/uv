@@ -3,7 +3,6 @@ use std::ops::Bound;
 
 use either::Either;
 use itertools::Itertools;
-use smallvec::SmallVec;
 use tracing::{debug, trace};
 
 use uv_configuration::IndexStrategy;
@@ -13,7 +12,7 @@ use uv_pep440::Version;
 use uv_platform_tags::Tags;
 use uv_types::InstalledPackagesProvider;
 
-use crate::preferences::{Entry, PreferenceSource, Preferences};
+use crate::preferences::{PreferenceSource, Preferences};
 use crate::prerelease::{PrereleaseSelection, PrereleaseStrategy};
 use crate::prioritized_distribution::{
     CompatibleDist, IncompatibleDist, IncompatibleSource, IncompatibleWheel, PrioritizedDist,
@@ -173,15 +172,11 @@ impl CandidateSelector {
         compatible
     }
 
-    /// If the package has a preference, an existing version from an existing lockfile or a version
-    /// from a sibling fork, and the preference satisfies the current range, use that.
+    /// Return the first preferred version we can use for this package.
     ///
-    /// We try to find a resolution that, depending on the input, does not diverge from the
-    /// lockfile or matches a sibling fork. We try an exact match for the current markers (fork
-    /// or specific) first, to ensure stability with repeated locking. If that doesn't work, we
-    /// fall back to preferences that don't match in hopes of still resolving different forks into
-    /// the same version; A solution with less different versions is more desirable than one where
-    /// we may have more recent version in some cases, but overall more versions.
+    /// To keep repeated locks stable, [`Preferences::ranked`] tries pins whose markers overlap
+    /// the current fork first. If none work, reusing a pin from another fork can reduce the
+    /// number of distinct versions in the lockfile.
     fn get_preferred<'a, InstalledPackages: InstalledPackagesProvider>(
         &'a self,
         package_name: &'a PackageName,
@@ -195,81 +190,11 @@ impl CandidateSelector {
         env: &ResolverEnvironment,
         tags: Option<&'a Tags>,
     ) -> Option<Candidate<'a>> {
-        let preferences = preferences.get(package_name);
+        let preferences = preferences.ranked(package_name, range, index, env, || {
+            self.use_highest_version(package_name, env)
+        })?;
 
-        // If there are multiple preferences for the same package, we need to sort them by priority.
-        let preferences = match preferences {
-            [] => return None,
-            [entry] => {
-                // Filter out preferences that map to a conflicting index.
-                if index.is_some_and(|index| !entry.index().matches(index)) {
-                    return None;
-                }
-                Either::Left(std::iter::once((entry.pin().version(), entry.source())))
-            }
-            [..] => {
-                type Entries<'a> = SmallVec<[&'a Entry; 3]>;
-
-                let mut preferences = preferences.iter().collect::<Entries>();
-
-                // Filter out preferences that map to a conflicting index.
-                preferences.retain(|entry| index.is_none_or(|index| entry.index().matches(index)));
-
-                // Sort the preferences by priority.
-                let highest = self.use_highest_version(package_name, env);
-                preferences.sort_by_key(|entry| {
-                    let marker = entry.marker();
-
-                    // Prefer preferences that match the current environment.
-                    let matches_env = env.included_by_marker(marker.pep508());
-
-                    // Prefer the latest (or earliest) version.
-                    let version = if highest {
-                        Either::Left(entry.pin().version())
-                    } else {
-                        Either::Right(std::cmp::Reverse(entry.pin().version()))
-                    };
-
-                    std::cmp::Reverse((matches_env, version))
-                });
-
-                Either::Right(
-                    preferences
-                        .into_iter()
-                        .map(|entry| (entry.pin().version(), entry.source())),
-                )
-            }
-        };
-
-        Self::get_preferred_from_iter(
-            preferences,
-            package_name,
-            range,
-            version_maps,
-            installed_packages,
-            reinstall,
-            prerelease_selection,
-            tags,
-        )
-    }
-
-    /// Return the first preference that satisfies the current range and is allowed.
-    fn get_preferred_from_iter<'a, InstalledPackages: InstalledPackagesProvider>(
-        preferences: impl Iterator<Item = (&'a Version, PreferenceSource)>,
-        package_name: &'a PackageName,
-        range: &Range<Version>,
-        version_maps: &'a [VersionMap],
-        installed_packages: &'a InstalledPackages,
-        reinstall: bool,
-        prerelease_selection: PrereleaseSelection,
-        tags: Option<&Tags>,
-    ) -> Option<Candidate<'a>> {
         for (version, source) in preferences {
-            // Respect the version range for this requirement.
-            if !range.contains(version) {
-                continue;
-            }
-
             // Check for a locally installed distribution that matches the preferred version, unless
             // we have to reinstall, in which case we can't reuse an already-installed distribution.
             if !reinstall {
