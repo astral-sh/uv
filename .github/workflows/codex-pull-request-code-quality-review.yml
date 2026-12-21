@@ -1,6 +1,10 @@
 # Keep Codex in a separate workflow so it cannot obtain the STS token used to publish reviews.
 on:
   workflow_call:
+    inputs:
+      publish-artifact:
+        type: boolean
+        required: true
     secrets:
       OPENAI_IDENTITY_PROVIDER_ID:
         required: true
@@ -9,6 +13,8 @@ on:
     outputs:
       result:
         value: ${{ jobs.review.outputs.result }}
+      merge-base:
+        value: ${{ jobs.review.outputs.merge-base }}
 
 permissions: {}
 
@@ -32,6 +38,7 @@ jobs:
       pull-requests: read
     outputs:
       result: ${{ steps.review.outputs.final-message }}
+      merge-base: ${{ steps.artifact.outputs.merge-base }}
     steps:
       - name: "Checkout caller repository"
         uses: astral-sh/github-actions/pull-request-review/checkout@a1219d234dc374e5d5724f1295a66c59dd51e6d2 # 2026.12.19.0
@@ -96,6 +103,20 @@ jobs:
           PULL_REQUEST_NUMBER: ${{ github.event.pull_request.number }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+
+      - name: "Prepare the artifact review"
+        id: artifact
+        if: inputs.publish-artifact
+        run: |
+          # Links to removed lines need the merge base used for the diff.
+          jaq -r '"merge-base=\(.base)"' "$REVIEW_CONFIG/context/revisions.json" >> "$GITHUB_OUTPUT"
+
+          cat >> "$REVIEW_CONFIG/prompt.md" <<'EOF'
+
+          This review replaces the previous report on each push. For this report, override the
+          instruction to omit repeats. Include all findings still actionable at this revision,
+          even if reported before. Respect corrections, withdrawals, and deferrals.
+          EOF
 
       # codex-action configures these only on GitHub-hosted runners.
       - name: "Enable Linux user namespaces for bubblewrap"
