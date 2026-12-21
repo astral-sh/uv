@@ -1,7 +1,7 @@
 //! Utilities for linking a file or directory with various options and automated fallback (e.g., to
 //! copying) when link methods are unsupported.
 
-use std::ffi::OsStr;
+use std::fs::FileType;
 use std::io;
 use std::path::{Path, PathBuf};
 #[cfg(feature = "rayon")]
@@ -75,14 +75,7 @@ pub enum OnExistingDirectory {
 /// Returns the [`LinkMode`] that was actually used, which may differ from the requested mode if a
 /// fallback was needed, e.g., if hard linking was requested but the source and destination are on
 /// different filesystems.
-pub fn link_dir<F>(
-    src: &Path,
-    dst: &Path,
-    options: &LinkOptions<'_, F>,
-) -> Result<LinkMode, LinkError>
-where
-    F: Fn(&Path) -> bool + Sync,
-{
+pub fn link_dir(src: &Path, dst: &Path, options: &LinkOptions<'_>) -> Result<LinkMode, LinkError> {
     match options.mode {
         LinkMode::Clone => clone_dir(src, dst, options),
         mode => walk_and_link(src, dst, mode, options),
@@ -132,61 +125,65 @@ impl CopyLocks {
     }
 }
 
+/// How to link a top-level entry and its contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkOrder {
+    /// Link the entry in traversal order, walking its contents serially.
+    Serial,
+    /// Link the entry in traversal order, allowing workers to share its subdirectories.
+    Parallel,
+    /// Link the entry after all other entries.
+    Last,
+}
+
+/// Controls traversal and file copying when linking a directory tree.
+pub trait LinkPolicy: Sync {
+    /// Choose the order for a top-level entry by its name and file type.
+    ///
+    /// The order applies to the entire subtree. Nested entries are never classified separately.
+    fn order(&self, _name: &Path, _file_type: FileType) -> LinkOrder {
+        LinkOrder::Serial
+    }
+
+    /// Whether a file needs a writable copy independent of its source.
+    ///
+    /// Hardlink and symlink modes check the source path of each file. Workers may call this
+    /// concurrently when linking subdirectories in parallel.
+    fn needs_mutable_copy(&self, _path: &Path) -> bool {
+        false
+    }
+}
+
+struct DefaultLinkPolicy;
+
+impl LinkPolicy for DefaultLinkPolicy {}
+
 /// Options for directory link operations.
-#[derive(Debug)]
-pub struct LinkOptions<'a, F = fn(&Path) -> bool> {
+pub struct LinkOptions<'a> {
     /// The linking strategy to use.
     mode: LinkMode,
-    /// Predicate that returns `true` for files that need a mutable (safe to
-    /// write) copy. Only applied in [`LinkMode::Hardlink`] and [`LinkMode::Symlink`] modes.
-    needs_mutable_copy: F,
+    policy: &'a dyn LinkPolicy,
     /// Optional locks for synchronized copying during concurrent operations.
     copy_locks: Option<&'a CopyLocks>,
     /// What to do when the destination directory already exists.
     on_existing_directory: OnExistingDirectory,
-    /// Allow workers to share newly created subdirectories.
-    parallel: bool,
-    /// Name of the top-level directory to link last.
-    deferred_directory: Option<&'a OsStr>,
 }
 
-impl LinkOptions<'static> {
+impl<'a> LinkOptions<'a> {
     /// Create new link options with the given mode.
     pub fn new(mode: LinkMode) -> Self {
         Self {
             mode,
-            needs_mutable_copy: |_| false,
+            policy: &DefaultLinkPolicy,
             copy_locks: None,
             on_existing_directory: OnExistingDirectory::default(),
-            parallel: false,
-            deferred_directory: None,
         }
     }
-}
 
-impl<'a, F> LinkOptions<'a, F> {
-    /// Set a predicate for files that need to be writable after linking.
-    ///
-    /// Should be used for cases where the destination file will be mutated after linking and
-    /// changes to the source file are undesirable.
-    ///
-    /// Files matching this predicate will use [`LinkMode::Copy`] instead when using
-    /// [`LinkMode::Hardlink`] or [`LinkMode::Symlink`] are requested.
-    ///
-    /// Has no effect when using [`LinkMode::Copy`] or [`LinkMode::Clone`], since the linked file is
-    /// already mutable without affecting source.
-    pub fn with_mutable_copy_filter<G>(self, f: G) -> LinkOptions<'a, G>
-    where
-        G: Fn(&Path) -> bool,
-    {
-        LinkOptions {
-            mode: self.mode,
-            needs_mutable_copy: f,
-            copy_locks: self.copy_locks,
-            on_existing_directory: self.on_existing_directory,
-            parallel: self.parallel,
-            deferred_directory: self.deferred_directory,
-        }
+    /// Set the policy for traversal order and mutable copies.
+    #[must_use]
+    pub fn with_policy(self, policy: &'a dyn LinkPolicy) -> Self {
+        Self { policy, ..self }
     }
 
     /// Set the locks for synchronized copying.
@@ -210,30 +207,8 @@ impl<'a, F> LinkOptions<'a, F> {
         }
     }
 
-    /// Allow Rayon workers to link newly created subdirectories in parallel when merging.
-    #[cfg(feature = "rayon")]
-    #[must_use]
-    pub fn with_parallel_traversal(self) -> Self {
-        Self {
-            parallel: true,
-            ..self
-        }
-    }
-
-    /// Link the named top-level directory after the rest of the tree.
-    #[must_use]
-    pub fn with_deferred_directory(self, name: &'a OsStr) -> Self {
-        Self {
-            deferred_directory: Some(name),
-            ..self
-        }
-    }
-
     /// Copy a file, using synchronized copy if locks are configured.
-    fn copy_file(&self, from: &Path, to: &Path) -> io::Result<()>
-    where
-        F: Fn(&Path) -> bool,
-    {
+    fn copy_file(&self, from: &Path, to: &Path) -> io::Result<()> {
         if let Some(copy_locks) = self.copy_locks {
             copy_locks.synchronized_copy(from, to)
         } else {
@@ -361,10 +336,7 @@ pub enum LinkError {
 /// On macOS with APFS, tries to clone the entire directory in a single syscall.
 /// On all platforms, falls through to [`walk_and_link`] for per-file linking with
 /// automatic fallback.
-fn clone_dir<F>(src: &Path, dst: &Path, options: &LinkOptions<'_, F>) -> Result<LinkMode, LinkError>
-where
-    F: Fn(&Path) -> bool + Sync,
-{
+fn clone_dir(src: &Path, dst: &Path, options: &LinkOptions<'_>) -> Result<LinkMode, LinkError> {
     // On macOS, try to clone the entire directory in one syscall.
     #[cfg(target_os = "macos")]
     {
@@ -388,15 +360,12 @@ where
 ///
 /// The [`LinkState`] tracks the active strategy and automatically falls back via
 /// [`LinkState::next_mode`] as needed.
-fn walk_and_link<F>(
+fn walk_and_link(
     src: &Path,
     dst: &Path,
     mode: LinkMode,
-    options: &LinkOptions<'_, F>,
-) -> Result<LinkMode, LinkError>
-where
-    F: Fn(&Path) -> bool + Sync,
-{
+    options: &LinkOptions<'_>,
+) -> Result<LinkMode, LinkError> {
     let state = LinkState::new(mode);
     link_entries(src, dst, state, options, WalkKind::Root).map(|state| state.mode)
 }
@@ -408,20 +377,16 @@ enum WalkKind {
 }
 
 /// Link the tree rooted at `src` into `dst` and return the link state for the next entry.
-fn link_entries<F>(
+fn link_entries(
     src: &Path,
     dst: &Path,
     mut state: LinkState,
-    options: &LinkOptions<'_, F>,
+    options: &LinkOptions<'_>,
     kind: WalkKind,
-) -> Result<LinkState, LinkError>
-where
-    F: Fn(&Path) -> bool + Sync,
-{
+) -> Result<LinkState, LinkError> {
     let root = kind == WalkKind::Root;
     #[cfg(feature = "rayon")]
     let parallel = root
-        && options.parallel
         && options.on_existing_directory == OnExistingDirectory::Merge
         && !options.mode.is_symlink()
         && uv_threads::has_rayon_workers();
@@ -430,7 +395,7 @@ where
     let mut pending = Vec::new();
     #[cfg(feature = "rayon")]
     let mut split_directory = false;
-    let mut deferred = None;
+    let mut last = Vec::new();
     let mut entries = WalkDir::new(src).follow_root_links(root).into_iter();
     while let Some(entry) = entries.next() {
         let entry = entry.map_err(|err| LinkError::WalkDir {
@@ -441,22 +406,29 @@ where
         let relative = path.strip_prefix(src).expect("walkdir starts with root");
         let target = dst.join(relative);
 
-        // Finish each top-level tree before touching the next entry. A failure in the
-        // tree should still prevent us from overwriting a later file in site-packages.
-        #[cfg(feature = "rayon")]
-        if parallel && entry.depth() == 1 {
-            state = link_subtrees(&mut pending, state, options)?;
-            split_directory = true;
+        if root && entry.depth() == 1 {
+            // Finish the previous tree before we can overwrite a later top-level file.
+            #[cfg(feature = "rayon")]
+            if parallel {
+                state = link_subtrees(&mut pending, state, options)?;
+            }
+            let order = options.policy.order(relative, entry.file_type());
+            #[cfg(feature = "rayon")]
+            {
+                split_directory = parallel && order == LinkOrder::Parallel;
+            }
+            if order == LinkOrder::Last {
+                let file_type = entry.file_type();
+                if file_type.is_dir() {
+                    entries.skip_current_dir();
+                }
+                last.push((entry.into_path(), target, file_type));
+                continue;
+            }
         }
 
         if !entry.file_type().is_dir() {
             state = link_file(path, &target, state, options)?;
-            continue;
-        }
-
-        if root && entry.depth() == 1 && options.deferred_directory == Some(entry.file_name()) {
-            deferred = Some((entry.into_path(), target));
-            entries.skip_current_dir();
             continue;
         }
 
@@ -487,8 +459,12 @@ where
     if root {
         state = link_subtrees(&mut pending, state, options)?;
     }
-    if let Some((from, to)) = deferred {
-        state = link_entries(&from, &to, state, options, WalkKind::Subtree)?;
+    for (from, to, file_type) in last {
+        state = if file_type.is_dir() {
+            link_entries(&from, &to, state, options, WalkKind::Subtree)?
+        } else {
+            link_file(&from, &to, state, options)?
+        };
     }
     Ok(state)
 }
@@ -504,10 +480,10 @@ struct Subtree {
 ///
 /// Return the first reported error or the updated link state.
 #[cfg(feature = "rayon")]
-fn link_subtrees<F: Fn(&Path) -> bool + Sync>(
+fn link_subtrees(
     pending: &mut Vec<Subtree>,
     state: LinkState,
-    options: &LinkOptions<'_, F>,
+    options: &LinkOptions<'_>,
 ) -> Result<LinkState, LinkError> {
     let Some(first) = pending.pop() else {
         return Ok(state);
@@ -528,15 +504,15 @@ fn link_subtrees<F: Fn(&Path) -> bool + Sync>(
 
 /// State shared by the workers linking a batch of subtrees.
 #[cfg(feature = "rayon")]
-struct Workers<'a, F> {
-    options: &'a LinkOptions<'a, F>,
+struct Workers<'a> {
+    options: &'a LinkOptions<'a>,
     initial: LinkState,
     error: OnceLock<LinkError>,
     fallback: OnceLock<LinkState>,
 }
 
 #[cfg(feature = "rayon")]
-impl<F: Fn(&Path) -> bool + Sync> Workers<'_, F> {
+impl Workers<'_> {
     /// Link a subtree, sharing its siblings with other workers.
     fn link_subtree<'scope>(
         &'scope self,
@@ -620,15 +596,12 @@ fn warn_copy_fallback(link: &str) {
 /// Returns the (possibly updated) state for the next file. When a strategy fails, it
 /// transitions to [`LinkState::next_mode`] and re-dispatches through this function so the
 /// fallback chain is followed automatically.
-fn link_file<F>(
+fn link_file(
     path: &Path,
     target: &Path,
     state: LinkState,
-    options: &LinkOptions<'_, F>,
-) -> Result<LinkState, LinkError>
-where
-    F: Fn(&Path) -> bool,
-{
+    options: &LinkOptions<'_>,
+) -> Result<LinkState, LinkError> {
     match state.mode {
         LinkMode::Clone => reflink_file_with_fallback(path, target, state, options),
         LinkMode::Hardlink => hardlink_file_with_fallback(path, target, state, options),
@@ -690,15 +663,12 @@ fn reflink_with_permissions(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// Attempt to reflink a single file, falling back via [`link_file`] on failure.
-fn reflink_file_with_fallback<F>(
+fn reflink_file_with_fallback(
     path: &Path,
     target: &Path,
     state: LinkState,
-    options: &LinkOptions<'_, F>,
-) -> Result<LinkState, LinkError>
-where
-    F: Fn(&Path) -> bool,
-{
+    options: &LinkOptions<'_>,
+) -> Result<LinkState, LinkError> {
     match state.attempt {
         LinkAttempt::Initial => match reflink_with_permissions(path, target) {
             Ok(()) => Ok(state.mode_working()),
@@ -783,10 +753,10 @@ where
 
 /// Clone a directory, merging into an existing destination if requested.
 #[cfg(target_os = "macos")]
-fn try_clone_dir_recursive<F>(
+fn try_clone_dir_recursive(
     src: &Path,
     dst: &Path,
-    options: &LinkOptions<'_, F>,
+    options: &LinkOptions<'_>,
     kind: WalkKind,
 ) -> Result<(), LinkError> {
     match reflink_copy::reflink(src, dst) {
@@ -814,69 +784,78 @@ fn try_clone_dir_recursive<F>(
 
 /// Clone a directory by merging into an existing destination.
 #[cfg(target_os = "macos")]
-fn clone_dir_merge<F>(
+fn clone_dir_merge(
     src: &Path,
     dst: &Path,
-    options: &LinkOptions<'_, F>,
+    options: &LinkOptions<'_>,
     kind: WalkKind,
 ) -> Result<(), LinkError> {
-    let mut deferred = None;
+    let mut last = Vec::new();
     for entry in fs_err::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name();
         let src_path = entry.path();
         let dst_path = dst.join(&name);
 
-        if entry.file_type()?.is_dir() {
-            if kind == WalkKind::Root && options.deferred_directory == Some(name.as_os_str()) {
-                deferred = Some((src_path, dst_path));
-                continue;
-            }
-            try_clone_dir_recursive(&src_path, &dst_path, options, WalkKind::Subtree)?;
-        } else {
-            // Try to clone the file
-            match reflink_copy::reflink(&src_path, &dst_path) {
-                Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    let temp_file = tempfile::Builder::new()
-                        .make_in(dst, |temp_path| reflink_copy::reflink(&src_path, temp_path))
-                        .map_err(|err| LinkError::Reflink {
-                            from: src_path.clone(),
-                            to: dst_path.clone(),
-                            err,
-                        })?;
-                    fs_err::rename(temp_file.path(), &dst_path)?;
+        let file_type = entry.file_type()?;
+        if kind == WalkKind::Root {
+            match options.policy.order(Path::new(&name), file_type) {
+                LinkOrder::Last => {
+                    last.push((src_path, dst_path, file_type));
+                    continue;
                 }
-                Err(err) => {
-                    return Err(LinkError::Reflink {
-                        from: src_path,
-                        to: dst_path,
-                        err,
-                    });
-                }
+                LinkOrder::Serial | LinkOrder::Parallel => {}
             }
         }
+        if file_type.is_dir() {
+            try_clone_dir_recursive(&src_path, &dst_path, options, WalkKind::Subtree)?;
+        } else {
+            clone_file(&src_path, &dst_path)?;
+        }
     }
-    if let Some((from, to)) = deferred {
-        try_clone_dir_recursive(&from, &to, options, WalkKind::Subtree)?;
+    for (from, to, file_type) in last {
+        if file_type.is_dir() {
+            try_clone_dir_recursive(&from, &to, options, WalkKind::Subtree)?;
+        } else {
+            clone_file(&from, &to)?;
+        }
     }
     Ok(())
 }
 
+/// Clone a file, atomically replacing any existing destination.
+#[cfg(target_os = "macos")]
+fn clone_file(src: &Path, dst: &Path) -> Result<(), LinkError> {
+    let reflink_error = |err| LinkError::Reflink {
+        from: src.to_path_buf(),
+        to: dst.to_path_buf(),
+        err,
+    };
+    match reflink_copy::reflink(src, dst) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let parent = dst.parent().expect("Link path must have a parent");
+            let temp_file = tempfile::Builder::new()
+                .make_in(parent, |temp_path| reflink_copy::reflink(src, temp_path))
+                .map_err(reflink_error)?;
+            fs_err::rename(temp_file.path(), dst)?;
+            Ok(())
+        }
+        Err(err) => Err(reflink_error(err)),
+    }
+}
+
 /// Attempt to hard link a single file, falling back via [`link_file`] on failure.
 ///
-/// Files matching the [`LinkOptions::needs_mutable_copy`] predicate are always copied
+/// Files matching the [`LinkPolicy::needs_mutable_copy`] predicate are always copied
 /// to avoid mutating the source through a hard link.
-fn hardlink_file_with_fallback<F>(
+fn hardlink_file_with_fallback(
     path: &Path,
     target: &Path,
     state: LinkState,
-    options: &LinkOptions<'_, F>,
-) -> Result<LinkState, LinkError>
-where
-    F: Fn(&Path) -> bool,
-{
-    if (options.needs_mutable_copy)(path) {
+    options: &LinkOptions<'_>,
+) -> Result<LinkState, LinkError> {
+    if options.policy.needs_mutable_copy(path) {
         copy_file(path, target, options)?;
         return Ok(state);
     }
@@ -925,18 +904,15 @@ where
 
 /// Attempt to symlink a single file, falling back via [`link_file`] on failure.
 ///
-/// Files matching the [`LinkOptions::needs_mutable_copy`] predicate are always copied
+/// Files matching the [`LinkPolicy::needs_mutable_copy`] predicate are always copied
 /// to avoid mutating the source through a symlink.
-fn symlink_file_with_fallback<F>(
+fn symlink_file_with_fallback(
     path: &Path,
     target: &Path,
     state: LinkState,
-    options: &LinkOptions<'_, F>,
-) -> Result<LinkState, LinkError>
-where
-    F: Fn(&Path) -> bool,
-{
-    if (options.needs_mutable_copy)(path) {
+    options: &LinkOptions<'_>,
+) -> Result<LinkState, LinkError> {
+    if options.policy.needs_mutable_copy(path) {
         copy_file(path, target, options)?;
         return Ok(state);
     }
@@ -983,10 +959,7 @@ where
 }
 
 /// Replace the destination atomically when merging, since it may link to a shared file.
-fn copy_file<F>(path: &Path, target: &Path, options: &LinkOptions<'_, F>) -> Result<(), LinkError>
-where
-    F: Fn(&Path) -> bool,
-{
+fn copy_file(path: &Path, target: &Path, options: &LinkOptions<'_>) -> Result<(), LinkError> {
     if options.on_existing_directory == OnExistingDirectory::Merge {
         return atomic_copy_overwrite(path, target);
     }
@@ -1135,6 +1108,14 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
     use test_case::test_case;
+
+    struct CopyRecord;
+
+    impl LinkPolicy for CopyRecord {
+        fn needs_mutable_copy(&self, path: &Path) -> bool {
+            path.ends_with("RECORD")
+        }
+    }
 
     /// Create a temporary directory on the default filesystem.
     fn test_tempdir() -> TempDir {
@@ -1634,7 +1615,7 @@ mod tests {
 
         let locks = CopyLocks::default();
         let options = LinkOptions::new(mode)
-            .with_mutable_copy_filter(|p: &Path| p.ends_with("RECORD"))
+            .with_policy(&CopyRecord)
             .with_copy_locks(&locks)
             .with_on_existing_directory(OnExistingDirectory::Merge);
         link_dir(src_dir.path(), dst_dir.path(), &options)?;
@@ -1698,7 +1679,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mutable_copy_filter() {
+    fn test_mutable_copy_policy() {
         let src_dir = test_tempdir();
         let dst_dir = test_tempdir();
 
@@ -1706,8 +1687,7 @@ mod tests {
         // Add a RECORD file that should be copied, not linked
         fs_err::write(src_dir.path().join("RECORD"), "record content").unwrap();
 
-        let options = LinkOptions::new(LinkMode::Hardlink)
-            .with_mutable_copy_filter(|p: &Path| p.ends_with("RECORD"));
+        let options = LinkOptions::new(LinkMode::Hardlink).with_policy(&CopyRecord);
         let result = link_dir(src_dir.path(), dst_dir.path(), &options).unwrap();
 
         // Verify RECORD exists
@@ -1889,15 +1869,14 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn test_symlink_mutable_copy_filter() {
+    fn test_symlink_mutable_copy_policy() {
         let src_dir = test_tempdir();
         let dst_dir = test_tempdir();
 
         create_test_tree(src_dir.path());
         fs_err::write(src_dir.path().join("RECORD"), "record content").unwrap();
 
-        let options = LinkOptions::new(LinkMode::Symlink)
-            .with_mutable_copy_filter(|p: &Path| p.ends_with("RECORD"));
+        let options = LinkOptions::new(LinkMode::Symlink).with_policy(&CopyRecord);
         let result = link_dir(src_dir.path(), dst_dir.path(), &options).unwrap();
 
         // Verify RECORD exists and has correct content
@@ -1929,8 +1908,7 @@ mod tests {
     }
 
     #[test]
-    fn test_clone_mutable_copy_filter_ignored() {
-        // The mutable_copy filter only applies to hardlink/symlink modes.
+    fn test_clone_mutable_copy_policy_ignored() {
         // For clone/copy modes, all files are already mutable (copy-on-write or full copy).
         let src_dir = test_tempdir();
         let dst_dir = test_tempdir();
@@ -1938,9 +1916,7 @@ mod tests {
         create_test_tree(src_dir.path());
         fs_err::write(src_dir.path().join("RECORD"), "record content").unwrap();
 
-        // Even with filter, clone mode should work (filter is ignored)
-        let options = LinkOptions::new(LinkMode::Clone)
-            .with_mutable_copy_filter(|p: &Path| p.ends_with("RECORD"));
+        let options = LinkOptions::new(LinkMode::Clone).with_policy(&CopyRecord);
         let result = link_dir(src_dir.path(), dst_dir.path(), &options);
 
         assert!(result.is_ok());
@@ -1951,16 +1927,14 @@ mod tests {
     }
 
     #[test]
-    fn test_copy_mutable_copy_filter_ignored() {
-        // For copy mode, all files are already mutable, so filter is ignored
+    fn test_copy_mutable_copy_policy_ignored() {
         let src_dir = test_tempdir();
         let dst_dir = test_tempdir();
 
         create_test_tree(src_dir.path());
         fs_err::write(src_dir.path().join("RECORD"), "record content").unwrap();
 
-        let options = LinkOptions::new(LinkMode::Copy)
-            .with_mutable_copy_filter(|p: &Path| p.ends_with("RECORD"));
+        let options = LinkOptions::new(LinkMode::Copy).with_policy(&CopyRecord);
         let result = link_dir(src_dir.path(), dst_dir.path(), &options);
 
         assert!(result.is_ok());

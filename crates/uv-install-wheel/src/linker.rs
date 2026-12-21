@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::FileType;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -11,7 +12,10 @@ use tracing::{debug, instrument};
 
 use uv_distribution_filename::WheelFilename;
 use uv_fs::Simplified;
-use uv_fs::link::{CopyLocks, LinkOptions, OnExistingDirectory, link_dir, try_hardlink_atomic};
+use uv_fs::link::{
+    CopyLocks, LinkOptions, LinkOrder, LinkPolicy, OnExistingDirectory, link_dir,
+    try_hardlink_atomic,
+};
 use uv_preview::{Preview, PreviewFeature};
 use uv_warnings::warn_user;
 
@@ -270,6 +274,29 @@ impl InstallState {
     }
 }
 
+/// Link order and mutable files for an unpacked wheel.
+struct WheelLinkPolicy<'a> {
+    dist_info_name: &'a Path,
+}
+
+impl LinkPolicy for WheelLinkPolicy<'_> {
+    fn order(&self, name: &Path, file_type: FileType) -> LinkOrder {
+        if !file_type.is_dir() {
+            return LinkOrder::Serial;
+        }
+        if name == self.dist_info_name {
+            LinkOrder::Last
+        } else {
+            LinkOrder::Parallel
+        }
+    }
+
+    fn needs_mutable_copy(&self, path: &Path) -> bool {
+        // We rewrite RECORD during installation, so it must be independent of the cache.
+        path.ends_with("RECORD")
+    }
+}
+
 /// Extract a wheel by linking all of its files into site packages.
 #[instrument(skip_all)]
 pub(crate) fn link_wheel_files(
@@ -279,18 +306,16 @@ pub(crate) fn link_wheel_files(
     state: &InstallState,
     filename: &WheelFilename,
 ) -> Result<(), Error> {
-    let dist_info_name = wheel.dist_info_name().as_path();
+    let policy = WheelLinkPolicy {
+        dist_info_name: wheel.dist_info_name().as_path(),
+    };
     let wheel = wheel.as_path();
     let site_packages = site_packages.as_ref();
     state.register_installed_paths(wheel, filename)?;
 
-    // The `RECORD` file is modified during installation, so it needs a real
-    // copy rather than a link back to the cache.
     let options = LinkOptions::new(link_mode.unwrap_or_default())
-        .with_mutable_copy_filter(|p: &Path| p.ends_with("RECORD"))
+        .with_policy(&policy)
         .with_copy_locks(state.copy_locks())
-        .with_parallel_traversal()
-        .with_deferred_directory(dist_info_name.as_os_str())
         .with_on_existing_directory(OnExistingDirectory::Merge);
     let used_link_mode = link_dir(wheel, site_packages, &options)?;
 
