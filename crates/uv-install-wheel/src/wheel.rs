@@ -135,10 +135,12 @@ fn format_shebang(executable: impl AsRef<Path>, os_name: &str, relocatable: bool
         // newline.
         let shebang_length = 2 + executable.len() + 1;
 
-        // If the shebang is too long, or contains spaces, wrap it in `/bin/sh`.
+        // If the shebang is too long, or contains whitespace, wrap it in `/bin/sh`.
+        // The kernel splits the interpreter line on any whitespace (not just spaces), so a path
+        // containing e.g. a tab would otherwise be truncated to a non-existent interpreter.
         // Same applies for relocatable scripts (executable is relative to script dir, hence `dirname` trick)
         // (note: the Windows trampoline binaries natively support relative paths to executable)
-        if shebang_length > 127 || executable.contains(' ') || relocatable {
+        if shebang_length > 127 || executable.contains(char::is_whitespace) || relocatable {
             let executable = format!("'{}'", escape_posix_for_single_quotes(&executable));
             return format_shell_shebang(&executable, relocatable);
         }
@@ -1426,6 +1428,23 @@ mod test {
                 '''exec' '/usr/bin/path/to/a/very/long/executable/executable/executable/executable/executable/executable/executable/executable/name/python3' "$0" "$@"
                 ' '''"#
             }
+        );
+
+        // Any whitespace splits the interpreter line in the kernel, not just spaces: a tab in the
+        // path must also use the `exec` trick, or the launcher names a non-existent interpreter.
+        let executable = Path::new("/tmp/tab\tdir/venv/bin/python3");
+        let os_name = "posix";
+        assert_eq!(
+            format_shebang(executable, os_name, false),
+            "#!/bin/sh\n'''exec' '/tmp/tab\tdir/venv/bin/python3' \"$0\" \"$@\"\n' '''"
+        );
+
+        // Same for newlines, which would terminate the shebang line entirely.
+        let executable = Path::new("/tmp/new\nline/venv/bin/python3");
+        let os_name = "posix";
+        assert_eq!(
+            format_shebang(executable, os_name, false),
+            "#!/bin/sh\n'''exec' '/tmp/new\nline/venv/bin/python3' \"$0\" \"$@\"\n' '''"
         );
     }
 
