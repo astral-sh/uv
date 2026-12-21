@@ -12074,85 +12074,116 @@ fn conflicting_extras_with_environment_dependent_dependency() -> Result<()> {
     Ok(())
 }
 
-const BRUSH: &str = indoc! {r#"
-    [packages.brush.versions."1"]
-    requires = [
-        "pigment==1; sys_platform != 'win32'",
-        "pigment==3; sys_platform == 'win32'",
-    ]
-    [packages.brush.versions."2"]
-    requires = ["pigment==2"]
-    [packages.brush.versions."3"]
-    requires = ["pigment==3"]
-"#};
-
-const PIGMENT: &str = indoc! {r#"
-    [packages.pigment.versions."1"]
-    [packages.pigment.versions."2"]
-    [packages.pigment.versions."3"]
-"#};
-
-const CHART: &str = indoc! {r#"
-    [project]
-    name = "chart"
-    version = "1"
-    requires-python = ">=3.12"
-
-    [project.optional-dependencies]
-    auto = ["brush"]
-    dark = ["brush==3"]
-    light = ["brush"]
-    matte = ["brush==2"]
-    pdf = ["brush==1"]
-    png = ["brush==1"]
-    screen = ["brush==1"]
-    svg = ["brush==1"]
-    tiff = ["brush==1"]
-    webp = ["brush==1"]
-
-    [tool.uv]
-    conflicts = [[
-        {extra = "auto"}, {extra = "dark"}, {extra = "light"}, {extra = "matte"},
-        {extra = "pdf"}, {extra = "png"}, {extra = "screen"},
-        {extra = "svg"}, {extra = "tiff"}, {extra = "webp"},
-    ]]
-"#};
-
-fn check_chart_indexes(lock: &str, brush: &PackseServer, pigment: &PackseServer) -> Result<()> {
-    let lock: toml::Value = toml::from_str(lock)?;
-    let packages = lock["package"]
-        .as_array()
-        .ok_or_else(|| anyhow!("Missing locked packages"))?;
-    for (name, server) in [("brush", brush), ("pigment", pigment)] {
-        let sources = packages
-            .iter()
-            .filter(|row| row["name"].as_str() == Some(name))
-            .map(|row| row["source"]["registry"].as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            sources,
-            [Some(server.index_url().as_str()); 3],
-            "locked {name} sources"
-        );
-    }
-    Ok(())
-}
-
-/// The light and auto extras have the same requirements. By the time
-/// we resolve auto, the dark extra has made brush 3 the preferred version.
-/// A solution from light must not carry the earlier preference over to auto.
+/// Both `light` and `auto` accept any version of `brush`. When we resolve `light`, `matte` has
+/// pinned `brush` to version 2. By the time we resolve `auto`, `dark` has pinned version 3,
+/// so we can't reuse the solution for `light`.
 #[test]
 fn conflicting_extras_respect_preferences_from_previous_solutions() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let brush = PackseServer::from_inline_toml(&format!("{BRUSH}\n{PIGMENT}"))?;
-    context.temp_dir.child("pyproject.toml").write_str(CHART)?;
+    let server = PackseServer::from_inline_toml(
+        r#"
+        [packages.brush.versions."1"]
+        requires = [
+            "pigment==1; sys_platform != 'win32'",
+            "pigment==3; sys_platform == 'win32'",
+        ]
 
-    uv_snapshot!(context.filters(), context.lock().arg("--default-index").arg(brush.index_url()), @"
+        [packages.brush.versions."2"]
+        requires = ["pigment==2"]
+
+        [packages.brush.versions."3"]
+        requires = ["pigment==3"]
+
+        [packages.pigment.versions."1"]
+        [packages.pigment.versions."2"]
+        [packages.pigment.versions."3"]
+        "#,
+    )?;
+
+    // The resolver only starts looking for reusable solutions on the eighth fork.
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "chart"
+        version = "1"
+        requires-python = ">=3.12"
+
+        [project.optional-dependencies]
+        auto = ["brush"]
+        dark = ["brush==3"]
+        light = ["brush"]
+        matte = ["brush==2"]
+        pdf = ["brush==1"]
+        png = ["brush==1"]
+        screen = ["brush==1"]
+        svg = ["brush==1"]
+        tiff = ["brush==1"]
+        webp = ["brush==1"]
+
+        [tool.uv]
+        conflicts = [[
+            { extra = "auto" },
+            { extra = "dark" },
+            { extra = "light" },
+            { extra = "matte" },
+            { extra = "pdf" },
+            { extra = "png" },
+            { extra = "screen" },
+            { extra = "svg" },
+            { extra = "tiff" },
+            { extra = "webp" },
+        ]]
+        "#,
+    )?;
+
+    let index = server.index_url();
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--default-index")
+        .arg(&index), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 7 packages in [TIME]
     ");
-    check_chart_indexes(&context.read("uv.lock"), &brush, &brush)?;
+
+    let lock = context.read("uv.lock");
+    let sources = lock
+        .lines()
+        .skip_while(|line| *line != "[[package]]")
+        .filter(|line| {
+            line.starts_with("name = ")
+                || line.starts_with("version = ")
+                || line.starts_with("source = ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut filters = context.filters();
+    filters.insert(0, (&index, "[INDEX]"));
+    insta::with_settings!({ filters => filters }, {
+        assert_snapshot!(sources, @r#"
+        name = "brush"
+        version = "1"
+        source = { registry = "[INDEX]" }
+        name = "brush"
+        version = "2"
+        source = { registry = "[INDEX]" }
+        name = "brush"
+        version = "3"
+        source = { registry = "[INDEX]" }
+        name = "chart"
+        version = "1"
+        source = { virtual = "." }
+        name = "pigment"
+        version = "1"
+        source = { registry = "[INDEX]" }
+        name = "pigment"
+        version = "2"
+        source = { registry = "[INDEX]" }
+        name = "pigment"
+        version = "3"
+        source = { registry = "[INDEX]" }
+        "#);
+    });
 
     uv_snapshot!(context.filters(), context.sync()
         .arg("--frozen")
@@ -12179,7 +12210,7 @@ fn conflicting_extras_respect_preferences_from_previous_solutions() -> Result<()
      + pigment==3
     ");
 
-    // Both pdf and png split again after choosing brush 1.
+    // `pdf` and `png` both pin `brush` to version 1, which selects `pigment` by platform.
     uv_snapshot!(context.filters(), context.sync()
         .arg("--frozen")
         .arg("--extra=pdf")
@@ -12205,25 +12236,126 @@ fn conflicting_extras_respect_preferences_from_previous_solutions() -> Result<()
      - pigment==3
      + pigment==1
     ");
+
     Ok(())
 }
 
-/// These extras make the same selections. Each solution includes packages
-/// from both implicit indexes, so it cannot be saved with a single registry.
+/// Each extra selects `brush` from the default index and `pigment` from another index.
+/// We can't reuse a solution that would assign both packages to the same registry.
 #[test]
 fn conflicting_extras_can_select_from_different_implicit_indexes() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let brush = PackseServer::from_inline_toml(BRUSH)?;
-    let pigment = PackseServer::from_inline_toml(PIGMENT)?;
-    context.temp_dir.child("pyproject.toml").write_str(CHART)?;
+    let brush = PackseServer::from_inline_toml(
+        r#"
+        [packages.brush.versions."1"]
+        requires = [
+            "pigment==1; sys_platform != 'win32'",
+            "pigment==3; sys_platform == 'win32'",
+        ]
 
-    uv_snapshot!(context.filters(), context.lock().arg("--default-index").arg(brush.index_url())
-        .arg("--index").arg(pigment.index_url()), @"
+        [packages.brush.versions."2"]
+        requires = ["pigment==2"]
+
+        [packages.brush.versions."3"]
+        requires = ["pigment==3"]
+        "#,
+    )?;
+    let pigment = PackseServer::from_inline_toml(
+        r#"
+        [packages.pigment.versions."1"]
+        [packages.pigment.versions."2"]
+        [packages.pigment.versions."3"]
+        "#,
+    )?;
+
+    // The resolver only starts looking for reusable solutions on the eighth fork.
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "chart"
+        version = "1"
+        requires-python = ">=3.12"
+
+        [project.optional-dependencies]
+        auto = ["brush"]
+        dark = ["brush==3"]
+        light = ["brush"]
+        matte = ["brush==2"]
+        pdf = ["brush==1"]
+        png = ["brush==1"]
+        screen = ["brush==1"]
+        svg = ["brush==1"]
+        tiff = ["brush==1"]
+        webp = ["brush==1"]
+
+        [tool.uv]
+        conflicts = [[
+            { extra = "auto" },
+            { extra = "dark" },
+            { extra = "light" },
+            { extra = "matte" },
+            { extra = "pdf" },
+            { extra = "png" },
+            { extra = "screen" },
+            { extra = "svg" },
+            { extra = "tiff" },
+            { extra = "webp" },
+        ]]
+        "#,
+    )?;
+
+    let brush_index = brush.index_url();
+    let pigment_index = pigment.index_url();
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--default-index")
+        .arg(&brush_index)
+        .arg("--index")
+        .arg(&pigment_index), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 7 packages in [TIME]
     ");
-    check_chart_indexes(&context.read("uv.lock"), &brush, &pigment)?;
+
+    let lock = context.read("uv.lock");
+    let sources = lock
+        .lines()
+        .skip_while(|line| *line != "[[package]]")
+        .filter(|line| {
+            line.starts_with("name = ")
+                || line.starts_with("version = ")
+                || line.starts_with("source = ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut filters = context.filters();
+    filters.insert(0, (&brush_index, "[BRUSH_INDEX]"));
+    filters.insert(0, (&pigment_index, "[PIGMENT_INDEX]"));
+    insta::with_settings!({ filters => filters }, {
+        assert_snapshot!(sources, @r#"
+        name = "brush"
+        version = "1"
+        source = { registry = "[BRUSH_INDEX]" }
+        name = "brush"
+        version = "2"
+        source = { registry = "[BRUSH_INDEX]" }
+        name = "brush"
+        version = "3"
+        source = { registry = "[BRUSH_INDEX]" }
+        name = "chart"
+        version = "1"
+        source = { virtual = "." }
+        name = "pigment"
+        version = "1"
+        source = { registry = "[PIGMENT_INDEX]" }
+        name = "pigment"
+        version = "2"
+        source = { registry = "[PIGMENT_INDEX]" }
+        name = "pigment"
+        version = "3"
+        source = { registry = "[PIGMENT_INDEX]" }
+        "#);
+    });
 
     uv_snapshot!(context.filters(), context.sync()
         .arg("--frozen")
@@ -12249,5 +12381,6 @@ fn conflicting_extras_can_select_from_different_implicit_indexes() -> Result<()>
      - pigment==3
      + pigment==1
     ");
+
     Ok(())
 }

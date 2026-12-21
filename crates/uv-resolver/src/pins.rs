@@ -1,8 +1,8 @@
 use std::collections::hash_map::Entry;
+use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 
-use std::sync::Arc;
 use uv_distribution_types::{Dist, DistributionId, Identifier, IndexUrl, ResolvedDist};
 use uv_normalize::PackageName;
 use uv_pep440::Version;
@@ -37,8 +37,24 @@ enum PinMetadata<'index> {
 pub(crate) struct FilePins<'index>(FxHashMap<(PackageName, Version), FilePin<'index>>);
 
 impl<'index> FilePins<'index> {
+    /// Return the package name for each pinned version.
     pub(crate) fn names(&self) -> impl Iterator<Item = &PackageName> {
         self.0.keys().map(|(name, _)| name)
+    }
+
+    /// Capture the registry files already pinned after a split or backjump.
+    ///
+    /// If we can't compare every pin outside the workspace, we need to resolve
+    /// the remaining packages in this fork.
+    pub(crate) fn earlier(&self, external: impl Fn(&PackageName) -> bool) -> Option<EarlierPins> {
+        let mut pins = FxHashMap::default();
+        for ((name, version), pin) in &self.0 {
+            if external(name) {
+                let file = EarlierFile::from_pin(pin)?;
+                pins.insert((name.clone(), version.clone()), file);
+            }
+        }
+        Some(EarlierPins(pins))
     }
 
     /// Pin a registry candidate, registering its metadata at most once in this fork.
@@ -161,41 +177,36 @@ impl<'index> FilePins<'index> {
     }
 }
 
-/// All file selections visible to a solve resumed after a backjump.
-/// Require registry pins whose metadata tasks are identified by distribution
-/// ID in the solve's shared registry. Decline if the task isn't registered.
+/// The registry files already pinned when we start comparing forks.
 #[derive(PartialEq, Eq)]
 pub(crate) struct EarlierPins(FxHashMap<(PackageName, Version), EarlierFile>);
+
+/// The file selected for installation can differ from the one that supplied
+/// its metadata, so we compare both when deciding whether to reuse a solution.
 #[derive(PartialEq, Eq)]
 struct EarlierFile {
     artifact: Arc<Dist>,
     version: Option<Version>,
-    metadata: DistributionId,
+    metadata_id: DistributionId,
 }
-impl FilePins<'_> {
-    pub(crate) fn earlier(&self, external: impl Fn(&PackageName) -> bool) -> Option<EarlierPins> {
-        self.0
-            .iter()
-            .filter(|((name, _), _)| external(name))
-            .map(|(id, pin)| {
-                let FilePin::Registry {
-                    dist: ResolvedDist::Installable { dist, version },
-                    metadata: PinMetadata::Registered(metadata),
-                    variants_json: None,
-                } = pin
-                else {
-                    return None;
-                };
-                Some((
-                    id.clone(),
-                    EarlierFile {
-                        artifact: dist.clone(),
-                        version: version.clone(),
-                        metadata: metadata.id().clone(),
-                    },
-                ))
-            })
-            .collect::<Option<_>>()
-            .map(EarlierPins)
+
+impl EarlierFile {
+    fn from_pin(pin: &FilePin<'_>) -> Option<Self> {
+        // Forks share metadata requests by distribution ID. Skip pins with
+        // separate variant metadata, which the distribution ID doesn't cover.
+        let FilePin::Registry {
+            dist: ResolvedDist::Installable { dist, version },
+            metadata: PinMetadata::Registered(metadata),
+            variants_json: None,
+        } = pin
+        else {
+            return None;
+        };
+
+        Some(Self {
+            artifact: dist.clone(),
+            version: version.clone(),
+            metadata_id: metadata.id().clone(),
+        })
     }
 }

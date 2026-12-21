@@ -123,17 +123,6 @@ enum Kind {
 }
 
 impl ResolverEnvironment {
-    pub(super) fn domain(&self) -> Option<(MarkerTree, &Arc<[MarkerTree]>)> {
-        match &self.kind {
-            Kind::Universal {
-                initial_forks,
-                markers,
-                ..
-            } => Some((*markers, initial_forks)),
-            Kind::Specific { .. } => None,
-        }
-    }
-
     /// Create a resolver environment that is fixed to one and only one marker
     /// environment.
     ///
@@ -268,6 +257,14 @@ impl ResolverEnvironment {
         match self.kind {
             Kind::Specific { .. } => None,
             Kind::Universal { markers, .. } => Some(markers),
+        }
+    }
+
+    /// Return the initial marker environments used to evaluate root requirements.
+    pub(super) fn initial_forks(&self) -> Option<&Arc<[MarkerTree]>> {
+        match &self.kind {
+            Kind::Specific { .. } => None,
+            Kind::Universal { initial_forks, .. } => Some(initial_forks),
         }
     }
 

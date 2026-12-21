@@ -33,26 +33,26 @@ pub(crate) struct PubGrubPriorities {
 }
 
 impl PubGrubPriorities {
-    /// Preserve comparisons now and after later priority increases. On a
-    /// trail without conflicts, the first insert for a package assigns
-    /// both its name's rank and its tiebreaker. Further inserts can only
-    /// raise the priority class. Thus, for the selected names, their rank
-    /// order is exactly their order of first occurrence in this sequence.
+    /// Compare priorities across forks with different workspace packages.
+    ///
+    /// Absolute ranks can differ between forks. The first virtual package for a
+    /// name establishes its rank, and later inserts can raise the priority class
+    /// without changing that rank. Keep the class and relative order of the
+    /// tiebreakers so that future priority increases break ties the same way.
     pub(crate) fn relative_order(
         &self,
         include: impl Fn(&PackageName) -> bool,
     ) -> Vec<(PubGrubPackage, Discriminant<PubGrubPriority>)> {
-        let mut entries = self
-            .virtual_package_tiebreaker
-            .iter()
-            .filter_map(|(p, &rank)| {
-                let name = p.name_no_root().filter(|n| include(n))?;
-                Some((
-                    rank,
-                    (p.clone(), discriminant(&self.package_priority[name])),
-                ))
-            })
-            .collect::<Vec<_>>();
+        let mut entries = Vec::new();
+        for (package, &rank) in &self.virtual_package_tiebreaker {
+            if let Some(name) = package.name_no_root()
+                && include(name)
+            {
+                let priority = discriminant(&self.package_priority[name]);
+                entries.push((rank, (package.clone(), priority)));
+            }
+        }
+
         entries.sort_unstable_by_key(|(rank, _)| *rank);
         entries.into_iter().map(|(_, entry)| entry).collect()
     }

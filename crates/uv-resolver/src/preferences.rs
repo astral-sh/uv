@@ -259,7 +259,9 @@ impl Preferences {
         Self(map)
     }
 
-    /// Insert a preference after any entries for the same version and return the new entry.
+    /// Insert a preference after any entries for the same version.
+    ///
+    /// Return the inserted entry so the caller can update the preference tracker.
     pub(crate) fn insert(
         &mut self,
         package_name: PackageName,
@@ -281,6 +283,7 @@ impl Preferences {
                 source,
             },
         );
+
         &entries[end]
     }
 

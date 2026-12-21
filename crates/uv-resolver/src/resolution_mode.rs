@@ -18,7 +18,7 @@ pub(crate) enum ResolutionStrategy {
 
 impl ResolutionStrategy {
     /// Whether version ordering is independent of which workspace groups are selected.
-    pub(crate) fn fork_independent(&self) -> bool {
+    pub(crate) fn is_fork_independent(&self) -> bool {
         match self {
             Self::Highest | Self::Lowest => true,
             Self::LowestDirect(_) => false,

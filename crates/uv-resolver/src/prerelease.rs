@@ -35,7 +35,8 @@ enum PrereleasePolicy {
 }
 
 impl PrereleaseStrategy {
-    pub(crate) fn fork_independent(&self) -> bool {
+    /// An explicit pre-release requirement can apply to just one workspace group.
+    pub(crate) fn is_fork_independent(&self) -> bool {
         iter::once(&self.default)
             .chain(self.package.values())
             .all(|policy| match policy {
