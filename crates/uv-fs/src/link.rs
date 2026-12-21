@@ -142,7 +142,7 @@ pub enum LinkOrder {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkAction {
     /// Use the current [`LinkMode`].
-    UseLinkMode,
+    Default,
     /// Copy the file so it can be modified independently of its source.
     Copy,
 }
@@ -160,7 +160,7 @@ pub trait LinkPolicy: Sync {
     ///
     /// Hardlink and symlink modes call this method for each file, possibly from multiple threads.
     fn action(&self, _path: &Path) -> LinkAction {
-        LinkAction::UseLinkMode
+        LinkAction::Default
     }
 }
 
@@ -618,7 +618,7 @@ fn link_file(
 ) -> Result<LinkState, LinkError> {
     let mode = match state.mode {
         LinkMode::Hardlink | LinkMode::Symlink => match options.policy.action(path) {
-            LinkAction::UseLinkMode => state.mode,
+            LinkAction::Default => state.mode,
             LinkAction::Copy => LinkMode::Copy,
         },
         LinkMode::Clone | LinkMode::Copy => state.mode,
@@ -1128,7 +1128,7 @@ mod tests {
             if path.ends_with("RECORD") {
                 LinkAction::Copy
             } else {
-                LinkAction::UseLinkMode
+                LinkAction::Default
             }
         }
     }

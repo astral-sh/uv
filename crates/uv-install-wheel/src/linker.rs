@@ -287,7 +287,7 @@ impl LinkPolicy for WheelLinkPolicy {
         if path.ends_with("RECORD") {
             LinkAction::Copy
         } else {
-            LinkAction::UseLinkMode
+            LinkAction::Default
         }
     }
 }
