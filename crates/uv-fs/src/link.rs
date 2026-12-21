@@ -221,8 +221,7 @@ impl<'a, F> LinkOptions<'a, F> {
 ///
 /// Some linking strategies (reflink, hardlink, symlink) might not be supported on a given
 /// filesystem, but we can't always detect this ahead of time. We try the operation on the
-/// first file — if it succeeds, we know later errors are real failures. If it fails, we
-/// switch to the next fallback strategy for the rest of the operation.
+/// first file. If it fails, we switch to the next fallback strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LinkAttempt {
     /// The strategy has not yet been attempted on any file.
@@ -235,9 +234,8 @@ enum LinkAttempt {
 ///
 /// When the strategy's [`LinkAttempt`] is [`LinkAttempt::Initial`] and the first
 /// file operation fails, [`Self::next_mode`] transitions to the next fallback.
-/// When the attempt is [`LinkAttempt::Subsequent`] and a file fails, it is
-/// either a hard error (the strategy was confirmed to work, so this is a real failure) or,
-/// for reflink, a transition to the next fallback.
+/// When merging directories, a symlink can lead to another filesystem. If a
+/// later hardlink or reflink crosses devices, we try the next strategy there.
 #[derive(Debug, Clone, Copy)]
 struct LinkState {
     /// The linking strategy currently in use.
@@ -519,16 +517,22 @@ where
             Ok(()) => Ok(state),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 if options.on_existing_directory == OnExistingDirectory::Merge {
-                    let temp_file = tempfile::Builder::new()
-                        .make_in(
-                            target.parent().expect("Link path must have a parent"),
-                            |temp_path| reflink_with_permissions(path, temp_path),
-                        )
-                        .map_err(|err| LinkError::Reflink {
-                            from: path.to_path_buf(),
-                            to: target.to_path_buf(),
-                            err,
-                        })?;
+                    let temp_file = match tempfile::Builder::new().make_in(
+                        target.parent().expect("Link path must have a parent"),
+                        |temp_path| reflink_with_permissions(path, temp_path),
+                    ) {
+                        Ok(temp_file) => temp_file,
+                        Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
+                            return link_file(path, target, state.next_mode(), options);
+                        }
+                        Err(err) => {
+                            return Err(LinkError::Reflink {
+                                from: path.to_path_buf(),
+                                to: target.to_path_buf(),
+                                err,
+                            });
+                        }
+                    };
                     fs_err::rename(temp_file.path(), target)?;
                     Ok(state)
                 } else {
@@ -538,6 +542,13 @@ where
                         err,
                     })
                 }
+            }
+            // A symlink in an existing directory can lead to a different filesystem.
+            Err(err)
+                if err.kind() == io::ErrorKind::CrossesDevices
+                    && options.on_existing_directory == OnExistingDirectory::Merge =>
+            {
+                link_file(path, target, state.next_mode(), options)
             }
             Err(err) => Err(LinkError::Reflink {
                 from: path.to_path_buf(),
@@ -684,6 +695,11 @@ where
                     && options.on_existing_directory == OnExistingDirectory::Merge
                 {
                     atomic_hardlink_overwrite(path, target, state)
+                } else if err.kind() == io::ErrorKind::CrossesDevices
+                    && options.on_existing_directory == OnExistingDirectory::Merge
+                {
+                    warn_copy_fallback("hardlink");
+                    link_file(path, target, state.next_mode(), options)
                 } else {
                     Err(LinkError::Io(err))
                 }
