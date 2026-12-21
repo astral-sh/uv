@@ -2,6 +2,10 @@
 use std::fmt::Write;
 #[cfg(all(feature = "test-universal", feature = "test-git"))]
 use std::process::Command;
+#[cfg(feature = "test-universal")]
+use std::sync::{Mutex, mpsc};
+#[cfg(feature = "test-universal")]
+use std::time::Duration;
 
 use anyhow::Result;
 #[cfg(feature = "test-universal")]
@@ -18,7 +22,7 @@ use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 #[cfg(feature = "test-universal")]
 use wiremock::{
-    Mock, MockServer, ResponseTemplate,
+    Mock, MockServer, Request, ResponseTemplate,
     matchers::{method, path},
 };
 
@@ -9638,6 +9642,98 @@ fn lock_disjoint_dependency_after_python_fork() -> Result<()> {
 
     context.lock().arg("--upgrade").assert().success();
     assert_eq!(context.read("uv.lock"), updated);
+    Ok(())
+}
+
+/// The first fork narrows `leaf>=1` to `leaf==1` while its index request is pending.
+/// The next fork allows version 2 again, but reuses the pin from the first fork.
+/// Neither fork should download the source archive for version 2.
+#[cfg(feature = "test-universal")]
+#[tokio::test]
+async fn lock_prefetch_superseded_source() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let index = MockServer::start().await;
+    let mut files = Vec::new();
+    for (version, requests) in [("1", 1_u64), ("2", 0)] {
+        let filename = format!("leaf-{version}.tar.gz");
+        let archive = generate_source_archive(&"leaf".parse()?, &version.parse()?, "", None)?;
+        files.push(json!({
+            "filename": filename,
+            "url": format!("{}/{filename}", index.uri()),
+            "hashes": { "sha256": hex::encode(Sha256::digest(&archive)) },
+            "upload-time": "2024-01-01T00:00:00Z",
+        }));
+        Mock::given(method("GET"))
+            .and(path(format!("/{filename}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(archive))
+            .expect(requests)
+            .mount(&index)
+            .await;
+    }
+
+    // Hold the Simple response until uv reaches the group after the pin. A separate
+    // server can handle the trailer request while the index server is blocked.
+    let (release, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let simple = ResponseTemplate::new(200).set_body_raw(
+        json!({ "name": "leaf", "files": files }).to_string(),
+        "application/vnd.pypi.simple.v1+json",
+    );
+    Mock::given(method("GET"))
+        .and(path("/simple/leaf/"))
+        .respond_with(move |_: &Request| {
+            wait.lock()
+                .expect("poisoned receiver")
+                .recv_timeout(Duration::from_secs(10))
+                .expect("uv never requested the trailer");
+            simple.clone()
+        })
+        .expect(1)
+        .mount(&index)
+        .await;
+    let trailer = MockServer::start().await;
+    let archive = generate_source_archive(&"trailer".parse()?, &"1".parse()?, "", None)?;
+    Mock::given(method("GET"))
+        .and(path("/trailer-1.tar.gz"))
+        .respond_with(move |_: &Request| {
+            release.send(()).expect("index server stopped");
+            ResponseTemplate::new(200).set_body_bytes(archive.clone())
+        })
+        .mount(&trailer)
+        .await;
+
+    let pyproject = context.temp_dir.child("pyproject.toml");
+    pyproject.write_str(&formatdoc! {r#"
+        [project]
+        name = "example"
+        version = "1"
+        requires-python = ">=3.11,<3.13"
+
+        [project.optional-dependencies]
+        engine = ["leaf>=1"]
+
+        [dependency-groups]
+        minimum = ["leaf==1; python_version >= '3.12'"]
+        trailer = ["trailer @ {url}/trailer-1.tar.gz"]
+
+        [tool.uv]
+        environments = ["python_version < '3.12'", "python_version >= '3.12'"]
+    "#, url = trailer.uri()})?;
+    context
+        .lock()
+        .env(EnvVars::UV_CONCURRENT_DOWNLOADS, "2")
+        .arg("--default-index")
+        .arg(format!("{}/simple", index.uri()))
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.tree()
+        .args(["--frozen", "--universal", "--package", "leaf"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    leaf v1
+    ");
+
     Ok(())
 }
 

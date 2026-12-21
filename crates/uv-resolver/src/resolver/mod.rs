@@ -82,6 +82,7 @@ pub use crate::resolver::index::InMemoryIndex;
 use crate::resolver::index::ParsedVariantsJsonResponse;
 use crate::resolver::indexes::Indexes;
 use crate::resolver::package_source::PackageSource;
+use crate::resolver::prefetch::{Prefetch, schedule_requests};
 pub use crate::resolver::provider::{
     DefaultResolverProvider, MetadataResponse, PackageVersionsResult, ResolverProvider,
     VariantsJsonResponse, VersionsResponse, WheelMetadataResult,
@@ -112,6 +113,7 @@ mod fork_map;
 mod index;
 mod indexes;
 mod package_source;
+mod prefetch;
 mod provider;
 mod reporter;
 mod requests;
@@ -2364,8 +2366,11 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         provider: Arc<Provider>,
         request_stream: Receiver<Request>,
     ) -> Result<(), ResolveError> {
-        let mut response_stream = ReceiverStream::new(request_stream)
-            .map(|request| self.process_request(request, &*provider).boxed_local())
+        let mut response_stream = schedule_requests(ReceiverStream::new(request_stream))
+            .map(|(request, prefetch)| {
+                self.process_request(request, &*provider, prefetch)
+                    .boxed_local()
+            })
             // Allow as many futures as possible to start in the background.
             // Backpressure is provided by at a more granular level by `DistributionDatabase`
             // and `SourceDispatch`, as well as the bounded request channel.
@@ -2429,6 +2434,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         &self,
         request: Request,
         provider: &Provider,
+        prefetch: Option<Prefetch>,
     ) -> Result<Option<Response>, ResolveError> {
         match request {
             // TODO(konsti): This read stands in for a request to evaluate arbitrary providers
@@ -2718,7 +2724,15 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
 
                 // Emit a request to fetch the metadata for this version.
                 let dist = dist.for_resolution();
-                if self.index.distributions().register(dist.distribution_id()) {
+                let id = dist.distribution_id();
+                let registered = match dist {
+                    ResolvedDistRef::InstallableRegistrySourceDist { .. } => prefetch
+                        .expect("scheduled prefetch")
+                        .register_source(&self.index, id),
+                    ResolvedDistRef::InstallableRegistryBuiltDist { .. }
+                    | ResolvedDistRef::Installed { .. } => self.index.distributions().register(id),
+                };
+                if registered {
                     let dist = dist.to_owned();
                     if &package_name != dist.name() {
                         return Err(ResolveError::MismatchedPackageName {
