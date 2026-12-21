@@ -275,11 +275,33 @@ impl InstallState {
 }
 
 /// Link order and mutable files for an unpacked wheel.
-struct WheelLinkPolicy;
+struct WheelLinkPolicy<'a> {
+    dist_info_name: &'a Path,
+    data_dir_name: PathBuf,
+}
 
-impl LinkPolicy for WheelLinkPolicy {
-    fn order(&self, _name: &Path, _file_type: FileType) -> LinkOrder {
-        LinkOrder::Parallel
+impl LinkPolicy for WheelLinkPolicy<'_> {
+    fn order(&self, name: &Path, file_type: FileType) -> LinkOrder {
+        if !file_type.is_dir() {
+            // Python runs .pth files at startup, so link the modules they import first.
+            return if name.extension().is_some_and(|ext| ext == "pth") {
+                LinkOrder::Deferred
+            } else {
+                LinkOrder::Serial
+            };
+        }
+        if name == self.dist_info_name {
+            LinkOrder::Last
+        } else if name
+            .as_os_str()
+            .eq_ignore_ascii_case(self.data_dir_name.as_os_str())
+            || name.extension().is_some_and(|ext| ext == "egg-info")
+        {
+            // A failed install can leave metadata or staged files that affect a retry.
+            LinkOrder::Serial
+        } else {
+            LinkOrder::Parallel
+        }
     }
 
     fn action(&self, path: &Path) -> LinkAction {
@@ -301,12 +323,16 @@ pub(crate) fn link_wheel_files(
     state: &InstallState,
     filename: &WheelFilename,
 ) -> Result<(), Error> {
+    let policy = WheelLinkPolicy {
+        dist_info_name: wheel.dist_info_name().as_path(),
+        data_dir_name: wheel.dist_info_name().data_dir_name(),
+    };
     let wheel = wheel.as_path();
     let site_packages = site_packages.as_ref();
     state.register_installed_paths(wheel, filename)?;
 
     let options = LinkOptions::new(link_mode.unwrap_or_default())
-        .with_policy(&WheelLinkPolicy)
+        .with_policy(&policy)
         .with_copy_locks(state.copy_locks())
         .with_on_existing_directory(OnExistingDirectory::Merge);
     let used_link_mode = link_dir(wheel, site_packages, &options)?;
