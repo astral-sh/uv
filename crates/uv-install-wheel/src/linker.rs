@@ -283,7 +283,12 @@ struct WheelLinkPolicy<'a> {
 impl LinkPolicy for WheelLinkPolicy<'_> {
     fn order(&self, name: &Path, file_type: FileType) -> LinkOrder {
         if !file_type.is_dir() {
-            return LinkOrder::Serial;
+            // Python runs .pth files at startup, so link the modules they import first.
+            return if name.extension().is_some_and(|ext| ext == "pth") {
+                LinkOrder::Deferred
+            } else {
+                LinkOrder::Serial
+            };
         }
         if name == self.dist_info_name {
             LinkOrder::Last

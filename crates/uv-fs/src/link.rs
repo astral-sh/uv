@@ -132,6 +132,8 @@ pub enum LinkOrder {
     Serial,
     /// Link the entry in traversal order, allowing workers to share its subdirectories.
     Parallel,
+    /// Link the entry after the ordinary entries, before [`LinkOrder::Last`].
+    Deferred,
     /// Link the entry after all other entries.
     Last,
 }
@@ -395,6 +397,7 @@ fn link_entries(
     let mut pending = Vec::new();
     #[cfg(feature = "rayon")]
     let mut split_directory = false;
+    let mut deferred = Vec::new();
     let mut last = Vec::new();
     let mut entries = WalkDir::new(src).follow_root_links(root).into_iter();
     while let Some(entry) = entries.next() {
@@ -417,12 +420,17 @@ fn link_entries(
             {
                 split_directory = parallel && order == LinkOrder::Parallel;
             }
-            if order == LinkOrder::Last {
+            let queue = match order {
+                LinkOrder::Serial | LinkOrder::Parallel => None,
+                LinkOrder::Deferred => Some(&mut deferred),
+                LinkOrder::Last => Some(&mut last),
+            };
+            if let Some(queue) = queue {
                 let file_type = entry.file_type();
                 if file_type.is_dir() {
                     entries.skip_current_dir();
                 }
-                last.push((entry.into_path(), target, file_type));
+                queue.push((entry.into_path(), target, file_type));
                 continue;
             }
         }
@@ -459,7 +467,7 @@ fn link_entries(
     if root {
         state = link_subtrees(&mut pending, state, options)?;
     }
-    for (from, to, file_type) in last {
+    for (from, to, file_type) in deferred.into_iter().chain(last) {
         state = if file_type.is_dir() {
             link_entries(&from, &to, state, options, WalkKind::Subtree)?
         } else {
@@ -790,6 +798,7 @@ fn clone_dir_merge(
     options: &LinkOptions<'_>,
     kind: WalkKind,
 ) -> Result<(), LinkError> {
+    let mut deferred = Vec::new();
     let mut last = Vec::new();
     for entry in fs_err::read_dir(src)? {
         let entry = entry?;
@@ -800,6 +809,10 @@ fn clone_dir_merge(
         let file_type = entry.file_type()?;
         if kind == WalkKind::Root {
             match options.policy.order(Path::new(&name), file_type) {
+                LinkOrder::Deferred => {
+                    deferred.push((src_path, dst_path, file_type));
+                    continue;
+                }
                 LinkOrder::Last => {
                     last.push((src_path, dst_path, file_type));
                     continue;
@@ -813,7 +826,7 @@ fn clone_dir_merge(
             clone_file(&src_path, &dst_path)?;
         }
     }
-    for (from, to, file_type) in last {
+    for (from, to, file_type) in deferred.into_iter().chain(last) {
         if file_type.is_dir() {
             try_clone_dir_recursive(&from, &to, options, WalkKind::Subtree)?;
         } else {
