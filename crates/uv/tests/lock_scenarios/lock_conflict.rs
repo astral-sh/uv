@@ -12074,6 +12074,78 @@ fn conflicting_extras_with_environment_dependent_dependency() -> Result<()> {
     Ok(())
 }
 
+/// Both indexes provide `shared==1.0`. The resolver pops equally ranked forks in
+/// reverse name order, so `vendor` must sort after `tests` and `tools` to record
+/// its pin first. If we discard the public pin as a duplicate, the unconstrained
+/// `app` extra selects `2.0` instead.
+#[test]
+fn conflicting_extras_reuse_pin_from_same_index() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let packages = r#"
+        [packages.shared.versions."1.0"]
+        sdist = false
+
+        [packages.shared.versions."2.0"]
+        sdist = false
+    "#;
+    let public = PackseServer::from_inline_toml(packages)?;
+    let vendor = PackseServer::from_inline_toml(packages)?;
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [project.optional-dependencies]
+        app = ["shared"]
+        tests = ["shared==1"]
+        tools = ["shared==1"]
+        vendor = ["shared==1"]
+
+        [tool.uv]
+        conflicts = [[
+            {{ extra = "app" }},
+            {{ extra = "tests" }},
+            {{ extra = "tools" }},
+            {{ extra = "vendor" }},
+        ]]
+
+        [tool.uv.sources]
+        shared = [
+            {{ index = "public", extra = "app" }},
+            {{ index = "public", extra = "tests" }},
+            {{ index = "public", extra = "tools" }},
+            {{ index = "vendor", extra = "vendor" }},
+        ]
+
+        [[tool.uv.index]]
+        name = "public"
+        url = "{}"
+
+        [[tool.uv.index]]
+        name = "vendor"
+        url = "{}"
+    "#, public.index_url(), vendor.index_url()})?;
+
+    uv_snapshot!(context.filters(), context.export()
+        .arg("--extra=app")
+        .arg("--no-header")
+        .arg("--no-hashes")
+        .arg("--no-annotate"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    shared==1.0
+
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
 /// Both `light` and `auto` accept any version of `brush`. When we resolve `light`, `matte` has
 /// pinned `brush` to version 2. By the time we resolve `auto`, `dark` has pinned version 3,
 /// so we can't reuse the solution for `light`.

@@ -53,7 +53,7 @@ use crate::fork_indexes::ForkIndexes;
 use crate::fork_urls::ForkUrls;
 use crate::manifest::Manifest;
 use crate::pins::FilePins;
-use crate::preferences::{PreferenceSource, Preferences};
+use crate::preferences::Preferences;
 use crate::prioritized_distribution::{
     CompatibleDist, IncompatibleDist, IncompatibleSource, IncompatibleWheel, PrioritizedDist,
     PythonRequirementKind, RegistryVariantsJson, implied_markers,
@@ -978,14 +978,13 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                 continue;
             }
 
-            let entry = preferences.insert(
+            let entry = preferences.insert_fork(
                 package.name.clone(),
                 package.index.clone(),
                 marker,
-                version.clone(),
-                PreferenceSource::Resolver,
+                version,
             );
-            if let Some(cache) = &mut cache {
+            if let (Some(cache), Some(entry)) = (&mut cache, entry) {
                 cache.preference_inserted(&package.name, entry);
             }
         }
