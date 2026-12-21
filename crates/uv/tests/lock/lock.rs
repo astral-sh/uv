@@ -52549,3 +52549,248 @@ fn lock_resolution_inputs_package_prerelease_constraint() -> Result<()> {
 
     Ok(())
 }
+
+/// The first Python conflict makes us reconsider `b`, exposing the split at Python 3.13.
+/// Rejecting further versions of `c` should preserve that split without making us
+/// resolve the unrelated path dependency `sibling` each time.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_repeated_python_rejections_preserve_split() -> Result<()> {
+    let mut index = indoc! {r#"
+        [packages.api.versions.1]
+        [packages.api.versions.2]
+        yanked = true
+
+        [packages.a.versions.1]
+        [packages.a.versions.2]
+        requires = ["b==1"]
+
+        [packages.b.versions.1]
+        [packages.b.versions.2]
+        requires_python = ">=3.13"
+
+        # The two Python bounds introduce intermediate conflicts on the interpreter.
+        [packages.c.versions.1]
+        [packages.c.versions.33]
+        requires_python = ">=3.15"
+
+        [packages.left.versions.1]
+        requires = ["shared==1; python_version < '3.13'"]
+
+        [packages.right.versions.1]
+        requires = ["shared==2; python_version >= '3.13'"]
+
+        [packages.shared.versions.1]
+        [packages.shared.versions.2]
+    "#}
+    .to_string();
+
+    for version in 2..=32 {
+        writeln!(
+            index,
+            "[packages.c.versions.{version}]\nrequires_python = '>=3.14'"
+        )?;
+    }
+
+    // After rejecting the newer releases, the resolver must still skip the yanked `api==2`.
+    for version in 3..=12 {
+        writeln!(
+            index,
+            "[packages.api.versions.{version}]\nrequires_python = '>=3.14'"
+        )?;
+    }
+
+    let server = PackseServer::from_inline_toml(&index)?;
+    let context = uv_test::test_context!("3.12").with_filters(
+        server
+            .files()
+            .map(|(filename, hash)| (hash.to_owned(), format!("[SHA256:{filename}]"))),
+    );
+
+    context
+        .temp_dir
+        .child("member/pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "sibling"
+            version = "1"
+            requires-python = ">=3.12"
+        "#})?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "project"
+            version = "1"
+            requires-python = ">=3.12,<3.14"
+            dependencies = ["api", "a", "b", "c", "left", "right", "sibling"]
+
+            [tool.uv.sources]
+            sibling = { path = "member" }
+        "#})?;
+
+    let result = context
+        .lock()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .env(EnvVars::RUST_LOG, "uv_resolver=debug")
+        .assert()
+        .success();
+
+    // Replaying the decision for every rejected version of `c` would require at
+    // least 32 searches. Check that the trace still records the initial search.
+    let trace = std::str::from_utf8(&result.get_output().stderr)?;
+    let searches = trace
+        .matches("Searching for a compatible version of sibling @")
+        .count();
+    assert!((1..20).contains(&searches), "{searches} searches\n{trace}");
+
+    let lock = context.read("uv.lock");
+    insta::with_settings!({ filters => context.filters() }, {
+        assert_snapshot!(lock, @r#"
+        version = 1
+        revision = 5
+        requires-python = ">=3.12, <3.14"
+        resolution-markers = [
+            "python_full_version >= '3.13'",
+            "python_full_version < '3.13'",
+        ]
+
+        [options]
+        exclude-newer = "2024-03-25T00:00:00Z"
+
+        [[package]]
+        name = "a"
+        version = "1"
+        source = { registry = "http://[LOCALHOST]/simple/" }
+        sdist = { url = "http://[LOCALHOST]/files/a-1.tar.gz", hash = "sha256:[SHA256:a-1.tar.gz]", upload-time = "2024-03-24T00:00:00Z" }
+        wheels = [
+            { url = "http://[LOCALHOST]/files/a-1-py3-none-any.whl", hash = "sha256:[SHA256:a-1-py3-none-any.whl]", upload-time = "2024-03-24T00:00:00Z" },
+        ]
+
+        [[package]]
+        name = "api"
+        version = "1"
+        source = { registry = "http://[LOCALHOST]/simple/" }
+        sdist = { url = "http://[LOCALHOST]/files/api-1.tar.gz", hash = "sha256:[SHA256:api-1.tar.gz]", upload-time = "2024-03-24T00:00:00Z" }
+        wheels = [
+            { url = "http://[LOCALHOST]/files/api-1-py3-none-any.whl", hash = "sha256:[SHA256:api-1-py3-none-any.whl]", upload-time = "2024-03-24T00:00:00Z" },
+        ]
+
+        [[package]]
+        name = "b"
+        version = "1"
+        source = { registry = "http://[LOCALHOST]/simple/" }
+        resolution-markers = [
+            "python_full_version < '3.13'",
+        ]
+        sdist = { url = "http://[LOCALHOST]/files/b-1.tar.gz", hash = "sha256:[SHA256:b-1.tar.gz]", upload-time = "2024-03-24T00:00:00Z" }
+        wheels = [
+            { url = "http://[LOCALHOST]/files/b-1-py3-none-any.whl", hash = "sha256:[SHA256:b-1-py3-none-any.whl]", upload-time = "2024-03-24T00:00:00Z" },
+        ]
+
+        [[package]]
+        name = "b"
+        version = "2"
+        source = { registry = "http://[LOCALHOST]/simple/" }
+        resolution-markers = [
+            "python_full_version >= '3.13'",
+        ]
+        sdist = { url = "http://[LOCALHOST]/files/b-2.tar.gz", hash = "sha256:[SHA256:b-2.tar.gz]", upload-time = "2024-03-24T00:00:00Z" }
+        wheels = [
+            { url = "http://[LOCALHOST]/files/b-2-py3-none-any.whl", hash = "sha256:[SHA256:b-2-py3-none-any.whl]", upload-time = "2024-03-24T00:00:00Z" },
+        ]
+
+        [[package]]
+        name = "c"
+        version = "1"
+        source = { registry = "http://[LOCALHOST]/simple/" }
+        sdist = { url = "http://[LOCALHOST]/files/c-1.tar.gz", hash = "sha256:[SHA256:c-1.tar.gz]", upload-time = "2024-03-24T00:00:00Z" }
+        wheels = [
+            { url = "http://[LOCALHOST]/files/c-1-py3-none-any.whl", hash = "sha256:[SHA256:c-1-py3-none-any.whl]", upload-time = "2024-03-24T00:00:00Z" },
+        ]
+
+        [[package]]
+        name = "left"
+        version = "1"
+        source = { registry = "http://[LOCALHOST]/simple/" }
+        dependencies = [
+            { name = "shared", version = "1", source = { registry = "http://[LOCALHOST]/simple/" }, marker = "python_full_version < '3.13'" },
+        ]
+        sdist = { url = "http://[LOCALHOST]/files/left-1.tar.gz", hash = "sha256:[SHA256:left-1.tar.gz]", upload-time = "2024-03-24T00:00:00Z" }
+        wheels = [
+            { url = "http://[LOCALHOST]/files/left-1-py3-none-any.whl", hash = "sha256:[SHA256:left-1-py3-none-any.whl]", upload-time = "2024-03-24T00:00:00Z" },
+        ]
+
+        [[package]]
+        name = "project"
+        version = "1"
+        source = { virtual = "." }
+        dependencies = [
+            { name = "a" },
+            { name = "api" },
+            { name = "b", version = "1", source = { registry = "http://[LOCALHOST]/simple/" }, marker = "python_full_version < '3.13'" },
+            { name = "b", version = "2", source = { registry = "http://[LOCALHOST]/simple/" }, marker = "python_full_version >= '3.13'" },
+            { name = "c" },
+            { name = "left" },
+            { name = "right" },
+            { name = "sibling" },
+        ]
+
+        [package.metadata]
+        requires-dist = [
+            { name = "a" },
+            { name = "api" },
+            { name = "b" },
+            { name = "c" },
+            { name = "left" },
+            { name = "right" },
+            { name = "sibling", directory = "member" },
+        ]
+
+        [[package]]
+        name = "right"
+        version = "1"
+        source = { registry = "http://[LOCALHOST]/simple/" }
+        dependencies = [
+            { name = "shared", version = "2", source = { registry = "http://[LOCALHOST]/simple/" }, marker = "python_full_version >= '3.13'" },
+        ]
+        sdist = { url = "http://[LOCALHOST]/files/right-1.tar.gz", hash = "sha256:[SHA256:right-1.tar.gz]", upload-time = "2024-03-24T00:00:00Z" }
+        wheels = [
+            { url = "http://[LOCALHOST]/files/right-1-py3-none-any.whl", hash = "sha256:[SHA256:right-1-py3-none-any.whl]", upload-time = "2024-03-24T00:00:00Z" },
+        ]
+
+        [[package]]
+        name = "shared"
+        version = "1"
+        source = { registry = "http://[LOCALHOST]/simple/" }
+        resolution-markers = [
+            "python_full_version < '3.13'",
+        ]
+        sdist = { url = "http://[LOCALHOST]/files/shared-1.tar.gz", hash = "sha256:[SHA256:shared-1.tar.gz]", upload-time = "2024-03-24T00:00:00Z" }
+        wheels = [
+            { url = "http://[LOCALHOST]/files/shared-1-py3-none-any.whl", hash = "sha256:[SHA256:shared-1-py3-none-any.whl]", upload-time = "2024-03-24T00:00:00Z" },
+        ]
+
+        [[package]]
+        name = "shared"
+        version = "2"
+        source = { registry = "http://[LOCALHOST]/simple/" }
+        resolution-markers = [
+            "python_full_version >= '3.13'",
+        ]
+        sdist = { url = "http://[LOCALHOST]/files/shared-2.tar.gz", hash = "sha256:[SHA256:shared-2.tar.gz]", upload-time = "2024-03-24T00:00:00Z" }
+        wheels = [
+            { url = "http://[LOCALHOST]/files/shared-2-py3-none-any.whl", hash = "sha256:[SHA256:shared-2-py3-none-any.whl]", upload-time = "2024-03-24T00:00:00Z" },
+        ]
+
+        [[package]]
+        name = "sibling"
+        version = "1"
+        source = { directory = "member" }
+        "#);
+    });
+
+    Ok(())
+}
