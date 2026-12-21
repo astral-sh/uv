@@ -3,11 +3,17 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 #[cfg(feature = "tokio")]
-use std::{convert::Into, env, path::Path, sync::LazyLock};
+use std::{
+    convert::Into,
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use thiserror::Error;
+#[cfg(all(unix, feature = "tokio"))]
+use tracing::warn;
 #[cfg(feature = "tokio")]
-use tracing::{debug, error, info, trace, warn};
+use tracing::{debug, error, info, trace};
 
 use uv_static::EnvVars;
 #[cfg(all(windows, feature = "tokio"))]
@@ -17,28 +23,18 @@ use crate::Simplified;
 #[cfg(feature = "tokio")]
 use crate::is_known_already_locked_error;
 
-/// Parsed value of `UV_LOCK_TIMEOUT`, with a default of 5 min.
-#[cfg(feature = "tokio")]
-static LOCK_TIMEOUT: LazyLock<Duration> = LazyLock::new(|| {
-    let default_timeout = Duration::from_mins(5);
-    let Some(lock_timeout) = env::var_os(EnvVars::UV_LOCK_TIMEOUT) else {
-        return default_timeout;
-    };
+/// Default timeout for acquiring a file lock (5 minutes).
+pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_mins(5);
 
-    if let Some(lock_timeout) = lock_timeout
-        .to_str()
-        .and_then(|lock_timeout| lock_timeout.parse::<u64>().ok())
-    {
-        Duration::from_secs(lock_timeout)
-    } else {
-        warn!(
-            "Could not parse value of {} as integer: {:?}",
-            EnvVars::UV_LOCK_TIMEOUT,
-            lock_timeout
-        );
-        default_timeout
-    }
-});
+/// Timeout (in seconds) when waiting to acquire a file lock.
+#[cfg(feature = "tokio")]
+static LOCK_TIMEOUT_SECS: AtomicU64 = AtomicU64::new(DEFAULT_LOCK_TIMEOUT.as_secs());
+
+/// Set the process-wide timeout for acquiring file locks.
+#[cfg(feature = "tokio")]
+pub fn set_lock_timeout(timeout: Duration) {
+    LOCK_TIMEOUT_SECS.store(timeout.as_secs(), Ordering::Relaxed);
+}
 
 #[derive(Debug, Error)]
 pub enum LockedFileError {
@@ -229,10 +225,11 @@ impl LockedFile {
         );
         let path = file.path().to_path_buf();
         let lock_exclusive = tokio::task::spawn_blocking(move || (mode.lock(&file), file));
-        let (result, file) = tokio::time::timeout(*LOCK_TIMEOUT, lock_exclusive)
+        let lock_timeout = Duration::from_secs(LOCK_TIMEOUT_SECS.load(Ordering::Relaxed));
+        let (result, file) = tokio::time::timeout(lock_timeout, lock_exclusive)
             .await
             .map_err(|_| LockedFileError::Timeout {
-                timeout: *LOCK_TIMEOUT,
+                timeout: lock_timeout,
                 resource: resource.to_string(),
                 path: path.clone(),
             })??;

@@ -42,7 +42,7 @@ use uv_client::BaseClientBuilder;
 use uv_command_support::{ExitStatus, Printer, Stderr, UvError};
 use uv_configuration::{PythonUpgrade, PythonUpgradeSource, ToolRunCommand};
 use uv_flags::EnvironmentFlags;
-use uv_fs::{CWD, Simplified, normalize_path};
+use uv_fs::{CWD, Simplified, normalize_path, set_lock_timeout};
 use uv_lock_operations::LockfileDowngrade;
 #[cfg(feature = "self-update")]
 use uv_pep440::release_specifiers_to_ranges;
@@ -177,6 +177,9 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
 
     // Load environment variables not handled by Clap.
     let mut environment = EnvironmentOptions::new()?;
+
+    // Configure the process-wide file lock timeout before any lock is acquired.
+    set_lock_timeout(environment.lock_timeout);
 
     // Resolve preview flags before config discovery for decisions that affect the discovery root.
     let early_preview = settings::resolve_preview(&cli.top_level.global_args, None, &environment)?;

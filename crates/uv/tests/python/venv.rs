@@ -1472,6 +1472,20 @@ fn create_venv_with_invalid_http_timeout() {
 }
 
 #[test]
+fn create_venv_with_invalid_lock_timeout() {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    uv_snapshot!(context.filters(), context.venv()
+        .arg(context.venv.as_os_str())
+        .arg("--python")
+        .arg("3.12")
+        .env(EnvVars::UV_LOCK_TIMEOUT, "not_a_number"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse environment variable `UV_LOCK_TIMEOUT` with invalid value `not_a_number`: invalid digit found in string; value should be an integer number of seconds
+    ");
+}
+
+#[test]
 fn create_venv_with_invalid_concurrent_installs() {
     let context = uv_test::test_context_with_versions!(&["3.12"]).with_concurrent_installs("0");
     uv_snapshot!(context.filters(), context.venv()

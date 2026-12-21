@@ -26,7 +26,7 @@ use uv_distribution_types::{
     SupportedVariantProperties,
 };
 use uv_flags::EnvironmentFlags;
-use uv_fs::Simplified;
+use uv_fs::{DEFAULT_LOCK_TIMEOUT, Simplified};
 use uv_normalize::{GroupName, PackageName};
 use uv_pep440::Version;
 use uv_preview::{Preview, PreviewFeature};
@@ -1014,6 +1014,7 @@ pub struct EnvironmentOptions {
     /// There's no upload timeout in reqwest, instead we have to use a read timeout as upload
     /// timeout.
     pub http_read_timeout_upload: Duration,
+    pub lock_timeout: Duration,
     pub http_retries: u32,
     pub concurrency: Concurrency,
     #[cfg(feature = "tracing-durations-export")]
@@ -1169,6 +1170,12 @@ impl EnvironmentOptions {
             )?
             .map(Duration::from_secs)
             .unwrap_or(DEFAULT_CONNECT_TIMEOUT),
+            lock_timeout: parse_integer_environment_variable(
+                EnvVars::UV_LOCK_TIMEOUT,
+                Some("value should be an integer number of seconds"),
+            )?
+            .map(Duration::from_secs)
+            .unwrap_or(DEFAULT_LOCK_TIMEOUT),
             http_retries: parse_integer_environment_variable(EnvVars::UV_HTTP_RETRIES, None)?
                 .unwrap_or(uv_client::DEFAULT_RETRIES),
             #[cfg(feature = "tracing-durations-export")]
