@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::Bound;
-use std::ops::RangeBounds;
+use std::ops::{Range, RangeBounds};
 use std::sync::OnceLock;
 
 use jiff::Timestamp;
@@ -283,15 +283,10 @@ impl VersionMap {
             && let Some(included) = lazy.included.get()
             && !included.excludes_undated
         {
-            // Bound the complete map exactly as in Self::iter, then look up
-            // the retained positions inside those bounds.
             let bounds = lazy.map.bounds(BoundingRange::from(range));
-            let positions = &included.positions;
-            let start = positions.partition_point(|i| *i < bounds.start);
-            let end = positions.partition_point(|i| *i < bounds.end);
-            let selected = positions.get(start..end).unwrap_or_default();
             either::Either::Right(
-                selected
+                included
+                    .range(bounds)
                     .iter()
                     .map(move |i| lazy.handle(&lazy.map.entries[*i])),
             )
@@ -481,7 +476,7 @@ impl VersionMapLazyIndex {
         self.entries.get(self.bounds(range)).unwrap_or_default()
     }
 
-    fn bounds(&self, range: BoundingRange<'_>) -> std::ops::Range<usize> {
+    fn bounds(&self, range: BoundingRange<'_>) -> Range<usize> {
         let start = match range.min {
             Bound::Included(version) => self
                 .entries
@@ -578,6 +573,23 @@ struct IncludedReleases {
     excludes_undated: bool,
 }
 
+impl IncludedReleases {
+    /// Return the included positions within the bounds of the full version map.
+    fn range(&self, bounds: Range<usize>) -> &[usize] {
+        let start = self.positions.partition_point(|i| *i < bounds.start);
+        let end = self.positions.partition_point(|i| *i < bounds.end);
+        self.positions.get(start..end).unwrap_or_default()
+    }
+}
+
+/// How an upload-time cutoff applies to a single file.
+enum FileInclusion {
+    Included,
+    TooNew,
+    /// `--exclude-newer` excludes undated files, but selection must still warn about them.
+    MissingUploadTime,
+}
+
 impl VersionMapLazy {
     fn handle<'a>(
         &'a self,
@@ -611,19 +623,40 @@ impl VersionMapLazy {
         self.get_lazy(&self.map.get(version)?.dist)
     }
 
+    fn upload_time_cutoff_ms(&self) -> Option<i64> {
+        self.included_version_cutoff
+            .or(self.available_version_cutoff)
+            .map(Timestamp::as_millisecond)
+    }
+
+    /// Apply the cutoff to each wheel and source distribution without deserializing them.
+    fn file_inclusions(
+        &self,
+        simple: &SimplePrioritizedDist,
+        cutoff: i64,
+    ) -> impl Iterator<Item = FileInclusion> {
+        self.simple_metadata
+            .datum(simple.datum_index)
+            .into_iter()
+            .flat_map(|datum| {
+                let files = &datum.files;
+                files.wheels.iter().chain(files.source_dists.iter())
+            })
+            .map(move |file| match file.upload_time_utc_ms() {
+                Some(time) if time >= cutoff => FileInclusion::TooNew,
+                None if self.included_version_cutoff.is_some() => FileInclusion::MissingUploadTime,
+                _ => FileInclusion::Included,
+            })
+    }
+
     /// Returns an iterator over the versions with at least one file within the exclude-newer
     /// cutoffs, without materializing the distributions.
     fn included_versions(&self) -> impl DoubleEndedIterator<Item = &Version> {
         let entries = &self.map.entries;
-        let Some(cutoff) = self
-            .included_version_cutoff
-            .as_ref()
-            .or(self.available_version_cutoff.as_ref())
-        else {
+        let Some(cutoff) = self.upload_time_cutoff_ms() else {
             return either::Either::Left(entries.iter().map(|e| &e.version));
         };
         let included = self.included.get_or_init(|| {
-            let cutoff = cutoff.as_millisecond();
             let mut excludes_undated = false;
             let positions = entries
                 .iter()
@@ -634,13 +667,12 @@ impl VersionMapLazy {
                         return Some(i);
                     }
                     let simple = entry.dist.simple.as_ref()?;
-                    let files = &self.simple_metadata.datum(simple.datum_index)?.files;
                     let mut undated = false;
-                    for file in files.wheels.iter().chain(files.source_dists.iter()) {
-                        match file.upload_time_utc_ms() {
-                            Some(ms) if ms >= cutoff => {}
-                            None if self.included_version_cutoff.is_some() => undated = true,
-                            _ => return Some(i),
+                    for inclusion in self.file_inclusions(simple, cutoff) {
+                        match inclusion {
+                            FileInclusion::Included => return Some(i),
+                            FileInclusion::TooNew => {}
+                            FileInclusion::MissingUploadTime => undated = true,
                         }
                     }
                     excludes_undated |= undated;
@@ -660,24 +692,13 @@ impl VersionMapLazy {
     /// Missing upload times are retained here, even for `included_version_cutoff`, since
     /// materializing them is what emits the corresponding `exclude-newer` warning.
     fn any_file_materializable(&self, simple: &SimplePrioritizedDist) -> bool {
-        let Some(cutoff) = self
-            .included_version_cutoff
-            .as_ref()
-            .or(self.available_version_cutoff.as_ref())
-        else {
+        let Some(cutoff) = self.upload_time_cutoff_ms() else {
             return true;
         };
-        let Some(datum) = self.simple_metadata.datum(simple.datum_index) else {
-            return false;
-        };
-        datum
-            .files
-            .wheels
-            .iter()
-            .chain(datum.files.source_dists.iter())
-            .any(|file| {
-                file.upload_time_utc_ms()
-                    .is_none_or(|upload_time| upload_time < cutoff.as_millisecond())
+        self.file_inclusions(simple, cutoff)
+            .any(|inclusion| match inclusion {
+                FileInclusion::Included | FileInclusion::MissingUploadTime => true,
+                FileInclusion::TooNew => false,
             })
     }
 
