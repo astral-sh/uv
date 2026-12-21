@@ -269,7 +269,8 @@ impl Preferences {
         version: &Version,
     ) -> bool {
         // Bound the search when many forks pick the same version with different
-        // markers. Missing an older duplicate just means we store another copy.
+        // markers. If we miss an older duplicate, we store another copy and
+        // the resolver clears the fork cache unnecessarily.
         const LOOKBACK: usize = 32;
 
         let entries = self.0.entry(package_name).or_default();
