@@ -575,7 +575,7 @@ wheel = {}
 [packages.c.versions."1.0.0"]
 wheel = false
 
-[packages.d.versions."1.0.0"]
+[packages.c.versions."2.0.0"]
 wheel = { upload_time = false }
 "#,
         )?;
@@ -607,17 +607,12 @@ wheel = { upload_time = false }
             .await?
             .json()
             .await?;
-        assert_eq!(c["files"].as_array().map(Vec::len), Some(1));
+        assert_eq!(c["files"].as_array().map(Vec::len), Some(3));
         assert_eq!(c["files"][0]["filename"], "c-1.0.0.tar.gz");
         assert_eq!(c["files"][0]["upload-time"], "2024-03-24T00:00:00Z");
-
-        let d: serde_json::Value = reqwest::get(format!("{}d/", server.index_url()))
-            .await?
-            .json()
-            .await?;
-        assert_eq!(d["files"][0]["filename"], "d-1.0.0-py3-none-any.whl");
-        assert!(d["files"][0].get("upload-time").is_none());
-        assert_eq!(d["files"][1]["upload-time"], "2024-03-24T00:00:00Z");
+        assert_eq!(c["files"][1]["filename"], "c-2.0.0-py3-none-any.whl");
+        assert!(c["files"][1].get("upload-time").is_none());
+        assert_eq!(c["files"][2]["upload-time"], "2024-03-24T00:00:00Z");
 
         Ok(())
     }
