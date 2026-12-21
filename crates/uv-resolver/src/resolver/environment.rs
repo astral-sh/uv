@@ -620,7 +620,7 @@ pub(crate) fn fork_by_marker(
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use std::ops::Bound;
     use std::sync::LazyLock;
 
@@ -670,9 +670,7 @@ pub(super) mod tests {
         v.parse().expect("valid pep440 version string")
     }
 
-    pub(in crate::resolver) fn python_requirement(
-        python_version_greater_than_equal: &str,
-    ) -> PythonRequirement {
+    fn python_requirement(python_version_greater_than_equal: &str) -> PythonRequirement {
         let requires_python = requires_python_lower(python_version_greater_than_equal);
         PythonRequirement::from_marker_environment(&MARKER_ENV, requires_python)
     }

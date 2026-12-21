@@ -9671,8 +9671,8 @@ async fn lock_prefetch_superseded_source() -> Result<()> {
             .await;
     }
 
-    // Hold the Simple response until uv reaches the group after the pin. A separate
-    // server can handle the trailer request while the index server is blocked.
+    // A direct URL would be fetched during lookahead. Use a separate registry
+    // so the solver has to reach the group after the pin to release the response.
     let (release, wait) = mpsc::channel();
     let wait = Mutex::new(wait);
     let simple = ResponseTemplate::new(200).set_body_raw(
@@ -9693,12 +9693,28 @@ async fn lock_prefetch_superseded_source() -> Result<()> {
         .await;
     let trailer = MockServer::start().await;
     let archive = generate_source_archive(&"trailer".parse()?, &"1".parse()?, "", None)?;
+    let files = json!([{
+        "filename": "trailer-1.tar.gz",
+        "url": format!("{}/trailer-1.tar.gz", trailer.uri()),
+        "hashes": { "sha256": hex::encode(Sha256::digest(&archive)) },
+        "upload-time": "2024-01-01T00:00:00Z",
+    }]);
+    let simple = ResponseTemplate::new(200).set_body_raw(
+        json!({ "name": "trailer", "files": files }).to_string(),
+        "application/vnd.pypi.simple.v1+json",
+    );
     Mock::given(method("GET"))
-        .and(path("/trailer-1.tar.gz"))
+        .and(path("/simple/trailer/"))
         .respond_with(move |_: &Request| {
             release.send(()).expect("index server stopped");
-            ResponseTemplate::new(200).set_body_bytes(archive.clone())
+            simple.clone()
         })
+        .expect(1)
+        .mount(&trailer)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/trailer-1.tar.gz"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(archive))
         .mount(&trailer)
         .await;
 
@@ -9714,10 +9730,18 @@ async fn lock_prefetch_superseded_source() -> Result<()> {
 
         [dependency-groups]
         minimum = ["leaf==1; python_version >= '3.12'"]
-        trailer = ["trailer @ {url}/trailer-1.tar.gz"]
+        trailer = ["trailer==1"]
 
         [tool.uv]
         environments = ["python_version < '3.12'", "python_version >= '3.12'"]
+
+        [tool.uv.sources]
+        trailer = {{ index = "trailer" }}
+
+        [[tool.uv.index]]
+        name = "trailer"
+        url = "{url}/simple"
+        explicit = true
     "#, url = trailer.uri()})?;
     context
         .lock()

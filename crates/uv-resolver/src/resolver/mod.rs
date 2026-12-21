@@ -82,7 +82,7 @@ pub use crate::resolver::index::InMemoryIndex;
 use crate::resolver::index::ParsedVariantsJsonResponse;
 use crate::resolver::indexes::Indexes;
 use crate::resolver::package_source::PackageSource;
-use crate::resolver::prefetch::{Prefetch, schedule_requests};
+use crate::resolver::prefetch::{Prefetch, Prefetches};
 pub use crate::resolver::provider::{
     DefaultResolverProvider, MetadataResponse, PackageVersionsResult, ResolverProvider,
     VariantsJsonResponse, VersionsResponse, WheelMetadataResult,
@@ -2366,8 +2366,16 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         provider: Arc<Provider>,
         request_stream: Receiver<Request>,
     ) -> Result<(), ResolveError> {
-        let mut response_stream = schedule_requests(ReceiverStream::new(request_stream))
-            .map(|(request, prefetch)| {
+        let mut prefetches = Prefetches::default();
+        let mut response_stream = ReceiverStream::new(request_stream)
+            .map(|request| {
+                // A waiter can wake up before `buffer_unordered` polls the new
+                // request, so record the new range as we drain the channel.
+                let prefetch = if let Request::Prefetch(name, ..) = &request {
+                    Some(prefetches.schedule(name))
+                } else {
+                    None
+                };
                 self.process_request(request, &*provider, prefetch)
                     .boxed_local()
             })
