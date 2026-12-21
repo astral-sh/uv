@@ -33,8 +33,6 @@ use super::scenario::{
 use super::scenarios_dir;
 use super::wheel::{DEFAULT_WHEEL_TAG, WheelBuilder, generate_sdist, sha256_hex};
 
-const PACKSE_UPLOAD_TIME: &str = "2024-03-24T00:00:00Z";
-
 /// Information about a file listed by the Simple API.
 struct IndexFile {
     filename: String,
@@ -46,7 +44,7 @@ struct IndexFile {
 #[derive(Default)]
 struct DistributionMetadata {
     requires_python: Option<VersionSpecifiers>,
-    upload_time: Option<String>,
+    artifact: ArtifactMetadata,
     yanked: bool,
 }
 
@@ -266,7 +264,7 @@ impl ServerIndex {
         let sha256 = sha256_hex(&bytes);
         let distribution = distribution.map(|(package, artifact)| DistributionMetadata {
             requires_python: package.requires_python.clone(),
-            upload_time: artifact.upload_time.clone(),
+            artifact: artifact.clone(),
             yanked: package.yanked,
         });
         self.register_file(
@@ -474,12 +472,9 @@ fn build_simple_api_response(
             }
             // `variants.json` is listed alongside distributions without these attributes.
             if let Some(distribution) = &file.distribution {
-                file_obj["upload-time"] = json!(
-                    distribution
-                        .upload_time
-                        .as_deref()
-                        .unwrap_or(PACKSE_UPLOAD_TIME)
-                );
+                if let Some(upload_time) = &distribution.artifact.upload_time {
+                    file_obj["upload-time"] = json!(upload_time);
+                }
                 if let Some(requires_python) = &distribution.requires_python {
                     file_obj["requires-python"] = json!(requires_python);
                 }
@@ -579,6 +574,9 @@ wheel = {}
 
 [packages.c.versions."1.0.0"]
 wheel = false
+
+[packages.c.versions."2.0.0"]
+wheel = { upload_time = false }
 "#,
         )?;
 
@@ -609,9 +607,12 @@ wheel = false
             .await?
             .json()
             .await?;
-        assert_eq!(c["files"].as_array().map(Vec::len), Some(1));
+        assert_eq!(c["files"].as_array().map(Vec::len), Some(3));
         assert_eq!(c["files"][0]["filename"], "c-1.0.0.tar.gz");
         assert_eq!(c["files"][0]["upload-time"], "2024-03-24T00:00:00Z");
+        assert_eq!(c["files"][1]["filename"], "c-2.0.0-py3-none-any.whl");
+        assert!(c["files"][1].get("upload-time").is_none());
+        assert_eq!(c["files"][2]["upload-time"], "2024-03-24T00:00:00Z");
 
         Ok(())
     }

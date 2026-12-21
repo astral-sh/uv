@@ -198,10 +198,40 @@ where
 }
 
 /// Metadata advertised for an artifact by the Packse Simple API.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct ArtifactMetadata {
+    /// The index reports Packse's default timestamp unless overridden.
+    /// Set `upload_time = false` to omit the field from the response.
+    #[serde(deserialize_with = "deserialize_upload_time")]
     pub upload_time: Option<String>,
+}
+
+impl Default for ArtifactMetadata {
+    fn default() -> Self {
+        Self {
+            upload_time: Some("2024-03-24T00:00:00Z".to_owned()),
+        }
+    }
+}
+
+fn deserialize_upload_time<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(DeserializeUntagged)]
+    enum Helper {
+        #[untagged(string)]
+        Timestamp(String),
+        #[untagged(bool)]
+        Bool(bool),
+    }
+
+    match Helper::deserialize(deserializer)? {
+        Helper::Timestamp(timestamp) => Ok(Some(timestamp)),
+        Helper::Bool(false) => Ok(None),
+        Helper::Bool(true) => Err(D::Error::custom("expected an upload timestamp or `false`")),
+    }
 }
 
 /// A validated three-component compatibility tag for generated wheels.
@@ -511,6 +541,11 @@ wheels = false
 
         assert!(toml::from_str::<Scenario>(toml).is_err());
         assert!(toml::from_str::<InlineIndex>(toml).is_err());
+    }
+
+    #[test]
+    fn reject_true_upload_time() {
+        assert!(toml::from_str::<ArtifactMetadata>("upload_time = true").is_err());
     }
 
     #[test]

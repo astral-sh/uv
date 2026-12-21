@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::Bound;
-use std::ops::RangeBounds;
+use std::ops::{Range, RangeBounds};
 use std::sync::OnceLock;
 
 use jiff::Timestamp;
@@ -115,6 +115,7 @@ impl VersionMap {
                 included_version_cutoff,
                 available_version_cutoff,
                 minimum_libc_version,
+                included: OnceLock::new(),
             }),
         }
     }
@@ -239,17 +240,12 @@ impl VersionMap {
                         },
                     ))
                 }
-                VersionMapInner::Lazy(ref lazy) => {
-                    either::Either::Right(lazy.map.get(version).into_iter().map(move |entry| {
-                        let version_map_dist = VersionMapDistHandle {
-                            inner: VersionMapDistHandleInner::Lazy {
-                                lazy,
-                                dist: &entry.dist,
-                            },
-                        };
-                        (&entry.version, version_map_dist)
-                    }))
-                }
+                VersionMapInner::Lazy(ref lazy) => either::Either::Right(
+                    lazy.map
+                        .get(version)
+                        .into_iter()
+                        .map(move |entry| lazy.handle(entry)),
+                ),
             })
         } else {
             either::Either::Right(match self.inner {
@@ -263,19 +259,12 @@ impl VersionMap {
                         },
                     ))
                 }
-                VersionMapInner::Lazy(ref lazy) => {
-                    either::Either::Right(lazy.map.range(BoundingRange::from(range)).iter().map(
-                        |entry| {
-                            let version_map_dist = VersionMapDistHandle {
-                                inner: VersionMapDistHandleInner::Lazy {
-                                    lazy,
-                                    dist: &entry.dist,
-                                },
-                            };
-                            (&entry.version, version_map_dist)
-                        },
-                    ))
-                }
+                VersionMapInner::Lazy(ref lazy) => either::Either::Right(
+                    lazy.map
+                        .range(BoundingRange::from(range))
+                        .iter()
+                        .map(move |entry| lazy.handle(entry)),
+                ),
             })
         }
     }
@@ -289,7 +278,15 @@ impl VersionMap {
         &self,
         range: &Ranges<Version>,
     ) -> impl DoubleEndedIterator<Item = (&Version, VersionMapDistHandle<'_>)> {
-        self.iter(range).filter(|(_, dist)| dist.is_included())
+        if range.as_singleton().is_none()
+            && let VersionMapInner::Lazy(lazy) = &self.inner
+            && let Some(included) = lazy.included.get()
+            && let Some(entries) = included.for_selection(&lazy.map, BoundingRange::from(range))
+        {
+            either::Either::Right(entries.map(move |entry| lazy.handle(entry)))
+        } else {
+            either::Either::Left(self.iter(range).filter(|(_, dist)| dist.is_included()))
+        }
     }
 
     /// Return the [`Hashes`] for the given version, if any.
@@ -470,6 +467,10 @@ impl VersionMapLazyIndex {
     }
 
     fn range(&self, range: BoundingRange<'_>) -> &[VersionMapLazyEntry] {
+        self.entries.get(self.bounds(range)).unwrap_or_default()
+    }
+
+    fn bounds(&self, range: BoundingRange<'_>) -> Range<usize> {
         let start = match range.min {
             Bound::Included(version) => self
                 .entries
@@ -488,7 +489,7 @@ impl VersionMapLazyIndex {
                 .partition_point(|entry| entry.version < *version),
             Bound::Unbounded => self.entries.len(),
         };
-        self.entries.get(start..end).unwrap_or_default()
+        start..end
     }
 
     fn len(&self) -> usize {
@@ -539,6 +540,8 @@ struct VersionMapLazy {
     requires_python: RequiresPython,
     /// The libc baselines required during universal resolution.
     minimum_libc_version: Option<MinimumLibcVersion>,
+    /// Populated when widening needs the complete set of included versions.
+    included: OnceLock<IncludedReleases>,
 }
 
 /// A registry artifact paired with its already-evaluated selection compatibility.
@@ -556,7 +559,81 @@ impl RegistryFileCandidate {
     }
 }
 
+/// Which resolver operations can use the positions in [`IncludedReleases`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CacheUsage {
+    /// Selection must still visit an excluded release to warn about an undated file.
+    WideningOnly,
+    /// Selection can skip all excluded releases without suppressing a warning.
+    WideningAndSelection,
+}
+
+/// The releases that pass the upload-time cutoff for range widening.
+#[derive(Debug)]
+enum IncludedReleases {
+    /// Every release qualifies, so the version map already contains exactly the releases we need.
+    All,
+    /// At least one release was excluded. The positions refer to the full version map.
+    Filtered {
+        positions: Box<[usize]>,
+        usage: CacheUsage,
+    },
+}
+
+impl IncludedReleases {
+    /// Return the candidates in the range, or `None` if selection must check for undated files.
+    fn for_selection<'a>(
+        &'a self,
+        map: &'a VersionMapLazyIndex,
+        range: BoundingRange<'_>,
+    ) -> Option<impl DoubleEndedIterator<Item = &'a VersionMapLazyEntry>> {
+        match self {
+            Self::All => Some(either::Either::Left(map.range(range).iter())),
+            Self::Filtered {
+                usage: CacheUsage::WideningOnly,
+                ..
+            } => None,
+            Self::Filtered {
+                positions,
+                usage: CacheUsage::WideningAndSelection,
+            } => {
+                let bounds = map.bounds(range);
+                let start = positions.partition_point(|i| *i < bounds.start);
+                let end = positions.partition_point(|i| *i < bounds.end);
+                let selected = positions.get(start..end).unwrap_or_default();
+                Some(either::Either::Right(
+                    selected.iter().map(|i| &map.entries[*i]),
+                ))
+            }
+        }
+    }
+}
+
+/// How an upload-time cutoff applies to a single file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileInclusion {
+    /// The file predates the cutoff. The availability cutoff also admits undated files.
+    Included,
+    /// The file was uploaded at or after the cutoff.
+    TooNew,
+    /// `--exclude-newer` rejects the file because the index omitted its upload time.
+    MissingUploadTime,
+}
+
 impl VersionMapLazy {
+    fn handle<'a>(
+        &'a self,
+        entry: &'a VersionMapLazyEntry,
+    ) -> (&'a Version, VersionMapDistHandle<'a>) {
+        let dist = VersionMapDistHandle {
+            inner: VersionMapDistHandleInner::Lazy {
+                lazy: self,
+                dist: &entry.dist,
+            },
+        };
+        (&entry.version, dist)
+    }
+
     /// Returns the registry-provided metadata for the given version, if it exists.
     fn get_metadata(&self, version: &Version) -> Option<ResolutionMetadata> {
         let archived = self
@@ -576,47 +653,80 @@ impl VersionMapLazy {
         self.get_lazy(&self.map.get(version)?.dist)
     }
 
+    fn upload_time_cutoff_ms(&self) -> Option<i64> {
+        self.included_version_cutoff
+            .or(self.available_version_cutoff)
+            .map(Timestamp::as_millisecond)
+    }
+
+    /// Apply the cutoff to each wheel and source distribution without deserializing them.
+    fn file_inclusions(
+        &self,
+        simple: &SimplePrioritizedDist,
+        cutoff: i64,
+    ) -> impl Iterator<Item = FileInclusion> {
+        self.simple_metadata
+            .datum(simple.datum_index)
+            .into_iter()
+            .flat_map(|datum| {
+                let files = &datum.files;
+                files.wheels.iter().chain(files.source_dists.iter())
+            })
+            .map(move |file| match file.upload_time_utc_ms() {
+                Some(time) if time >= cutoff => FileInclusion::TooNew,
+                None if self.included_version_cutoff.is_some() => FileInclusion::MissingUploadTime,
+                _ => FileInclusion::Included,
+            })
+    }
+
     /// Returns an iterator over the versions with at least one file within the exclude-newer
     /// cutoffs, without materializing the distributions.
     fn included_versions(&self) -> impl DoubleEndedIterator<Item = &Version> {
-        self.map.entries.iter().filter_map(move |entry| {
-            let included = match (&entry.dist.flat, &entry.dist.simple) {
-                // Flat index files have no upload times and bypass the cutoffs.
-                (Some(_), _) => true,
-                (None, Some(simple)) => self.any_file_included(simple),
-                (None, None) => false,
-            };
-            included.then_some(&entry.version)
-        })
+        let Some(cutoff) = self.upload_time_cutoff_ms() else {
+            return either::Either::Left(self.map.keys());
+        };
+        match self.included.get_or_init(|| self.included_releases(cutoff)) {
+            IncludedReleases::All => either::Either::Left(self.map.keys()),
+            IncludedReleases::Filtered { positions, .. } => {
+                either::Either::Right(positions.iter().map(|i| &self.map.entries[*i].version))
+            }
+        }
     }
 
-    /// Returns whether at least one file keeps this version inside the candidate universe.
-    ///
-    /// This mirrors the per-file cutoff handling in [`Self::get_simple`] without materializing the
-    /// distribution, including the two cutoff modes' distinct handling of missing upload times.
-    fn any_file_included(&self, simple: &SimplePrioritizedDist) -> bool {
-        if self.included_version_cutoff.is_none() && self.available_version_cutoff.is_none() {
-            return true;
-        }
-        let Some(datum) = self.simple_metadata.datum(simple.datum_index) else {
-            return false;
+    /// Allocate positions only after the first exclusion. Earlier releases form a contiguous
+    /// prefix, so we can recover their positions without rechecking their files.
+    fn included_releases(&self, cutoff: i64) -> IncludedReleases {
+        let mut usage = CacheUsage::WideningAndSelection;
+        let mut is_included = |entry: &VersionMapLazyEntry| {
+            // Flat-index files bypass both upload-time cutoffs.
+            if entry.dist.flat.is_some() {
+                return true;
+            }
+            let Some(simple) = &entry.dist.simple else {
+                return false;
+            };
+            let mut has_undated_file = false;
+            for inclusion in self.file_inclusions(simple, cutoff) {
+                match inclusion {
+                    FileInclusion::Included => return true,
+                    FileInclusion::TooNew => {}
+                    FileInclusion::MissingUploadTime => has_undated_file = true,
+                }
+            }
+            if has_undated_file {
+                usage = CacheUsage::WideningOnly;
+            }
+            false
         };
-        let files = &datum.files;
-        files
-            .wheels
-            .iter()
-            .chain(files.source_dists.iter())
-            .any(|file| {
-                let upload_time = file.upload_time_utc_ms();
-                let excluded = if let Some(cutoff) = &self.included_version_cutoff {
-                    upload_time.is_none_or(|t| t >= cutoff.as_millisecond())
-                } else if let Some(cutoff) = &self.available_version_cutoff {
-                    upload_time.is_some_and(|t| t >= cutoff.as_millisecond())
-                } else {
-                    false
-                };
-                !excluded
-            })
+
+        let mut entries = self.map.entries.iter().enumerate();
+        let Some((first_excluded, _)) = entries.find(|(_, entry)| !is_included(entry)) else {
+            return IncludedReleases::All;
+        };
+        let positions = (0..first_excluded)
+            .chain(entries.filter_map(|(i, entry)| is_included(entry).then_some(i)))
+            .collect();
+        IncludedReleases::Filtered { positions, usage }
     }
 
     /// Returns whether a version should be materialized during candidate selection.
@@ -624,24 +734,13 @@ impl VersionMapLazy {
     /// Missing upload times are retained here, even for `included_version_cutoff`, since
     /// materializing them is what emits the corresponding `exclude-newer` warning.
     fn any_file_materializable(&self, simple: &SimplePrioritizedDist) -> bool {
-        let Some(cutoff) = self
-            .included_version_cutoff
-            .as_ref()
-            .or(self.available_version_cutoff.as_ref())
-        else {
+        let Some(cutoff) = self.upload_time_cutoff_ms() else {
             return true;
         };
-        let Some(datum) = self.simple_metadata.datum(simple.datum_index) else {
-            return false;
-        };
-        datum
-            .files
-            .wheels
-            .iter()
-            .chain(datum.files.source_dists.iter())
-            .any(|file| {
-                file.upload_time_utc_ms()
-                    .is_none_or(|upload_time| upload_time < cutoff.as_millisecond())
+        self.file_inclusions(simple, cutoff)
+            .any(|inclusion| match inclusion {
+                FileInclusion::Included | FileInclusion::MissingUploadTime => true,
+                FileInclusion::TooNew => false,
             })
     }
 
