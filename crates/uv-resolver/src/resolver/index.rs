@@ -35,6 +35,28 @@ pub(crate) type FxRegisteredEntry<'a, K, V> =
     RegisteredEntry<'a, K, V, BuildHasherDefault<FxHasher>>;
 
 impl InMemoryIndex {
+    /// Returns whether a release is fully yanked on the specified registry.
+    pub fn is_fully_yanked(
+        &self,
+        name: &PackageName,
+        version: &uv_pep440::Version,
+        index: &IndexUrl,
+    ) -> bool {
+        let implicit = self.implicit().get(name);
+        let explicit = self.explicit().get(&(name.clone(), index.clone()));
+
+        implicit
+            .into_iter()
+            .chain(explicit)
+            .any(|response| match &*response {
+                VersionsResponse::Found(version_maps) => version_maps
+                    .iter()
+                    .filter(|map| map.index() == Some(index))
+                    .any(|map| map.is_fully_yanked(version)),
+                _ => false,
+            })
+    }
+
     /// Returns a reference to the package metadata map.
     pub(crate) fn implicit(&self) -> &FxOnceMap<PackageName, Arc<VersionsResponse>> {
         &self.0.implicit

@@ -124,6 +124,32 @@ impl Preference {
         })
     }
 
+    /// Returns whether this preference applies to the given distribution environment.
+    pub fn applies_to(&self, env: &ResolverEnvironment, marker: UniversalMarker) -> bool {
+        if let Some(markers) = env.marker_environment() {
+            self.marker.evaluate(markers, &[])
+                && (self.fork_markers.is_empty()
+                    || self
+                        .fork_markers
+                        .iter()
+                        .any(|fork| fork.evaluate_no_extras(markers)))
+        } else {
+            let mut preference_marker = UniversalMarker::from_combined(self.marker);
+            preference_marker.and(marker);
+            !preference_marker.is_false()
+                && (self.fork_markers.is_empty()
+                    || self
+                        .fork_markers
+                        .iter()
+                        .any(|fork| !fork.is_disjoint(preference_marker)))
+        }
+    }
+
+    /// Returns the version pinned by this preference.
+    pub fn version(&self) -> &Version {
+        &self.version
+    }
+
     /// Return the [`PackageName`] of the package for this [`Preference`].
     pub fn name(&self) -> &PackageName {
         &self.name

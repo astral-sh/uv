@@ -138,6 +138,31 @@ impl VersionMap {
         .into()
     }
 
+    /// Returns whether every registry distribution for this version is yanked.
+    pub(crate) fn is_fully_yanked(&self, version: &Version) -> bool {
+        let VersionMapInner::Lazy(lazy) = &self.inner else {
+            return false;
+        };
+        let Some(entry) = lazy.map.get(version) else {
+            return false;
+        };
+        if entry.dist.flat.is_some() {
+            return false;
+        }
+        let Some(simple) = &entry.dist.simple else {
+            return false;
+        };
+        let Some(datum) = lazy.simple_metadata.datum(simple.datum_index) else {
+            return false;
+        };
+        let Ok(files) = rkyv::deserialize::<VersionFiles, rkyv::rancor::Error>(&datum.files) else {
+            return false;
+        };
+        let mut files = files.all(&lazy.package_name).peekable();
+        files.peek().is_some()
+            && files.all(|(_, file)| file.yanked.as_deref().is_some_and(Yanked::is_yanked))
+    }
+
     /// Return the [`ResolutionMetadata`] for the given version, if any.
     pub(crate) fn get_metadata(&self, version: &Version) -> Option<ResolutionMetadata> {
         match self.inner {

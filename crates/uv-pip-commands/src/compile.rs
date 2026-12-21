@@ -1,4 +1,5 @@
 use std::env;
+use std::fmt::Write as _;
 use std::io::Write;
 use std::path::Path;
 use std::str::FromStr;
@@ -6,7 +7,7 @@ use std::str::FromStr;
 use anyhow::{Result, anyhow};
 use itertools::Itertools;
 use owo_colors::OwoColorize;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::debug;
 
 use uv_cache::Cache;
@@ -457,13 +458,36 @@ pub async fn pip_compile(
         .build()
         .map_err(UvError::from)?;
 
-    // Read the lockfile, if present.
+    // Read the lockfile, retaining upgraded pins only for downgrade diagnostics.
+    let mut previous_pins = FxHashMap::<PackageName, Vec<_>>::default();
     let LockedRequirements { preferences, git } =
         if let Some(output_file) = output_file.filter(|output_file| output_file.is_file()) {
             match format {
-                PipCompileFormat::RequirementsTxt => LockedRequirements::from_preferences(
-                    read_requirements_txt(output_file, &upgrade).await?,
-                ),
+                PipCompileFormat::RequirementsTxt => {
+                    let pins = if upgrade.is_all() {
+                        read_requirements_txt(output_file, &Upgrade::default())
+                            .await
+                            .unwrap_or_default()
+                    } else {
+                        read_requirements_txt(output_file, &Upgrade::default()).await?
+                    };
+                    let mut preferences = Vec::new();
+                    for preference in pins {
+                        if upgrade.is_all()
+                            || upgrade
+                                .packages()
+                                .is_some_and(|packages| packages.contains(preference.name()))
+                        {
+                            previous_pins
+                                .entry(preference.name().clone())
+                                .or_default()
+                                .push(preference);
+                        } else {
+                            preferences.push(preference);
+                        }
+                    }
+                    LockedRequirements::from_preferences(preferences)
+                }
                 PipCompileFormat::PylockToml => {
                     read_pylock_toml_requirements(output_file, &upgrade).await?
                 }
@@ -799,6 +823,37 @@ pub async fn pip_compile(
 
     // Commit the output to disk.
     writer.commit().await?;
+
+    // Report downgrades from previously pinned yanked releases.
+    let mut warned = FxHashSet::default();
+    for (_, dist) in resolution.base_dists() {
+        let Some(preferences) = previous_pins.get(&dist.name) else {
+            continue;
+        };
+        for preference in preferences {
+            if preference.applies_to(&resolver_env, dist.marker)
+                && preference.version() > &dist.version
+                && let Some(index) = dist.index()
+                && top_level_index.is_fully_yanked(preference.name(), preference.version(), index)
+                && warned.insert((preference.name(), preference.version(), &dist.version))
+            {
+                writeln!(
+                    printer.stderr(),
+                    "{}{} {}",
+                    "warning".yellow().bold(),
+                    ":".bold(),
+                    format!(
+                        "`{}=={}` is yanked; downgraded to `{}=={}`",
+                        preference.name(),
+                        preference.version(),
+                        dist.name,
+                        dist.version,
+                    )
+                    .bold()
+                )?;
+            }
+        }
+    }
 
     // Notify the user of any resolution diagnostics.
     uv_resolve_operations::diagnose_resolution(resolution.diagnostics(), printer)?;
