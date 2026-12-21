@@ -172,15 +172,11 @@ impl CandidateSelector {
         compatible
     }
 
-    /// If the package has a preference, an existing version from an existing lockfile or a version
-    /// from a sibling fork, and the preference satisfies the current range, use that.
+    /// Return the first preferred version we can use for this package.
     ///
-    /// We try to find a resolution that, depending on the input, does not diverge from the
-    /// lockfile or matches a sibling fork. We try an exact match for the current markers (fork
-    /// or specific) first, to ensure stability with repeated locking. If that doesn't work, we
-    /// fall back to preferences that don't match in hopes of still resolving different forks into
-    /// the same version; A solution with less different versions is more desirable than one where
-    /// we may have more recent version in some cases, but overall more versions.
+    /// To keep repeated locks stable, [`Preferences::ranked`] tries pins whose markers overlap
+    /// the current fork first. If none work, reusing a pin from another fork can reduce the
+    /// number of distinct versions in the lockfile.
     fn get_preferred<'a, InstalledPackages: InstalledPackagesProvider>(
         &'a self,
         package_name: &'a PackageName,
@@ -197,6 +193,7 @@ impl CandidateSelector {
         let preferences = preferences.ranked(package_name, range, index, env, || {
             self.use_highest_version(package_name, env)
         })?;
+
         for (version, source) in preferences {
             // Check for a locally installed distribution that matches the preferred version, unless
             // we have to reinstall, in which case we can't reuse an already-installed distribution.

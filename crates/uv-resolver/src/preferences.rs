@@ -184,12 +184,10 @@ struct Entry {
     source: PreferenceSource,
 }
 
-/// A set of pinned packages that should be preserved during resolution, if possible.
+/// Pinned versions to reuse during resolution when possible.
 ///
-/// The marker is the marker of the fork that resolved to the pin, if any.
-///
-/// Preferences should be prioritized first by whether their marker matches and then by the order
-/// they are stored, so that a lockfile has higher precedence than sibling forks.
+/// Each package's pins are stored in descending version order. For equal versions, we keep
+/// the lockfile's pins ahead of any pins added later by sibling forks.
 #[derive(Debug, Clone, Default)]
 pub struct Preferences(FxHashMap<PackageName, Vec<Entry>>);
 
@@ -251,11 +249,11 @@ impl Preferences {
             }
         }
 
-        // Keep equal versions in discovery order. Selection normally
-        // visits higher versions first, and can stop at the first eligible pin.
+        // Sort once here, since many forks can look up the same package.
         for entries in map.values_mut() {
             entries.sort_by(|a, b| b.pin.version().cmp(a.pin.version()));
         }
+
         Self(map)
     }
 
@@ -270,6 +268,7 @@ impl Preferences {
     ) {
         let entries = self.0.entry(package_name).or_default();
         let pin = pin.into();
+
         let end = entries.partition_point(|e| e.pin.version >= pin.version);
         entries.insert(
             end,
@@ -301,9 +300,10 @@ impl Preferences {
         })
     }
 
-    /// Iterate over eligible pins for a package, stopping as soon as the
-    /// caller finds one it can use. Matching environments come first, then
-    /// the requested version order, then discovery order.
+    /// Iterate over pins that satisfy the version range and index, in order of preference.
+    ///
+    /// Try pins whose markers overlap the current fork first, then fall back to the others.
+    /// Within each group, use the requested version order and break ties in discovery order.
     pub(crate) fn ranked<'a>(
         &'a self,
         package_name: &PackageName,
@@ -313,10 +313,28 @@ impl Preferences {
         use_highest: impl FnOnce() -> bool,
     ) -> Option<impl Iterator<Item = (&'a Version, PreferenceSource)>> {
         let entries = self.0.get(package_name)?;
-        let highest = entries.len() == 1 || use_highest();
-        // Only compare markers if at least two pins match the index.
-        // Visiting even one marker can be expensive on a deeply forked lock.
-        let multiple = entries.len() > 1
+
+        let ordered = if entries.len() == 1 || use_highest() {
+            Either::Left(entries.iter())
+        } else {
+            // To try lower versions first, reverse the order of the groups. Within each
+            // version, the lockfile's pin should still come before a sibling fork's pin.
+            Either::Right(
+                entries
+                    .chunk_by(|a, b| a.pin.version == b.pin.version)
+                    .rev()
+                    .flatten(),
+            )
+        };
+
+        let eligible = ordered.filter(move |entry| {
+            range.contains(entry.pin.version())
+                && index.is_none_or(|index| entry.index.matches(index))
+        });
+
+        // Marker checks can be expensive. Skip them when at most one pin matches the
+        // index, since there's nothing to rank.
+        let multiple_pins = entries.len() > 1
             && index.is_none_or(|index| {
                 entries
                     .iter()
@@ -324,27 +342,22 @@ impl Preferences {
                     .nth(1)
                     .is_some()
             });
-        let tiers: &[bool] = if multiple { &[true, false] } else { &[true] };
-        Some(tiers.iter().flat_map(move |&matching| {
-            let ordered = if highest {
-                Either::Left(entries.iter())
-            } else {
-                // Reverse version order without reversing ties.
-                Either::Right(
-                    entries
-                        .chunk_by(|a, b| a.pin.version == b.pin.version)
-                        .rev()
-                        .flatten(),
-                )
-            };
-            ordered
-                .filter(move |entry| {
-                    range.contains(entry.pin.version())
-                        && index.is_none_or(|index| entry.index.matches(index))
-                        && (!multiple || matching == env.included_by_marker(entry.marker.pep508()))
-                })
-                .map(|entry| (entry.pin.version(), entry.source))
-        }))
+
+        // A second pass can check the same marker twice, but we only need it if the
+        // caller exhausts the matching pins. Often the first match is enough.
+        let ranked = if multiple_pins {
+            let matching = eligible
+                .clone()
+                .filter(move |entry| env.included_by_marker(entry.marker.pep508()));
+            let fallbacks =
+                eligible.filter(move |entry| !env.included_by_marker(entry.marker.pep508()));
+
+            Either::Right(matching.chain(fallbacks))
+        } else {
+            Either::Left(eligible)
+        };
+
+        Some(ranked.map(|entry| (entry.pin.version(), entry.source)))
     }
 
     /// Return the hashes for a package, if the version matches that of the pin.
