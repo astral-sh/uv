@@ -12,7 +12,7 @@ use uv_pep440::Version;
 use uv_platform_tags::Tags;
 use uv_types::InstalledPackagesProvider;
 
-use crate::preferences::{PreferenceSource, Preferences};
+use crate::preferences::{PackagePreferences, PreferenceSource};
 use crate::prerelease::{PrereleaseSelection, PrereleaseStrategy};
 use crate::prioritized_distribution::{
     CompatibleDist, IncompatibleDist, IncompatibleSource, IncompatibleWheel, PrioritizedDist,
@@ -83,7 +83,7 @@ impl CandidateSelector {
         package_name: &'a PackageName,
         range: &Range<Version>,
         version_maps: &'a [VersionMap],
-        preferences: &'a Preferences,
+        preferences: Option<&'a PackagePreferences>,
         installed_packages: &'a InstalledPackages,
         exclusions: &'a Exclusions,
         index: Option<&'a IndexUrl>,
@@ -174,7 +174,7 @@ impl CandidateSelector {
 
     /// Return the first preferred version we can use for this package.
     ///
-    /// To keep repeated locks stable, [`Preferences::ranked`] tries pins whose markers overlap
+    /// To keep repeated locks stable, [`PackagePreferences::ranked`] tries pins whose markers overlap
     /// the current fork first. If none work, reusing a pin from another fork can reduce the
     /// number of distinct versions in the lockfile.
     fn get_preferred<'a, InstalledPackages: InstalledPackagesProvider>(
@@ -182,7 +182,7 @@ impl CandidateSelector {
         package_name: &'a PackageName,
         range: &Range<Version>,
         version_maps: &'a [VersionMap],
-        preferences: &'a Preferences,
+        preferences: Option<&'a PackagePreferences>,
         installed_packages: &'a InstalledPackages,
         reinstall: bool,
         index: Option<&'a IndexUrl>,
@@ -190,9 +190,9 @@ impl CandidateSelector {
         env: &ResolverEnvironment,
         tags: Option<&'a Tags>,
     ) -> Option<Candidate<'a>> {
-        let preferences = preferences.ranked(package_name, range, index, env, || {
+        let preferences = preferences?.ranked(range, index, env, || {
             self.use_highest_version(package_name, env)
-        })?;
+        });
 
         for (version, source) in preferences {
             // Check for a locally installed distribution that matches the preferred version, unless

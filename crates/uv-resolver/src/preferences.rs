@@ -1,4 +1,5 @@
 use std::str::FromStr;
+use std::sync::Arc;
 
 use either::Either;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -189,7 +190,14 @@ struct Entry {
 /// Each package's pins are stored in descending version order. For equal versions, we keep
 /// the lockfile's pins ahead of any pins added later by sibling forks.
 #[derive(Debug, Clone, Default)]
-pub struct Preferences(FxHashMap<PackageName, Vec<Entry>>);
+pub struct Preferences(FxHashMap<PackageName, Arc<PackagePreferences>>);
+
+/// A prefetch can still be waiting on the index when the solver finishes a fork.
+/// Share the pins it saw until the solver adds a new preference for this name.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PackagePreferences {
+    entries: Vec<Entry>,
+}
 
 impl Preferences {
     /// Create a map of pinned packages from an iterator of [`Preference`] entries.
@@ -200,7 +208,7 @@ impl Preferences {
         preferences: impl IntoIterator<Item = Preference>,
         env: &ResolverEnvironment,
     ) -> Self {
-        let mut map = FxHashMap::<PackageName, Vec<_>>::default();
+        let mut map = FxHashMap::<PackageName, Arc<PackagePreferences>>::default();
         for mut preference in preferences {
             // Filter non-matching preferences when resolving for an environment.
             if let Some(markers) = env.marker_environment() {
@@ -224,8 +232,9 @@ impl Preferences {
             }
 
             // Flatten the list of markers into individual entries.
+            let entries = &mut Arc::make_mut(map.entry(preference.name).or_default()).entries;
             if preference.fork_markers.is_empty() {
-                map.entry(preference.name).or_default().push(Entry {
+                entries.push(Entry {
                     marker: UniversalMarker::TRUE,
                     index: preference.index,
                     pin: Pin {
@@ -246,7 +255,7 @@ impl Preferences {
                 }
 
                 for fork_marker in preference.fork_markers {
-                    map.entry(preference.name.clone()).or_default().push(Entry {
+                    entries.push(Entry {
                         marker: fork_marker,
                         index: preference.index.clone(),
                         pin: Pin {
@@ -261,7 +270,9 @@ impl Preferences {
 
         // Sort once here, since many forks can look up the same package.
         for entries in map.values_mut() {
-            entries.sort_by(|a, b| b.pin.version().cmp(a.pin.version()));
+            Arc::make_mut(entries)
+                .entries
+                .sort_by(|a, b| b.pin.version().cmp(a.pin.version()));
         }
 
         Self(map)
@@ -282,7 +293,8 @@ impl Preferences {
         // markers. Missing an older duplicate just means we store another copy.
         const LOOKBACK: usize = 32;
 
-        let entries = self.0.entry(package_name).or_default();
+        let preferences = self.0.entry(package_name).or_default();
+        let entries = &preferences.entries;
         let index = PreferenceIndex::from(index);
 
         // Insert after ties to preserve discovery order. Within each version, pins
@@ -304,7 +316,7 @@ impl Preferences {
             }
         }
 
-        entries.insert(
+        Arc::make_mut(preferences).entries.insert(
             end,
             Entry {
                 marker,
@@ -328,25 +340,48 @@ impl Preferences {
             (
                 name,
                 preferences
+                    .entries
                     .iter()
                     .map(|entry| (&entry.marker, &entry.index, entry.pin.version())),
             )
         })
     }
 
+    pub(crate) fn get(&self, name: &PackageName) -> Option<&PackagePreferences> {
+        self.0.get(name).map(Arc::as_ref)
+    }
+
+    pub(crate) fn snapshot(&self, name: &PackageName) -> Option<Arc<PackagePreferences>> {
+        self.0.get(name).cloned()
+    }
+
+    /// Return the hashes for a package, if the version matches that of the pin.
+    pub(crate) fn match_hashes(
+        &self,
+        package_name: &PackageName,
+        version: &Version,
+    ) -> Option<&[HashDigest]> {
+        self.get(package_name)?
+            .entries
+            .iter()
+            .find(|entry| entry.pin.version() == version)
+            .map(|entry| entry.pin.hashes())
+    }
+}
+
+impl PackagePreferences {
     /// Iterate over pins that satisfy the version range and index, in order of preference.
     ///
     /// Try pins whose markers overlap the current fork first, then fall back to the others.
     /// Within each group, use the requested version order and break ties in discovery order.
     pub(crate) fn ranked<'a>(
         &'a self,
-        package_name: &PackageName,
         range: &Range<Version>,
         index: Option<&IndexUrl>,
         env: &ResolverEnvironment,
         use_highest: impl FnOnce() -> bool,
-    ) -> Option<impl Iterator<Item = (&'a Version, PreferenceSource)>> {
-        let entries = self.0.get(package_name)?;
+    ) -> impl Iterator<Item = (&'a Version, PreferenceSource)> {
+        let entries = &self.entries;
 
         let ordered = if entries.len() == 1 || use_highest() {
             Either::Left(entries.iter())
@@ -391,21 +426,7 @@ impl Preferences {
             Either::Left(eligible)
         };
 
-        Some(ranked.map(|entry| (entry.pin.version(), entry.source)))
-    }
-
-    /// Return the hashes for a package, if the version matches that of the pin.
-    pub(crate) fn match_hashes(
-        &self,
-        package_name: &PackageName,
-        version: &Version,
-    ) -> Option<&[HashDigest]> {
-        self.0
-            .get(package_name)
-            .into_iter()
-            .flatten()
-            .find(|entry| entry.pin.version() == version)
-            .map(|entry| entry.pin.hashes())
+        ranked.map(|entry| (entry.pin.version(), entry.source))
     }
 }
 
