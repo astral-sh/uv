@@ -138,6 +138,15 @@ pub enum LinkOrder {
     Last,
 }
 
+/// How to link an individual file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkAction {
+    /// Use the current [`LinkMode`].
+    UseLinkMode,
+    /// Copy the file so it can be modified independently of its source.
+    Copy,
+}
+
 /// Controls traversal and file copying when linking a directory tree.
 pub trait LinkPolicy: Sync {
     /// Choose the order for a top-level entry by its name and file type.
@@ -147,12 +156,11 @@ pub trait LinkPolicy: Sync {
         LinkOrder::Serial
     }
 
-    /// Whether a file needs a writable copy independent of its source.
+    /// Choose how to link a file given its source path.
     ///
-    /// Hardlink and symlink modes check the source path of each file. Workers may call this
-    /// concurrently when linking subdirectories in parallel.
-    fn needs_mutable_copy(&self, _path: &Path) -> bool {
-        false
+    /// Hardlink and symlink modes call this method for each file, possibly from multiple threads.
+    fn action(&self, _path: &Path) -> LinkAction {
+        LinkAction::UseLinkMode
     }
 }
 
@@ -608,7 +616,14 @@ fn link_file(
     state: LinkState,
     options: &LinkOptions<'_>,
 ) -> Result<LinkState, LinkError> {
-    match state.mode {
+    let mode = match state.mode {
+        LinkMode::Hardlink | LinkMode::Symlink => match options.policy.action(path) {
+            LinkAction::UseLinkMode => state.mode,
+            LinkAction::Copy => LinkMode::Copy,
+        },
+        LinkMode::Clone | LinkMode::Copy => state.mode,
+    };
+    match mode {
         LinkMode::Clone => reflink_file_with_fallback(path, target, state, options),
         LinkMode::Hardlink => hardlink_file_with_fallback(path, target, state, options),
         LinkMode::Symlink => symlink_file_with_fallback(path, target, state, options),
@@ -859,20 +874,12 @@ fn clone_file(src: &Path, dst: &Path) -> Result<(), LinkError> {
 }
 
 /// Attempt to hard link a single file, falling back via [`link_file`] on failure.
-///
-/// Files matching the [`LinkPolicy::needs_mutable_copy`] predicate are always copied
-/// to avoid mutating the source through a hard link.
 fn hardlink_file_with_fallback(
     path: &Path,
     target: &Path,
     state: LinkState,
     options: &LinkOptions<'_>,
 ) -> Result<LinkState, LinkError> {
-    if options.policy.needs_mutable_copy(path) {
-        copy_file(path, target, options)?;
-        return Ok(state);
-    }
-
     match state.attempt {
         LinkAttempt::Initial => {
             if let Err(err) = try_hardlink_file(path, target) {
@@ -916,20 +923,12 @@ fn hardlink_file_with_fallback(
 }
 
 /// Attempt to symlink a single file, falling back via [`link_file`] on failure.
-///
-/// Files matching the [`LinkPolicy::needs_mutable_copy`] predicate are always copied
-/// to avoid mutating the source through a symlink.
 fn symlink_file_with_fallback(
     path: &Path,
     target: &Path,
     state: LinkState,
     options: &LinkOptions<'_>,
 ) -> Result<LinkState, LinkError> {
-    if options.policy.needs_mutable_copy(path) {
-        copy_file(path, target, options)?;
-        return Ok(state);
-    }
-
     match state.attempt {
         LinkAttempt::Initial => {
             if let Err(err) = create_symlink(path, target) {
@@ -1125,8 +1124,12 @@ mod tests {
     struct CopyRecord;
 
     impl LinkPolicy for CopyRecord {
-        fn needs_mutable_copy(&self, path: &Path) -> bool {
-            path.ends_with("RECORD")
+        fn action(&self, path: &Path) -> LinkAction {
+            if path.ends_with("RECORD") {
+                LinkAction::Copy
+            } else {
+                LinkAction::UseLinkMode
+            }
         }
     }
 

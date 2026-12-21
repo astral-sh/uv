@@ -13,7 +13,7 @@ use tracing::{debug, instrument};
 use uv_distribution_filename::WheelFilename;
 use uv_fs::Simplified;
 use uv_fs::link::{
-    CopyLocks, LinkOptions, LinkOrder, LinkPolicy, OnExistingDirectory, link_dir,
+    CopyLocks, LinkAction, LinkOptions, LinkOrder, LinkPolicy, OnExistingDirectory, link_dir,
     try_hardlink_atomic,
 };
 use uv_preview::{Preview, PreviewFeature};
@@ -282,9 +282,13 @@ impl LinkPolicy for WheelLinkPolicy {
         LinkOrder::Parallel
     }
 
-    fn needs_mutable_copy(&self, path: &Path) -> bool {
+    fn action(&self, path: &Path) -> LinkAction {
         // We rewrite RECORD during installation, so it must be independent of the cache.
-        path.ends_with("RECORD")
+        if path.ends_with("RECORD") {
+            LinkAction::Copy
+        } else {
+            LinkAction::UseLinkMode
+        }
     }
 }
 
