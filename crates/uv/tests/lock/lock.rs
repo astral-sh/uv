@@ -35234,6 +35234,78 @@ fn lock_multiple_sources_index_mixed() -> Result<()> {
     Ok(())
 }
 
+/// When Windows switches to the main index, its old v2 pin still matches the
+/// marker. Prefer v1 from the requested index. Ignoring the index would select
+/// v2 on Windows. Discarding both preferences would select v3.
+#[cfg(feature = "test-universal")]
+#[test]
+fn relock_after_switching_index() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let main = context.temp_dir.child("main");
+    let other = context.temp_dir.child("other");
+    main.create_dir_all()?;
+    other.create_dir_all()?;
+    let name = "example".parse()?;
+    for version in ["1", "2", "3"] {
+        let (filename, wheel) = WheelBuilder::new(&name, &version.parse()?).build();
+        main.child(&filename).write_binary(&wheel)?;
+        if version == "2" {
+            other.child(filename).write_binary(&wheel)?;
+        }
+    }
+
+    let project = context.temp_dir.child("pyproject.toml");
+    let common = indoc! {r#"
+        [[tool.uv.index]]
+        name = "main"
+        url = "main"
+        format = "flat"
+
+        [[tool.uv.index]]
+        name = "other"
+        url = "other"
+        format = "flat"
+
+        [project]
+        name = "project"
+        version = "1"
+        requires-python = ">=3.12"
+    "#};
+    let initial = indoc! {r#"
+        dependencies = [
+            "example==1; sys_platform != 'win32'",
+            "example==2; sys_platform == 'win32'",
+        ]
+
+        [tool.uv.sources]
+        example = [
+            { index = "main", marker = "sys_platform != 'win32'" },
+            { index = "other", marker = "sys_platform == 'win32'" },
+        ]
+    "#};
+    project.write_str(&format!("{common}{initial}"))?;
+    uv_snapshot!(context.filters(), context.lock().arg("--offline").env_remove(EnvVars::UV_EXCLUDE_NEWER), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    let updated = indoc! {r#"
+        dependencies = ["example"]
+
+        [tool.uv.sources]
+        example = { index = "main" }
+    "#};
+    project.write_str(&format!("{common}{updated}"))?;
+    uv_snapshot!(context.filters(), context.lock().arg("--offline").env_remove(EnvVars::UV_EXCLUDE_NEWER), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Updated example v1, v2 -> v1
+    ");
+    Ok(())
+}
+
 #[cfg(feature = "test-universal")]
 #[test]
 fn lock_multiple_sources_index_non_total() -> Result<()> {

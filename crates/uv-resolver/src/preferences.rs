@@ -1,5 +1,6 @@
 use std::str::FromStr;
 
+use either::Either;
 use rustc_hash::FxHashMap;
 use tracing::trace;
 
@@ -11,6 +12,7 @@ use uv_pypi_types::{HashDigest, HashDigests, HashError};
 use uv_requirements_txt::{RequirementEntry, RequirementsTxtRequirement};
 
 use crate::ResolverEnvironment;
+use crate::pubgrub::Range;
 use crate::universal_marker::UniversalMarker;
 
 #[derive(thiserror::Error, Debug)]
@@ -140,7 +142,7 @@ pub(crate) enum PreferenceIndex {
 
 impl PreferenceIndex {
     /// Returns `true` if the preference matches the given explicit [`IndexUrl`].
-    pub(crate) fn matches(&self, index: &IndexUrl) -> bool {
+    fn matches(&self, index: &IndexUrl) -> bool {
         match self {
             Self::Any => true,
             Self::Implicit => false,
@@ -175,33 +177,11 @@ pub(crate) enum PreferenceSource {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct Entry {
+struct Entry {
     marker: UniversalMarker,
     index: PreferenceIndex,
     pin: Pin,
     source: PreferenceSource,
-}
-
-impl Entry {
-    /// Return the [`UniversalMarker`] associated with the entry.
-    pub(crate) fn marker(&self) -> &UniversalMarker {
-        &self.marker
-    }
-
-    /// Return the [`IndexUrl`] associated with the entry, if any.
-    pub(crate) fn index(&self) -> &PreferenceIndex {
-        &self.index
-    }
-
-    /// Return the pinned data associated with the entry.
-    pub(crate) fn pin(&self) -> &Pin {
-        &self.pin
-    }
-
-    /// Return the source of the entry.
-    pub(crate) fn source(&self) -> PreferenceSource {
-        self.source
-    }
 }
 
 /// A set of pinned packages that should be preserved during resolution, if possible.
@@ -271,10 +251,15 @@ impl Preferences {
             }
         }
 
+        // Keep equal versions in discovery order. Selection normally
+        // visits higher versions first, and can stop at the first eligible pin.
+        for entries in map.values_mut() {
+            entries.sort_by(|a, b| b.pin.version().cmp(a.pin.version()));
+        }
         Self(map)
     }
 
-    /// Insert a preference at the back.
+    /// Insert a preference after any entries for the same version.
     pub(crate) fn insert(
         &mut self,
         package_name: PackageName,
@@ -283,12 +268,18 @@ impl Preferences {
         pin: impl Into<Pin>,
         source: PreferenceSource,
     ) {
-        self.0.entry(package_name).or_default().push(Entry {
-            marker: markers,
-            index: PreferenceIndex::from(index),
-            pin: pin.into(),
-            source,
-        });
+        let entries = self.0.entry(package_name).or_default();
+        let pin = pin.into();
+        let end = entries.partition_point(|e| e.pin.version >= pin.version);
+        entries.insert(
+            end,
+            Entry {
+                marker: markers,
+                index: PreferenceIndex::from(index),
+                pin,
+                source,
+            },
+        );
     }
 
     /// Returns an iterator over the preferences.
@@ -310,12 +301,50 @@ impl Preferences {
         })
     }
 
-    /// Return the pinned version for a package, if any.
-    pub(crate) fn get(&self, package_name: &PackageName) -> &[Entry] {
-        self.0
-            .get(package_name)
-            .map(Vec::as_slice)
-            .unwrap_or_default()
+    /// Iterate over eligible pins for a package, stopping as soon as the
+    /// caller finds one it can use. Matching environments come first, then
+    /// the requested version order, then discovery order.
+    pub(crate) fn ranked<'a>(
+        &'a self,
+        package_name: &PackageName,
+        range: &Range<Version>,
+        index: Option<&IndexUrl>,
+        env: &ResolverEnvironment,
+        use_highest: impl FnOnce() -> bool,
+    ) -> Option<impl Iterator<Item = (&'a Version, PreferenceSource)>> {
+        let entries = self.0.get(package_name)?;
+        let highest = entries.len() == 1 || use_highest();
+        // Only compare markers if at least two pins match the index.
+        // Visiting even one marker can be expensive on a deeply forked lock.
+        let multiple = entries.len() > 1
+            && index.is_none_or(|index| {
+                entries
+                    .iter()
+                    .filter(|entry| entry.index.matches(index))
+                    .nth(1)
+                    .is_some()
+            });
+        let tiers: &[bool] = if multiple { &[true, false] } else { &[true] };
+        Some(tiers.iter().flat_map(move |&matching| {
+            let ordered = if highest {
+                Either::Left(entries.iter())
+            } else {
+                // Reverse version order without reversing ties.
+                Either::Right(
+                    entries
+                        .chunk_by(|a, b| a.pin.version == b.pin.version)
+                        .rev()
+                        .flatten(),
+                )
+            };
+            ordered
+                .filter(move |entry| {
+                    range.contains(entry.pin.version())
+                        && index.is_none_or(|index| entry.index.matches(index))
+                        && (!multiple || matching == env.included_by_marker(entry.marker.pep508()))
+                })
+                .map(|entry| (entry.pin.version(), entry.source))
+        }))
     }
 
     /// Return the hashes for a package, if the version matches that of the pin.
@@ -348,7 +377,7 @@ pub(crate) struct Pin {
 
 impl Pin {
     /// Return the version of the pinned package.
-    pub(crate) fn version(&self) -> &Version {
+    fn version(&self) -> &Version {
         &self.version
     }
 
@@ -391,5 +420,50 @@ mod tests {
             preference.matches(&index_with_username),
             "PreferenceIndex should match URLs that differ only in username"
         );
+    }
+
+    #[test]
+    fn matching_pins_precede_fallbacks_in_both_version_orders() {
+        let env = ResolverEnvironment::universal(vec![]);
+        let name: PackageName = "example".parse().expect("valid package name");
+        let fallback = MarkerTree::FALSE;
+        let matching = MarkerTree::TRUE;
+        let pin = |(version, marker): (&str, _)| {
+            Preference::from_locked(
+                name.clone(),
+                version.parse().expect("valid version"),
+                None,
+                vec![UniversalMarker::from_combined(marker)],
+            )
+        };
+        let mut preferences = Preferences::from_iter(
+            [
+                ("3", fallback),
+                ("1", matching),
+                ("2", matching),
+                ("0", fallback),
+            ]
+            .map(pin),
+            &env,
+        );
+        // A completed fork supplies another pin equal to the locked version.
+        preferences.insert(
+            name.clone(),
+            None,
+            UniversalMarker::TRUE,
+            "2.0".parse::<Version>().expect("valid version"),
+            PreferenceSource::Resolver,
+        );
+        let ranked = |highest, range: Range<_>| {
+            preferences
+                .ranked(&name, &range, None, &env, || highest)
+                .expect("pinned package")
+                .map(|(v, _)| v.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ranked(true, Range::full()), ["2", "2.0", "1", "3", "0"]);
+        assert_eq!(ranked(false, Range::full()), ["1", "2", "2.0", "0", "3"]);
+        let only_two = Range::singleton("2".parse::<Version>().expect("valid version"));
+        assert_eq!(ranked(false, only_two), ["2", "2.0"]);
     }
 }
