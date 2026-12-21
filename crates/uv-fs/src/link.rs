@@ -128,7 +128,7 @@ impl CopyLocks {
 /// How to link a top-level entry and its contents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkOrder {
-    /// Finish pending directories, then link the entry and its contents serially.
+    /// Link the entry on the current thread without splitting its subdirectories.
     Serial,
     /// Allow the entry to be linked alongside other parallel entries.
     Parallel,
@@ -415,12 +415,8 @@ fn link_entries(
         if root && entry.depth() == 1 {
             let order = options.policy.order(relative, entry.file_type());
             #[cfg(feature = "rayon")]
-            if parallel {
-                // Finish pending directories before a serial entry can overwrite an installed file.
-                if order == LinkOrder::Serial {
-                    state = link_subtrees(&mut pending, state, options)?;
-                }
-                split_directory = order == LinkOrder::Parallel;
+            {
+                split_directory = parallel && order == LinkOrder::Parallel;
             }
             let queue = match order {
                 LinkOrder::Serial | LinkOrder::Parallel => None,
@@ -443,9 +439,9 @@ fn link_entries(
         }
 
         #[cfg(feature = "rayon")]
-        if split_directory {
+        if split_directory || !pending.is_empty() {
             if fs_err::create_dir(&target).is_ok() {
-                if state.can_split() {
+                if split_directory && state.can_split() {
                     pending.push(Subtree {
                         src: entry.into_path(),
                         dst: target,
