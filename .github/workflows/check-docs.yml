@@ -31,7 +31,7 @@ jobs:
       - name: "Install Rust toolchain"
         run: rustup toolchain install --profile minimal
 
-      - uses: astral-sh/github-actions/rust-workspace-cache@672453c871ea2430f8d250a92f90aecae9a88d24 # 2026.11.30.0
+      - uses: astral-sh/github-actions/rust-workspace-cache@a1219d234dc374e5d5724f1295a66c59dd51e6d2 # 2026.12.19.0
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: "Generate reference documentation"
