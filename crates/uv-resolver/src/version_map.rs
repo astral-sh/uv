@@ -281,7 +281,7 @@ impl VersionMap {
         if range.as_singleton().is_none()
             && let VersionMapInner::Lazy(lazy) = &self.inner
             && let Some(included) = lazy.included.get()
-            && !included.excludes_undated
+            && included.usage == CacheUsage::WideningAndSelection
         {
             let bounds = lazy.map.bounds(BoundingRange::from(range));
             either::Either::Right(
@@ -565,12 +565,19 @@ impl RegistryFileCandidate {
     }
 }
 
+/// Which resolver operations can use the positions in [`IncludedReleases`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CacheUsage {
+    /// Selection must still visit an excluded release to warn about an undated file.
+    WideningOnly,
+    /// Selection can skip all excluded releases without suppressing a warning.
+    WideningAndSelection,
+}
+
 #[derive(Debug)]
 struct IncludedReleases {
     positions: Box<[usize]>,
-    /// At least one excluded release has an undated file. Selection must
-    /// still try to materialize it to emit the warning.
-    excludes_undated: bool,
+    usage: CacheUsage,
 }
 
 impl IncludedReleases {
@@ -583,10 +590,13 @@ impl IncludedReleases {
 }
 
 /// How an upload-time cutoff applies to a single file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FileInclusion {
+    /// The file predates the cutoff. The availability cutoff also admits undated files.
     Included,
+    /// The file was uploaded at or after the cutoff.
     TooNew,
-    /// `--exclude-newer` excludes undated files, but selection must still warn about them.
+    /// `--exclude-newer` rejects the file because the index omitted its upload time.
     MissingUploadTime,
 }
 
@@ -657,7 +667,7 @@ impl VersionMapLazy {
             return either::Either::Left(entries.iter().map(|e| &e.version));
         };
         let included = self.included.get_or_init(|| {
-            let mut excludes_undated = false;
+            let mut usage = CacheUsage::WideningAndSelection;
             let positions = entries
                 .iter()
                 .enumerate()
@@ -667,22 +677,21 @@ impl VersionMapLazy {
                         return Some(i);
                     }
                     let simple = entry.dist.simple.as_ref()?;
-                    let mut undated = false;
+                    let mut has_undated_file = false;
                     for inclusion in self.file_inclusions(simple, cutoff) {
                         match inclusion {
                             FileInclusion::Included => return Some(i),
                             FileInclusion::TooNew => {}
-                            FileInclusion::MissingUploadTime => undated = true,
+                            FileInclusion::MissingUploadTime => has_undated_file = true,
                         }
                     }
-                    excludes_undated |= undated;
+                    if has_undated_file {
+                        usage = CacheUsage::WideningOnly;
+                    }
                     None
                 })
                 .collect();
-            IncludedReleases {
-                positions,
-                excludes_undated,
-            }
+            IncludedReleases { positions, usage }
         });
         either::Either::Right(included.positions.iter().map(|i| &entries[*i].version))
     }
