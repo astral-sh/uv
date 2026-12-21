@@ -539,20 +539,16 @@ impl Dist {
         // Normalize the path.
         let install_path = normalize_absolute_path(&install_path)?;
 
-        // Validate that the path exists.
-        if !install_path.exists() {
-            return Err(Error::NotFound(url.to_url()));
-        }
-
-        // Determine whether the path represents an archive or a directory.
-        Ok(Self::Source(SourceDist::Directory(DirectorySourceDist {
+        let directory = DirectorySourceDist {
             name,
             install_path: install_path.into_boxed_path(),
             editable,
             r#virtual,
             first_party: FirstParty::No,
             url,
-        })))
+        };
+        directory.ensure_exists()?;
+        Ok(Self::Source(SourceDist::Directory(directory)))
     }
 
     /// Create a [`Dist`] for a source tree within a Git repository (i.e., a `git+https://` or `git+ssh://` URL).
@@ -970,6 +966,14 @@ impl GitPathSourceDist {
 }
 
 impl DirectorySourceDist {
+    /// Check that the normalized install path still exists.
+    pub fn ensure_exists(&self) -> Result<(), Error> {
+        if !self.install_path.exists() {
+            return Err(Error::NotFound(self.url.to_url()));
+        }
+        Ok(())
+    }
+
     /// Return the [`ParsedUrl`] for the distribution.
     pub fn to_parsed_url(&self) -> ParsedUrl {
         ParsedUrl::Directory(ParsedDirectoryUrl::from_source(
