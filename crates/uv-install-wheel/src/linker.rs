@@ -277,6 +277,7 @@ impl InstallState {
 /// Link order and mutable files for an unpacked wheel.
 struct WheelLinkPolicy<'a> {
     dist_info_name: &'a Path,
+    data_dir_name: PathBuf,
 }
 
 impl LinkPolicy for WheelLinkPolicy<'_> {
@@ -286,6 +287,13 @@ impl LinkPolicy for WheelLinkPolicy<'_> {
         }
         if name == self.dist_info_name {
             LinkOrder::Last
+        } else if name
+            .as_os_str()
+            .eq_ignore_ascii_case(self.data_dir_name.as_os_str())
+            || name.extension().is_some_and(|ext| ext == "egg-info")
+        {
+            // A failed install can leave metadata or staged files that affect a retry.
+            LinkOrder::Serial
         } else {
             LinkOrder::Parallel
         }
@@ -308,6 +316,7 @@ pub(crate) fn link_wheel_files(
 ) -> Result<(), Error> {
     let policy = WheelLinkPolicy {
         dist_info_name: wheel.dist_info_name().as_path(),
+        data_dir_name: wheel.dist_info_name().data_dir_name(),
     };
     let wheel = wheel.as_path();
     let site_packages = site_packages.as_ref();
