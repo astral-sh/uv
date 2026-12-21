@@ -69,6 +69,15 @@ pub struct ResolverEnvironment {
     kind: Kind,
 }
 
+/// How initial forks in a universal [`ResolverEnvironment`] should be ordered before solving.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum InitialForkOrder {
+    /// Order initial forks according to `fork-strategy` and `resolution-mode`.
+    Strategy,
+    /// Preserve the exact order provided (e.g. `resolution-markers` persisted in a lockfile).
+    Preserve,
+}
+
 /// The specific kind of resolver environment.
 ///
 /// Note that it is explicitly intended that this type remain unexported from
@@ -99,6 +108,8 @@ enum Kind {
         /// with no forks. Or equivalently, a single fork whose marker
         /// expression matches all marker environments.
         initial_forks: Arc<[MarkerTree]>,
+        /// How `initial_forks` should be ordered before solving.
+        initial_fork_order: InitialForkOrder,
         /// The markers associated with this resolver fork.
         markers: MarkerTree,
         /// Conflicting group inclusions.
@@ -156,11 +167,39 @@ impl ResolverEnvironment {
     pub fn universal(initial_forks: Vec<MarkerTree>) -> Self {
         let kind = Kind::Universal {
             initial_forks: initial_forks.into(),
+            initial_fork_order: InitialForkOrder::Strategy,
             markers: MarkerTree::TRUE,
             include: Arc::new(crate::FxHashbrownSet::default()),
             exclude: Arc::new(crate::FxHashbrownSet::default()),
         };
         Self { kind }
+    }
+
+    /// Create a universal resolver environment seeded from an existing lockfile's
+    /// `resolution-markers`.
+    ///
+    /// Unlike [`Self::universal`], the persisted fork order is preserved rather than
+    /// re-sorted by `fork-strategy`, since the lockfile already reflects the resolved
+    /// fork order across conflicting groups and Python sub-forks.
+    pub fn universal_from_lock(initial_forks: Vec<MarkerTree>) -> Self {
+        let kind = Kind::Universal {
+            initial_forks: initial_forks.into(),
+            initial_fork_order: InitialForkOrder::Preserve,
+            markers: MarkerTree::TRUE,
+            include: Arc::new(crate::FxHashbrownSet::default()),
+            exclude: Arc::new(crate::FxHashbrownSet::default()),
+        };
+        Self { kind }
+    }
+
+    /// Returns how initial forks should be ordered before solving.
+    pub(super) fn initial_fork_order(&self) -> InitialForkOrder {
+        match self.kind {
+            Kind::Specific { .. } => InitialForkOrder::Preserve,
+            Kind::Universal {
+                initial_fork_order, ..
+            } => initial_fork_order,
+        }
     }
 
     /// Returns the marker environment corresponding to this resolver
@@ -278,6 +317,7 @@ impl ResolverEnvironment {
             }
             Kind::Universal {
                 ref initial_forks,
+                initial_fork_order,
                 markers: ref lhs,
                 ref include,
                 ref exclude,
@@ -286,6 +326,7 @@ impl ResolverEnvironment {
                 markers = markers.and(rhs);
                 let kind = Kind::Universal {
                     initial_forks: Arc::clone(initial_forks),
+                    initial_fork_order,
                     markers,
                     include: Arc::clone(include),
                     exclude: Arc::clone(exclude),
@@ -324,6 +365,7 @@ impl ResolverEnvironment {
             }
             Kind::Universal {
                 ref initial_forks,
+                initial_fork_order,
                 ref markers,
                 ref include,
                 ref exclude,
@@ -348,6 +390,7 @@ impl ResolverEnvironment {
                 }
                 let kind = Kind::Universal {
                     initial_forks: Arc::clone(initial_forks),
+                    initial_fork_order,
                     markers: *markers,
                     include: Arc::new(include),
                     exclude: Arc::new(exclude),
@@ -371,6 +414,7 @@ impl ResolverEnvironment {
     ) -> Result<Vec<ForkState<'index>>, ResolveError> {
         let Kind::Universal {
             ref initial_forks,
+            initial_fork_order: _,
             markers: ref _markers,
             include: ref _include,
             exclude: ref _exclude,
@@ -433,6 +477,7 @@ impl ResolverEnvironment {
             Kind::Specific { .. } => None,
             Kind::Universal {
                 initial_forks: _,
+                initial_fork_order: _,
                 markers,
                 include,
                 exclude,
