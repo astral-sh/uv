@@ -3,6 +3,8 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io;
+#[cfg(windows)]
+use std::os::windows::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -204,17 +206,17 @@ impl<'a, F> LinkOptions<'a, F> {
         }
     }
 
-    /// Link matching top-level entries after the rest of the tree, in the order of the
-    /// given extensions. Link the named top-level directory last.
+    /// Link matching top-level entries after the rest of the tree, one group of extensions
+    /// at a time. Keep traversal order within each group and link the named directory last.
     #[must_use]
     pub fn with_deferred_entries(
         self,
-        extensions: &'a [&'a str],
+        extension_groups: &'a [&'a [&'a str]],
         last_directory: &'a OsStr,
     ) -> Self {
         Self {
             deferred: Some(DeferredNames {
-                extensions,
+                extension_groups,
                 last_directory,
             }),
             ..self
@@ -368,7 +370,7 @@ where
 
 #[derive(Debug, Clone, Copy)]
 struct DeferredNames<'a> {
-    extensions: &'a [&'a str],
+    extension_groups: &'a [&'a [&'a str]],
     last_directory: &'a OsStr,
 }
 
@@ -407,9 +409,9 @@ impl<'a> DeferredEntries<'a> {
             self.last = Some(names.last_directory);
         } else if let Some(ext) = Path::new(name).extension()
             && let Some(order) = names
-                .extensions
+                .extension_groups
                 .iter()
-                .position(|extension| ext == *extension)
+                .position(|group| group.iter().any(|extension| ext == *extension))
         {
             self.entries.push(DeferredEntry {
                 name: name.to_owned(),
@@ -450,7 +452,11 @@ impl<'a> DeferredEntries<'a> {
                     err: io::ErrorKind::NotADirectory.into(),
                 });
             }
-            if metadata.is_dir() {
+            let blocks_file = metadata.is_dir();
+            // Windows doesn't allow renaming a file over a directory symlink.
+            #[cfg(windows)]
+            let blocks_file = blocks_file || metadata.file_type().is_symlink_dir();
+            if blocks_file {
                 return Err(LinkError::Copy {
                     to: path,
                     err: io::ErrorKind::IsADirectory.into(),
