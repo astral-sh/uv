@@ -220,6 +220,20 @@ pub fn reserved_script_name(name: &str) -> Option<&str> {
     .then_some(normalized_name)
 }
 
+/// The name of a wheel's top-level metadata directory, including the `.dist-info` suffix.
+#[derive(Debug)]
+pub(crate) struct DistInfoName(PathBuf);
+
+impl DistInfoName {
+    pub(crate) fn as_path(&self) -> &Path {
+        &self.0
+    }
+
+    pub(crate) fn data_dir_name(&self) -> PathBuf {
+        self.0.with_extension("data")
+    }
+}
+
 /// An unpacked wheel whose data directories cannot overwrite a reserved script.
 pub(crate) struct ValidatedWheel<'wheel> {
     path: &'wheel Path,
@@ -229,9 +243,9 @@ impl<'wheel> ValidatedWheel<'wheel> {
     pub(crate) fn new(
         layout: &Layout,
         wheel: &'wheel Path,
-        dist_info_prefix: &str,
+        dist_info_name: &DistInfoName,
     ) -> Result<Self, Error> {
-        let data_dir = wheel.join(format!("{dist_info_prefix}.data"));
+        let data_dir = wheel.join(dist_info_name.data_dir_name());
         for (source, destination) in [
             (data_dir.join("scripts"), &layout.scheme.scripts),
             (data_dir.join("data"), &layout.scheme.data),
@@ -904,7 +918,7 @@ fn write_file_recorded(
 /// Write installer metadata to the wheel's `.dist-info` directory and update its `RECORD` entries.
 pub(crate) fn write_installer_metadata<Cache: serde::Serialize, Build: serde::Serialize>(
     site_packages: &Path,
-    dist_info_prefix: &str,
+    dist_info_name: &DistInfoName,
     requested: bool,
     direct_url: Option<&DirectUrl>,
     cache_info: Option<&Cache>,
@@ -912,7 +926,7 @@ pub(crate) fn write_installer_metadata<Cache: serde::Serialize, Build: serde::Se
     installer: Option<&str>,
     record: &mut Vec<RecordEntry>,
 ) -> Result<(), Error> {
-    let dist_info_dir = PathBuf::from(format!("{dist_info_prefix}.dist-info"));
+    let dist_info_dir = dist_info_name.as_path();
     // A marker can come from the wheel or an earlier installation into the same directory.
     let relative = dist_info_dir.join("REQUESTED");
     remove_requested_entries(record, site_packages, &relative);
@@ -1005,9 +1019,9 @@ pub fn validate_and_heal_record<'a>(
     let mut files: FxHashMap<&Path, u64> = unpacked_wheel.into_iter().collect();
 
     // In the record: The files we expect in the wheel.
-    let dist_info_prefix = find_dist_info(wheel_dir)?;
-    let dist_info_dir = format!("{dist_info_prefix}.dist-info");
-    let record_path = Path::new(&dist_info_dir).join("RECORD");
+    let dist_info_name = find_dist_info(wheel_dir)?;
+    let dist_info_dir = dist_info_name.as_path();
+    let record_path = dist_info_dir.join("RECORD");
     // Generate a missing archive member, but propagate I/O errors opening an extracted file.
     let has_record_file = files.contains_key(record_path.as_path());
     let mut record = if has_record_file {
@@ -1037,8 +1051,8 @@ pub fn validate_and_heal_record<'a>(
 
     if !files.is_empty() {
         // Deprecated, but not listed in RECORD if used.
-        files.remove(Path::new(&dist_info_dir).join("RECORD.jws").as_path());
-        files.remove(Path::new(&dist_info_dir).join("RECORD.p7s").as_path());
+        files.remove(dist_info_dir.join("RECORD.jws").as_path());
+        files.remove(dist_info_dir.join("RECORD.p7s").as_path());
     }
 
     // If the RECORD was correct, there were no extra entries in the record and no missing entries
@@ -1090,7 +1104,7 @@ pub fn validate_and_heal_record<'a>(
             size: Some(size),
         });
     }
-    write_record(wheel_dir, &dist_info_prefix, record)?;
+    write_record(wheel_dir, &dist_info_name, record)?;
     Ok(Some(record_path))
 }
 
@@ -1124,12 +1138,12 @@ fn parse_email_message_file(
     Ok(data)
 }
 
-/// Find the prefix of the unique `dist-info` directory in an unzipped wheel.
+/// Find the unique `.dist-info` directory in an unzipped wheel.
 ///
 /// See: <https://github.com/PyO3/python-pkginfo-rs>
 ///
 /// See: <https://github.com/pypa/pip/blob/36823099a9cdd83261fdbc8c1d2a24fa2eea72ca/src/pip/_internal/utils/wheel.py#L38>
-pub(crate) fn find_dist_info(path: impl AsRef<Path>) -> Result<String, Error> {
+pub(crate) fn find_dist_info(path: impl AsRef<Path>) -> Result<DistInfoName, Error> {
     // Iterate over `path` to find the `.dist-info` directory. It should be at the top-level,
     // and wheels must contain exactly one.
     let mut dist_info = fs::read_dir(path.as_ref())?
@@ -1150,22 +1164,11 @@ pub(crate) fn find_dist_info(path: impl AsRef<Path>) -> Result<String, Error> {
     match dist_info.as_slice() {
         [] => Err(FormatError::MissingDistInfo.into()),
         [path] => {
-            let prefix = path.file_stem().ok_or(FormatError::MissingDistInfo)?;
-            Ok(prefix.to_string_lossy().into_owned())
+            let name = path.file_name().ok_or(FormatError::MissingDistInfo)?;
+            Ok(DistInfoName(name.into()))
         }
         _ => Err(FormatError::MultipleDistInfo(dist_info).into()),
     }
-}
-
-/// Read the `dist-info` metadata from a directory.
-pub(crate) fn dist_info_metadata(
-    dist_info_prefix: &str,
-    wheel: impl AsRef<Path>,
-) -> Result<Vec<u8>, Error> {
-    let metadata_file = wheel
-        .as_ref()
-        .join(format!("{dist_info_prefix}.dist-info/METADATA"));
-    Ok(fs::read(metadata_file)?)
 }
 
 /// Rename a file with a fallback to copy that switches over on the first failure.
@@ -1209,9 +1212,9 @@ mod test {
     #[cfg(unix)]
     use super::RenameOrCopy;
     use super::{
-        EntryPoints, Error, RecordEntry, Script, WheelFile, find_script_encoding, format_shebang,
-        get_script_executable, parse_email_message_file, read_record, write_installer_metadata,
-        write_record,
+        EntryPoints, Error, RecordEntry, Script, WheelFile, find_dist_info, find_script_encoding,
+        format_shebang, get_script_executable, parse_email_message_file, read_record,
+        write_installer_metadata, write_record,
     };
 
     #[test]
@@ -1225,7 +1228,7 @@ mod test {
         fs_err::hard_link(&cached, &record)?;
 
         let entries = read_record(b"foo.py,,4\n".as_slice())?;
-        write_record(dir.path(), "foo-1.0", entries)?;
+        write_record(dir.path(), &find_dist_info(dir.path())?, entries)?;
 
         cached.assert("original");
         record.assert("foo.py,,4\n");
@@ -1535,7 +1538,7 @@ mod test {
             .unwrap();
         write_installer_metadata::<(), ()>(
             site_packages,
-            "foo-0.1.0",
+            &find_dist_info(site_packages).unwrap(),
             true,
             None,
             None,

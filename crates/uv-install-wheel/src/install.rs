@@ -15,7 +15,7 @@ use crate::linker::{InstallState, LinkMode, link_wheel_files};
 use crate::record::{read_record, write_record};
 use crate::script::EntryPoints;
 use crate::wheel::{
-    LibKind, ValidatedWheel, WheelFile, dist_info_metadata, find_dist_info, install_data,
+    DistInfoName, LibKind, ValidatedWheel, WheelFile, find_dist_info, install_data,
     write_installer_metadata, write_script_entrypoints,
 };
 use crate::{Error, FormatError, Layout};
@@ -36,23 +36,23 @@ pub fn installed_dist_info_path(
     layout: &Layout,
     wheel: impl AsRef<Path>,
 ) -> Result<PathBuf, Error> {
-    let (dist_info_prefix, site_packages) = wheel_destination(layout, wheel.as_ref())?;
-    Ok(site_packages.join(format!("{dist_info_prefix}.dist-info")))
+    let (dist_info_name, site_packages) = wheel_destination(layout, wheel.as_ref())?;
+    Ok(site_packages.join(dist_info_name.as_path()))
 }
 
-/// Return the wheel's `.dist-info` prefix and target `site-packages` directory.
+/// Return the wheel's `.dist-info` directory name and target `site-packages` directory.
 fn wheel_destination<'layout>(
     layout: &'layout Layout,
     wheel: &Path,
-) -> Result<(String, &'layout Path), Error> {
-    let dist_info_prefix = find_dist_info(wheel)?;
-    let wheel_file_path = wheel.join(format!("{dist_info_prefix}.dist-info/WHEEL"));
+) -> Result<(DistInfoName, &'layout Path), Error> {
+    let dist_info_name = find_dist_info(wheel)?;
+    let wheel_file_path = wheel.join(dist_info_name.as_path()).join("WHEEL");
     let wheel_text = fs_err::read_to_string(wheel_file_path)?;
     let site_packages = match WheelFile::parse(&wheel_text)?.lib_kind() {
         LibKind::Pure => &layout.scheme.purelib,
         LibKind::Plat => &layout.scheme.platlib,
     };
-    Ok((dist_info_prefix, site_packages))
+    Ok((dist_info_name, site_packages))
 }
 
 /// Install the given wheel to the given venv
@@ -77,8 +77,9 @@ pub fn install_wheel<Cache: serde::Serialize, Build: serde::Serialize>(
     state: &InstallState,
 ) -> Result<(), Error> {
     let wheel = wheel.as_ref();
-    let (dist_info_prefix, site_packages) = wheel_destination(layout, wheel)?;
-    let metadata = dist_info_metadata(&dist_info_prefix, wheel)?;
+    let (dist_info_name, site_packages) = wheel_destination(layout, wheel)?;
+    let dist_info_path = wheel.join(dist_info_name.as_path());
+    let metadata = fs_err::read(dist_info_path.join("METADATA"))?;
     let Metadata10 { name, version } = Metadata10::parse_pkg_info(&metadata)
         .map_err(|err| FormatError::InvalidMetadata(Box::new(err)))?;
 
@@ -101,9 +102,9 @@ pub fn install_wheel<Cache: serde::Serialize, Build: serde::Serialize>(
     // > 1.b Check that installer is compatible with Wheel-Version. Warn if minor version is greater, abort if major version is greater.
     // > 1.c If Root-Is-Purelib == ‘true’, unpack archive into purelib (site-packages).
     // > 1.d Else unpack archive into platlib (site-packages).
-    let validated_wheel = ValidatedWheel::new(layout, wheel, &dist_info_prefix)?;
+    let validated_wheel = ValidatedWheel::new(layout, wheel, &dist_info_name)?;
     let entry_points = EntryPoints::read(
-        wheel.join(format!("{dist_info_prefix}.dist-info/entry_points.txt")),
+        dist_info_path.join("entry_points.txt"),
         layout.python_version.1,
     )?;
 
@@ -112,7 +113,7 @@ pub fn install_wheel<Cache: serde::Serialize, Build: serde::Serialize>(
     trace!(?name, "Extracted wheel files");
 
     // Read the RECORD file.
-    let mut record_file = File::open(wheel.join(format!("{dist_info_prefix}.dist-info/RECORD")))?;
+    let mut record_file = File::open(dist_info_path.join("RECORD"))?;
     let mut record = read_record(&mut record_file)?;
 
     if entry_points.is_empty() {
@@ -132,7 +133,7 @@ pub fn install_wheel<Cache: serde::Serialize, Build: serde::Serialize>(
 
     // 2.a Unpacked archive includes distribution-1.0.dist-info/ and (if there is data) distribution-1.0.data/.
     // 2.b Move each subtree of distribution-1.0.data/ onto its destination path. Each subdirectory of distribution-1.0.data/ is a key into a dict of destination directories, such as distribution-1.0.data/(purelib|platlib|headers|scripts|data). The initially supported paths are taken from distutils.command.install.
-    let data_dir = site_packages.join(format!("{dist_info_prefix}.data"));
+    let data_dir = site_packages.join(dist_info_name.data_dir_name());
     if data_dir.is_dir() {
         install_data(
             layout,
@@ -157,7 +158,7 @@ pub fn install_wheel<Cache: serde::Serialize, Build: serde::Serialize>(
             trace!(?name, "Writing installer metadata");
             write_installer_metadata(
                 site_packages,
-                &dist_info_prefix,
+                &dist_info_name,
                 installer_metadata == InstallerMetadata::Direct,
                 direct_url,
                 cache_info,
@@ -169,7 +170,7 @@ pub fn install_wheel<Cache: serde::Serialize, Build: serde::Serialize>(
     }
 
     trace!(?name, "Writing record");
-    write_record(site_packages, &dist_info_prefix, record)?;
+    write_record(site_packages, &dist_info_name, record)?;
 
     Ok(())
 }
