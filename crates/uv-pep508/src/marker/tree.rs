@@ -4173,6 +4173,24 @@ mod test {
             "implementation_name != 'pypy' and python_version >= '3.7'",
             "implementation_name == 'pypy'"
         ));
+
+        assert!(is_disjoint(
+            "python_full_version >= '3.12' or extra != 'dev'",
+            "python_full_version == '3.11' and extra == 'dev'"
+        ));
+        assert!(!is_disjoint(
+            "python_full_version >= '3.12' or extra != 'dev'",
+            "python_full_version == '3.12'"
+        ));
+
+        assert!(is_disjoint(
+            "implementation_name == 'pypy' and extra == 'dev'",
+            "implementation_name == 'cpython' or extra != 'dev'"
+        ));
+        assert!(!is_disjoint(
+            "implementation_name == 'cpython'",
+            "implementation_name == 'cpython' or extra != 'dev'"
+        ));
     }
 
     #[test]
