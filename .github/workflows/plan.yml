@@ -149,23 +149,12 @@ jobs:
           import subprocess
 
           path = ".github/code-quality-reviews.json"
-
-          def normalize_logins(pairs):
-              formats = {}
-              for login, mode in pairs:
-                  login = login.lower()
-                  if login in formats:
-                      raise SystemExit(f"Duplicate login {login!r} in {path}.")
-                  formats[login] = mode
-              return formats
-
           revision = os.environ["GITHUB_SHA"]
-          config = subprocess.check_output(["git", "show", f"{revision}:{path}"])
-          formats = json.loads(config, object_pairs_hook=normalize_logins)
+          formats = json.loads(subprocess.check_output(["git", "show", f"{revision}:{path}"]))
           if not isinstance(formats, dict) or any(mode not in ("comment", "artifact") for mode in formats.values()):
               raise SystemExit(f'Expected {path} to map logins to "comment" or "artifact".')
 
-          review = formats.get(os.environ.get("PR_AUTHOR", "").lower(), "")
+          review = formats.get(os.environ.get("PR_AUTHOR", ""), "")
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               print(f"format={review}", file=output)
 
