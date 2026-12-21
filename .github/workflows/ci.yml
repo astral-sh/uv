@@ -76,7 +76,7 @@ jobs:
         ${{
           github.repository == 'astral-sh/uv' &&
           github.event.pull_request.user.login == 'woodruffw' &&
-          'code-quality-review' || ''
+          'Astral code quality review' || ''
         }}
     secrets:
       OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
