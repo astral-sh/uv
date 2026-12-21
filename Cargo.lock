@@ -2082,9 +2082,9 @@ dependencies = [
 
 [[package]]
 name = "http-content-range"
-version = "0.2.5"
+version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0298eab7a8b2346aa6e6b3502dfddf643735e45864cbe4ce9c73606cecb8b53f"
+checksum = "b83dbb9e1e211a7d9125b1d0ec3ae9971f8f0107f542d4f5529357f9df69be0e"
 
 [[package]]
 name = "httparse"
