@@ -91,24 +91,7 @@ jobs:
       cargo-vet-workspaces: ${{ steps.cargo-vet.outputs.workspaces }}
       test-code: ${{ steps.plan.outputs.test_code }}
       review-security: ${{ steps.plan.outputs.review_security }}
-      # Assign a format to opt an author into reviews in uv. Everyone in uv-dev gets comments.
-      code-quality-review: >-
-        ${{
-          github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
-          (
-            github.repository == 'astral-sh/uv-dev' && 'comment' ||
-            github.repository == 'astral-sh/uv' && fromJSON('{
-              "astral-automations-bot[bot]": "comment",
-              "BurntSushi": "comment",
-              "charliermarsh": "comment",
-              "woodruffw": "artifact",
-              "zanieb": "comment",
-              "zaniebot": "comment",
-              "zsol": "comment"
-            }')[github.event.pull_request.user.login]
-          ) || ''
-        }}
+      code-quality-review: ${{ steps.plan.outputs.code_quality_review }}
       check-schema: ${{ steps.plan.outputs.check_schema }}
       check-crates-policies: ${{ steps.plan.outputs.check_crates_policies }}
       require-check-release: ${{ steps.plan.outputs.require_check_release }}
@@ -136,6 +119,7 @@ jobs:
       - uses: $/.github/actions/setup-uv-toolchain
         with:
           enable-cache: auto
+          group: ${{ github.repository == 'astral-sh/uv' && github.event.pull_request.head.repo.full_name == github.repository && 'jaq' || '' }}
 
       - name: "Find Cargo workspaces to vet"
         id: cargo-vet
@@ -156,6 +140,7 @@ jobs:
           GH_REPOSITORY: ${{ github.repository }}
           GH_EVENT_NAME: ${{ github.event_name }}
           GH_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          GH_PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           GH_BASE_REF: ${{ github.base_ref }}
           HAS_SKIP_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'test:skip') }}
           HAS_BENCHMARKS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'test:benchmarks') }}
@@ -289,11 +274,26 @@ jobs:
           [[ ! $has_build_skip_label && ! $has_build_skip_docker_label && ($docker_build_changed || $has_build_push_docker_label) ]] && build_docker=1
           [[ $has_build_push_docker_label ]] && push_docker=1
 
+          # Code quality reviews are opt-in in uv. Everyone in uv-dev gets comments.
+          if [[ $is_pull_request && $is_same_repository && $is_uv ]]; then
+            if ! code_quality_review=$(git show "$GITHUB_SHA:.github/code-quality-reviews.json" | jaq -ers '
+              select(length == 1) | .[0]
+              | select(type == "object" and all(.[]; . == "comment" or . == "artifact"))
+              | with_entries(.key |= ascii_downcase)[env.GH_PR_AUTHOR | ascii_downcase] // ""
+            '); then
+              echo 'Expected .github/code-quality-reviews.json to map logins to "comment" or "artifact".' >&2
+              exit 1
+            fi
+          elif [[ $is_pull_request && $is_same_repository && $is_uv_dev ]]; then
+            code_quality_review=comment
+          fi
+
           # Output (convert 1/empty to true/false for GHA)
           out() { [[ "$2" ]] && echo "$1=true" || echo "$1=false"; }
           {
             out test_code               "$test_code"
             out review_security         "$review_security"
+            echo "code_quality_review=$code_quality_review"
             out check_schema            "$check_schema"
             out check_crates_policies   "$check_crates_policies"
             out require_check_release   "$require_check_release"
