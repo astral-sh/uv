@@ -52,6 +52,7 @@ jobs:
       contents: read
     outputs:
       result: ${{ steps.comments.outputs.result }}
+      artifact: ${{ steps.artifact.outputs.result }}
     steps:
       - name: "Checkout review helpers"
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -64,6 +65,7 @@ jobs:
       - uses: $/.github/actions/setup-uv-toolchain
         with:
           enable-cache: auto
+          group: ${{ inputs.publish-artifact && 'jaq' || '' }}
 
       - name: "Prepare review findings"
         id: comments
@@ -72,12 +74,40 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           REVIEW_RESULT: ${{ needs.review.outputs.result }}
 
+      - name: "Format review artifact"
+        id: artifact
+        if: inputs.publish-artifact
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MERGE_BASE: ${{ needs.review.outputs.merge-base }}
+          REVIEW_RESULT: ${{ steps.comments.outputs.result }}
+        run: |
+          # shellcheck disable=SC2016 # Keep the jaq filter literal.
+          jaq --raw-output --arg repo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --arg head "$HEAD_SHA" --arg base "${MERGE_BASE:?}" '
+            def location:
+              (if .side == "LEFT" then $base else $head end) as $revision
+              | (.path | split("/") | map(@uri) | join("/")) as $path
+              | (if .start_line then "L\(.start_line)-L\(.line)" else "L\(.line)" end) as $lines
+              | "[`\($path)#\($lines)`](\($repo)/blob/\($revision)/\($path)#\($lines))"
+                + (if .side == "LEFT" then " (before change)" else "" end);
+
+            {
+              commit_oid: $head,
+              body: (
+                if .comments == [] then "No actionable findings."
+                else .comments | map(location + "\n\n" + .body) | join("\n\n---\n\n")
+                end
+              )
+            } | "result=\(tojson)"
+          ' <<< "$REVIEW_RESULT" >> "$GITHUB_OUTPUT"
+
   report:
-    needs: [review, prepare]
+    needs: prepare
     # A clean review replaces the previous artifact too.
     if: >-
-      needs.prepare.outputs.result != '' &&
-      (inputs.publish-artifact || fromJSON(needs.prepare.outputs.result).comments[0] != null)
+      (inputs.publish-artifact && needs.prepare.outputs.artifact != '') ||
+      (!inputs.publish-artifact && needs.prepare.outputs.result != '' && fromJSON(needs.prepare.outputs.result).comments[0] != null)
     runs-on: github-ubuntu-24.04-x86_64-4
     environment:
       name: automations
@@ -120,10 +150,8 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          MERGE_BASE: ${{ needs.review.outputs.merge-base }}
           PULL_REQUEST_NUMBER: ${{ github.event.pull_request.number }}
-          REVIEW_RESULT: ${{ needs.prepare.outputs.result }}
-        shell: bash
+          REVIEW_RESULT: ${{ needs.prepare.outputs.artifact }}
         run: |
           current_head="$(gh pr view "$PULL_REQUEST_NUMBER" --repo "$GITHUB_REPOSITORY" \
             --json headRefOid --jq .headRefOid)"
@@ -132,25 +160,7 @@ jobs:
             exit 0
           fi
 
-          jq --arg repo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            --arg head "$HEAD_SHA" --arg base "${MERGE_BASE:?}" '
-            def location:
-              (if .side == "LEFT" then $base else $head end) as $revision
-              | (.path | split("/") | map(@uri) | join("/")) as $path
-              | (if .start_line then "L\(.start_line)-L\(.line)" else "L\(.line)" end) as $lines
-              | "[`\($path)#\($lines)`](\($repo)/blob/\($revision)/\($path)#\($lines))"
-                + (if .side == "LEFT" then " (before change)" else "" end);
-
-            {
-              commit_oid: $head,
-              body: (
-                if .comments == [] then "No actionable findings."
-                else .comments | map(location + "\n\n" + .body) | join("\n\n---\n\n")
-                end
-              )
-            }
-          ' <<< "$REVIEW_RESULT" |
-            gh api --method PUT \
-              -H "X-GitHub-Api-Version: 2026-03-10" \
-              "repos/$GITHUB_REPOSITORY/pulls/$PULL_REQUEST_NUMBER/artifacts/code-quality-review" \
-              --input - --silent
+          gh api --method PUT \
+            -H "X-GitHub-Api-Version: 2026-03-10" \
+            "repos/$GITHUB_REPOSITORY/pulls/$PULL_REQUEST_NUMBER/artifacts/code-quality-review" \
+            --input - --silent <<< "$REVIEW_RESULT"
