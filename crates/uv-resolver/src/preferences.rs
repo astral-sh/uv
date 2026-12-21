@@ -1,5 +1,6 @@
 use std::str::FromStr;
 
+use either::Either;
 use rustc_hash::FxHashMap;
 use tracing::trace;
 
@@ -11,6 +12,7 @@ use uv_pypi_types::{HashDigest, HashDigests, HashError};
 use uv_requirements_txt::{RequirementEntry, RequirementsTxtRequirement};
 
 use crate::ResolverEnvironment;
+use crate::pubgrub::Range;
 use crate::universal_marker::UniversalMarker;
 
 #[derive(thiserror::Error, Debug)]
@@ -140,7 +142,7 @@ pub(crate) enum PreferenceIndex {
 
 impl PreferenceIndex {
     /// Returns `true` if the preference matches the given explicit [`IndexUrl`].
-    pub(crate) fn matches(&self, index: &IndexUrl) -> bool {
+    fn matches(&self, index: &IndexUrl) -> bool {
         match self {
             Self::Any => true,
             Self::Implicit => false,
@@ -175,41 +177,17 @@ pub(crate) enum PreferenceSource {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct Entry {
+struct Entry {
     marker: UniversalMarker,
     index: PreferenceIndex,
     pin: Pin,
     source: PreferenceSource,
 }
 
-impl Entry {
-    /// Return the [`UniversalMarker`] associated with the entry.
-    pub(crate) fn marker(&self) -> &UniversalMarker {
-        &self.marker
-    }
-
-    /// Return the [`IndexUrl`] associated with the entry, if any.
-    pub(crate) fn index(&self) -> &PreferenceIndex {
-        &self.index
-    }
-
-    /// Return the pinned data associated with the entry.
-    pub(crate) fn pin(&self) -> &Pin {
-        &self.pin
-    }
-
-    /// Return the source of the entry.
-    pub(crate) fn source(&self) -> PreferenceSource {
-        self.source
-    }
-}
-
-/// A set of pinned packages that should be preserved during resolution, if possible.
+/// Pinned versions to reuse during resolution when possible.
 ///
-/// The marker is the marker of the fork that resolved to the pin, if any.
-///
-/// Preferences should be prioritized first by whether their marker matches and then by the order
-/// they are stored, so that a lockfile has higher precedence than sibling forks.
+/// Each package's pins are stored in descending version order. For equal versions, we keep
+/// the lockfile's pins ahead of any pins added later by sibling forks.
 #[derive(Debug, Clone, Default)]
 pub struct Preferences(FxHashMap<PackageName, Vec<Entry>>);
 
@@ -271,10 +249,15 @@ impl Preferences {
             }
         }
 
+        // Sort once here, since many forks can look up the same package.
+        for entries in map.values_mut() {
+            entries.sort_by(|a, b| b.pin.version().cmp(a.pin.version()));
+        }
+
         Self(map)
     }
 
-    /// Insert a preference at the back.
+    /// Insert a preference after any entries for the same version.
     pub(crate) fn insert(
         &mut self,
         package_name: PackageName,
@@ -283,12 +266,19 @@ impl Preferences {
         pin: impl Into<Pin>,
         source: PreferenceSource,
     ) {
-        self.0.entry(package_name).or_default().push(Entry {
-            marker: markers,
-            index: PreferenceIndex::from(index),
-            pin: pin.into(),
-            source,
-        });
+        let entries = self.0.entry(package_name).or_default();
+        let pin = pin.into();
+
+        let end = entries.partition_point(|e| e.pin.version >= pin.version);
+        entries.insert(
+            end,
+            Entry {
+                marker: markers,
+                index: PreferenceIndex::from(index),
+                pin,
+                source,
+            },
+        );
     }
 
     /// Returns an iterator over the preferences.
@@ -310,12 +300,64 @@ impl Preferences {
         })
     }
 
-    /// Return the pinned version for a package, if any.
-    pub(crate) fn get(&self, package_name: &PackageName) -> &[Entry] {
-        self.0
-            .get(package_name)
-            .map(Vec::as_slice)
-            .unwrap_or_default()
+    /// Iterate over pins that satisfy the version range and index, in order of preference.
+    ///
+    /// Try pins whose markers overlap the current fork first, then fall back to the others.
+    /// Within each group, use the requested version order and break ties in discovery order.
+    pub(crate) fn ranked<'a>(
+        &'a self,
+        package_name: &PackageName,
+        range: &Range<Version>,
+        index: Option<&IndexUrl>,
+        env: &ResolverEnvironment,
+        use_highest: impl FnOnce() -> bool,
+    ) -> Option<impl Iterator<Item = (&'a Version, PreferenceSource)>> {
+        let entries = self.0.get(package_name)?;
+
+        let ordered = if entries.len() == 1 || use_highest() {
+            Either::Left(entries.iter())
+        } else {
+            // To try lower versions first, reverse the order of the groups. Within each
+            // version, the lockfile's pin should still come before a sibling fork's pin.
+            Either::Right(
+                entries
+                    .chunk_by(|a, b| a.pin.version == b.pin.version)
+                    .rev()
+                    .flatten(),
+            )
+        };
+
+        let eligible = ordered.filter(move |entry| {
+            range.contains(entry.pin.version())
+                && index.is_none_or(|index| entry.index.matches(index))
+        });
+
+        // Marker checks can be expensive. Skip them when at most one pin matches the
+        // index, since there's nothing to rank.
+        let multiple_pins = entries.len() > 1
+            && index.is_none_or(|index| {
+                entries
+                    .iter()
+                    .filter(|entry| entry.index.matches(index))
+                    .nth(1)
+                    .is_some()
+            });
+
+        // A second pass can check the same marker twice, but we only need it if the
+        // caller exhausts the matching pins. Often the first match is enough.
+        let ranked = if multiple_pins {
+            let matching = eligible
+                .clone()
+                .filter(move |entry| env.included_by_marker(entry.marker.pep508()));
+            let fallbacks =
+                eligible.filter(move |entry| !env.included_by_marker(entry.marker.pep508()));
+
+            Either::Right(matching.chain(fallbacks))
+        } else {
+            Either::Left(eligible)
+        };
+
+        Some(ranked.map(|entry| (entry.pin.version(), entry.source)))
     }
 
     /// Return the hashes for a package, if the version matches that of the pin.
@@ -348,7 +390,7 @@ pub(crate) struct Pin {
 
 impl Pin {
     /// Return the version of the pinned package.
-    pub(crate) fn version(&self) -> &Version {
+    fn version(&self) -> &Version {
         &self.version
     }
 
