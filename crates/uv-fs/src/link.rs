@@ -204,7 +204,8 @@ impl<'a, F> LinkOptions<'a, F> {
         }
     }
 
-    /// Defer top-level entries with the given extensions, then link the named directory last.
+    /// Link matching top-level entries after the rest of the tree, in the order of the
+    /// given extensions. Link the named top-level directory last.
     #[must_use]
     pub fn with_deferred_entries(
         self,
@@ -347,8 +348,10 @@ where
     // On macOS, try to clone the entire directory in one syscall.
     #[cfg(target_os = "macos")]
     {
-        match try_clone_dir_recursive(src, dst, options.on_existing_directory, options.deferred) {
+        match try_clone_dir_recursive(src, dst, options, WalkKind::Root) {
             Ok(()) => return Ok(LinkMode::Clone),
+            // Retrying file by file won't clear an obstructed destination.
+            Err(err @ (LinkError::CreateDir { .. } | LinkError::Copy { .. })) => return Err(err),
             Err(e) => {
                 debug!(
                     "Failed to clone `{}` to `{}`: {}, falling back to per-file reflink",
@@ -369,64 +372,92 @@ struct DeferredNames<'a> {
     last_directory: &'a OsStr,
 }
 
-/// Keep deferred entries in traversal order, with the named directory last.
-#[derive(Default)]
+/// Top-level entries to link once the rest of the tree has been linked.
 struct DeferredEntries<'a> {
-    entries: Vec<(OsString, bool)>,
+    names: Option<DeferredNames<'a>>,
+    entries: Vec<DeferredEntry>,
+    // Borrow the directory name so deferring just this directory doesn't allocate.
     last: Option<&'a OsStr>,
 }
 
+struct DeferredEntry {
+    name: OsString,
+    is_dir: bool,
+    order: usize,
+}
+
 impl<'a> DeferredEntries<'a> {
-    /// Return `true` if this entry was queued for [`Self::finish`].
-    fn push_if_matching(
-        &mut self,
-        deferred: Option<DeferredNames<'a>>,
-        name: &OsStr,
-        is_dir: bool,
-    ) -> bool {
-        let Some(deferred) = deferred else {
+    fn new<F>(options: &LinkOptions<'a, F>, kind: WalkKind) -> Self {
+        Self {
+            names: match kind {
+                WalkKind::Root => options.deferred,
+                WalkKind::Subtree => None,
+            },
+            entries: Vec::new(),
+            last: None,
+        }
+    }
+
+    /// Return `true` if the entry was queued for later.
+    fn push_if_matching(&mut self, name: &OsStr, is_dir: bool) -> bool {
+        let Some(names) = self.names else {
             return false;
         };
-        if is_dir && name == deferred.last_directory {
-            self.last = Some(deferred.last_directory);
-        } else if Path::new(name).extension().is_some_and(|ext| {
-            deferred
+        if is_dir && name == names.last_directory {
+            self.last = Some(names.last_directory);
+        } else if let Some(ext) = Path::new(name).extension()
+            && let Some(order) = names
                 .extensions
                 .iter()
-                .any(|extension| ext == *extension)
-        }) {
-            self.entries.push((name.to_owned(), is_dir));
+                .position(|extension| ext == *extension)
+        {
+            self.entries.push(DeferredEntry {
+                name: name.to_owned(),
+                is_dir,
+                order,
+            });
         } else {
             return false;
         }
         true
     }
 
-    /// Return the queued entries in link order, checking that the final directory is unobstructed.
-    fn finish(&self, dst: &Path) -> Result<impl Iterator<Item = (&OsStr, bool)>, LinkError> {
-        if !self.entries.is_empty()
-            && let Some(name) = self.last
-        {
+    fn iter(&self) -> impl Iterator<Item = (&OsStr, bool)> {
+        self.entries
+            .iter()
+            .map(|entry| (entry.name.as_os_str(), entry.is_dir))
+            .chain(self.last.map(|name| (name, true)))
+    }
+
+    /// Order the entries and check for obstructions before linking the first one.
+    fn sort_and_check_destinations(&mut self, dst: &Path) -> Result<(), LinkError> {
+        self.entries.sort_by_key(|entry| entry.order);
+        for (name, is_dir) in self.iter().skip(1) {
             let path = dst.join(name);
-            match fs_err::symlink_metadata(&path) {
-                Ok(meta)
-                    if meta.is_dir()
-                        || (meta.is_symlink() && fs_err::metadata(&path)?.is_dir()) => {}
-                Ok(_) => {
-                    return Err(LinkError::CreateDir {
-                        path,
-                        err: io::ErrorKind::NotADirectory.into(),
-                    });
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            let metadata = match fs_err::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
                 Err(err) => return Err(err.into()),
+            };
+            // We merge into symlinked directories, but replace symlinks to files.
+            if is_dir {
+                if metadata.is_dir() || (metadata.is_symlink() && fs_err::metadata(&path)?.is_dir())
+                {
+                    continue;
+                }
+                return Err(LinkError::CreateDir {
+                    path,
+                    err: io::ErrorKind::NotADirectory.into(),
+                });
+            }
+            if metadata.is_dir() {
+                return Err(LinkError::Copy {
+                    to: path,
+                    err: io::ErrorKind::IsADirectory.into(),
+                });
             }
         }
-        Ok(self
-            .entries
-            .iter()
-            .map(|(name, is_dir)| (name.as_os_str(), *is_dir))
-            .chain(self.last.map(|name| (name, true))))
+        Ok(())
     }
 }
 
@@ -450,7 +481,7 @@ where
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WalkKind {
     Root,
-    Deferred,
+    Subtree,
 }
 
 /// Link the tree rooted at `src` into `dst` and return the link state for the next entry.
@@ -466,31 +497,25 @@ where
 {
     let root = kind == WalkKind::Root;
 
-    // Follow symlinks only at the original root.
-    let entries = WalkDir::new(src).follow_root_links(root);
-    let mut deferred = DeferredEntries::default();
-    let mut entries = entries.into_iter();
+    let mut deferred = DeferredEntries::new(options, kind);
+    let mut entries = WalkDir::new(src).follow_root_links(root).into_iter();
     while let Some(entry) = entries.next() {
         let entry = entry.map_err(|err| LinkError::WalkDir {
             path: src.to_path_buf(),
             err,
         })?;
-        // Only the original root can defer entries. A nested directory with the same
-        // name belongs to the subtree we're linking now.
-        if root && entry.depth() == 1 {
-            let is_dir = entry.file_type().is_dir();
-            if deferred.push_if_matching(options.deferred, entry.file_name(), is_dir) {
-                if is_dir {
-                    entries.skip_current_dir();
-                }
-                continue;
+        let is_dir = entry.file_type().is_dir();
+        if entry.depth() == 1 && deferred.push_if_matching(entry.file_name(), is_dir) {
+            if is_dir {
+                entries.skip_current_dir();
             }
+            continue;
         }
         let path = entry.path();
         let relative = path.strip_prefix(src).expect("walkdir starts with root");
         let target = dst.join(relative);
 
-        if !entry.file_type().is_dir() {
+        if !is_dir {
             state = link_file(path, &target, state, options)?;
             continue;
         }
@@ -501,12 +526,12 @@ where
         })?;
     }
 
-    // If the walk fell back to copying, keep copying the deferred entries.
-    for (name, is_dir) in deferred.finish(dst)? {
+    deferred.sort_and_check_destinations(dst)?;
+    for (name, is_dir) in deferred.iter() {
         let from = src.join(name);
         let to = dst.join(name);
         state = if is_dir {
-            link_entries(&from, &to, state, options, WalkKind::Deferred)?
+            link_entries(&from, &to, state, options, WalkKind::Subtree)?
         } else {
             link_file(&from, &to, state, options)?
         };
@@ -688,13 +713,13 @@ where
     }
 }
 
-/// Try to clone a directory, handling `merge_directories` option.
+/// Clone a directory, merging into an existing destination if requested.
 #[cfg(target_os = "macos")]
-fn try_clone_dir_recursive(
+fn try_clone_dir_recursive<F>(
     src: &Path,
     dst: &Path,
-    on_existing_directory: OnExistingDirectory,
-    deferred: Option<DeferredNames<'_>>,
+    options: &LinkOptions<'_, F>,
+    kind: WalkKind,
 ) -> Result<(), LinkError> {
     match reflink_copy::reflink(src, dst) {
         Ok(()) => {
@@ -707,10 +732,9 @@ fn try_clone_dir_recursive(
         }
         Err(err)
             if err.kind() == io::ErrorKind::AlreadyExists
-                && on_existing_directory == OnExistingDirectory::Merge =>
+                && options.on_existing_directory == OnExistingDirectory::Merge =>
         {
-            // Directory exists, need to merge recursively
-            clone_dir_merge(src, dst, deferred)
+            clone_dir_merge(src, dst, options, kind)
         }
         Err(err) => Err(LinkError::Reflink {
             from: src.to_path_buf(),
@@ -722,16 +746,17 @@ fn try_clone_dir_recursive(
 
 /// Clone a directory by merging into an existing destination.
 #[cfg(target_os = "macos")]
-fn clone_dir_merge(
+fn clone_dir_merge<F>(
     src: &Path,
     dst: &Path,
-    deferred: Option<DeferredNames<'_>>,
+    options: &LinkOptions<'_, F>,
+    kind: WalkKind,
 ) -> Result<(), LinkError> {
     let clone_entry = |name: &OsStr, is_dir: bool| {
         let src_path = src.join(name);
         let dst_path = dst.join(name);
         if is_dir {
-            try_clone_dir_recursive(&src_path, &dst_path, OnExistingDirectory::Merge, None)?;
+            try_clone_dir_recursive(&src_path, &dst_path, options, WalkKind::Subtree)?;
         } else {
             // Try to clone the file
             match reflink_copy::reflink(&src_path, &dst_path) {
@@ -758,17 +783,18 @@ fn clone_dir_merge(
         Ok(())
     };
 
-    let mut entries = DeferredEntries::default();
+    let mut deferred = DeferredEntries::new(options, kind);
     for entry in fs_err::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name();
         let is_dir = entry.file_type()?.is_dir();
-        if entries.push_if_matching(deferred, &name, is_dir) {
+        if deferred.push_if_matching(&name, is_dir) {
             continue;
         }
         clone_entry(&name, is_dir)?;
     }
-    for (name, is_dir) in entries.finish(dst)? {
+    deferred.sort_and_check_destinations(dst)?;
+    for (name, is_dir) in deferred.iter() {
         clone_entry(name, is_dir)?;
     }
     Ok(())

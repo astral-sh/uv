@@ -289,8 +289,9 @@ pub(crate) fn link_wheel_files(
     let options = LinkOptions::new(link_mode.unwrap_or_default())
         .with_mutable_copy_filter(|p: &Path| p.ends_with("RECORD"))
         .with_copy_locks(state.copy_locks())
-        // Even an empty versioned metadata directory can make a retry skip this wheel.
-        .with_deferred_entries(&["egg-info", "egg-link"], dist_info_name.as_os_str())
+        // Python can import the package from a .pth file at startup. Install these hooks
+        // after the package, then publish the metadata that can make a retry skip this wheel.
+        .with_deferred_entries(&["pth", "egg-info", "egg-link"], dist_info_name.as_os_str())
         .with_on_existing_directory(OnExistingDirectory::Merge);
     let used_link_mode = link_dir(wheel, site_packages, &options)?;
 
