@@ -58,7 +58,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: astral-sh/github-actions
-          ref: 195c933b1b8c5402f6fe7760fd3bafb0616111b3 # astral-sh/github-actions#104
+          ref: a3c329d0da25d848efe9e323992f0ebee55e3084 # astral-sh/github-actions#104
           sparse-checkout: pull-request-review
           persist-credentials: false
 
@@ -93,7 +93,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: astral-sh/github-actions
-          ref: 195c933b1b8c5402f6fe7760fd3bafb0616111b3 # astral-sh/github-actions#104
+          ref: a3c329d0da25d848efe9e323992f0ebee55e3084 # astral-sh/github-actions#104
           sparse-checkout: pull-request-review
           persist-credentials: false
 

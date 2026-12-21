@@ -49,3 +49,14 @@ gh api --paginate --slurp \
   "repos/$GITHUB_REPOSITORY/issues/$PULL_REQUEST_NUMBER/comments?per_page=100" \
   | jaq '[.[][] | {author: .user.login, body, created_at, html_url}]' \
     > "$context/conversation.json"
+
+if [[ -n "${REVIEW_ARTIFACT_NAME:-}" ]]; then
+  # Include reports attached to earlier commits on this pull request.
+  # shellcheck disable=SC2016 # Keep the jaq filter literal.
+  gh api --paginate --slurp -H "X-GitHub-Api-Version: 2026-03-10" \
+    "repos/$GITHUB_REPOSITORY/pulls/$PULL_REQUEST_NUMBER/artifacts?commit_oid=all&per_page=100" \
+    | jaq --arg name "$REVIEW_ARTIFACT_NAME" '
+        [.[][] | select(.creator.login == "astral-automations-bot[bot]" and .name == $name)
+          | {commit_oid, body}] | .[0]
+      ' > "$context/previous-review.json"
+fi
