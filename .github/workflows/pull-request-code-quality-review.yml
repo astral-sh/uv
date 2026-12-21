@@ -25,13 +25,7 @@ jobs:
       ${{
         github.event_name == 'pull_request' &&
         github.event.pull_request.head.repo.full_name == github.repository &&
-        (
-          github.repository == 'astral-sh/uv-dev' ||
-          (
-            github.repository == 'astral-sh/uv' &&
-            contains(fromJSON('["astral-automations-bot[bot]", "BurntSushi", "charliermarsh", "woodruffw", "zanieb", "zaniebot", "zsol"]'), github.event.pull_request.user.login)
-          )
-        )
+        (github.repository == 'astral-sh/uv' || github.repository == 'astral-sh/uv-dev')
       }}
     permissions:
       contents: read

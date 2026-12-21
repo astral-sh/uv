@@ -68,11 +68,12 @@ jobs:
         github.event_name == 'pull_request' &&
         (github.repository == 'astral-sh/uv' || github.repository == 'astral-sh/uv-dev') &&
         github.event.pull_request.head.repo.full_name == github.repository &&
-        needs.plan.outputs.run-checks == 'true'
+        needs.plan.outputs.run-checks == 'true' &&
+        contains(fromJSON('["comment", "artifact"]'), needs.plan.outputs.code-quality-review)
       }}
     uses: $/.github/workflows/pull-request-code-quality-review.yml
     with:
-      publish-artifact: ${{ github.repository == 'astral-sh/uv' && github.event.pull_request.user.login == 'woodruffw' }}
+      publish-artifact: ${{ needs.plan.outputs.code-quality-review == 'artifact' }}
     secrets:
       OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
       OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}

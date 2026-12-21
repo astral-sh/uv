@@ -21,6 +21,9 @@ on:
       review-security:
         description: "Whether the security review should run"
         value: ${{ jobs.plan.outputs.review-security }}
+      code-quality-review:
+        description: "Code quality review format for the PR author (comment, artifact, or empty to skip)"
+        value: ${{ jobs.plan.outputs.code-quality-review }}
       check-schema:
         description: "Whether the schema check should run"
         value: ${{ jobs.plan.outputs.check-schema }}
@@ -88,6 +91,24 @@ jobs:
       cargo-vet-workspaces: ${{ steps.cargo-vet.outputs.workspaces }}
       test-code: ${{ steps.plan.outputs.test_code }}
       review-security: ${{ steps.plan.outputs.review_security }}
+      # Assign a format to opt an author into reviews in uv. Everyone in uv-dev gets comments.
+      code-quality-review: >-
+        ${{
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          (
+            github.repository == 'astral-sh/uv-dev' && 'comment' ||
+            github.repository == 'astral-sh/uv' && fromJSON('{
+              "astral-automations-bot[bot]": "comment",
+              "BurntSushi": "comment",
+              "charliermarsh": "comment",
+              "woodruffw": "artifact",
+              "zanieb": "comment",
+              "zaniebot": "comment",
+              "zsol": "comment"
+            }')[github.event.pull_request.user.login]
+          ) || ''
+        }}
       check-schema: ${{ steps.plan.outputs.check_schema }}
       check-crates-policies: ${{ steps.plan.outputs.check_crates_policies }}
       require-check-release: ${{ steps.plan.outputs.require_check_release }}
