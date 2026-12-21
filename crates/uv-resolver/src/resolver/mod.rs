@@ -1115,8 +1115,9 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     return Err(ResolveError::UnhashedPackage(name.clone()));
                 }
 
-                if let Some(directory) = directories.and_then(|dirs| dirs.get(name)) {
-                    return directory.visit(requests);
+                if let Some(selected) = directories.and_then(|dirs| dirs.get(name)) {
+                    selected.directory.ensure_exists()?;
+                    return Ok(());
                 }
 
                 // Emit a request to fetch the metadata for this distribution.
@@ -1274,11 +1275,11 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             url.verbatim
         );
 
-        if let Some(directory) = directories.get(name) {
-            directory.visit(requests)?;
+        if let Some(selected) = directories.get(name) {
+            selected.directory.ensure_exists()?;
             return Ok(range
-                .contains(&directory.version)
-                .then(|| ResolverVersion::Unforked(directory.version.clone())));
+                .contains(&selected.version)
+                .then(|| ResolverVersion::Unforked(selected.version.clone())));
         }
 
         let dist = Dist::from_url(name.clone(), url.clone())?;
@@ -2921,15 +2922,6 @@ type SelectedDirectories = FxHashMap<PackageName, SelectedDirectory>;
 struct SelectedDirectory {
     directory: DirectorySourceDist,
     version: Version,
-}
-
-impl SelectedDirectory {
-    /// Keep checking the normalized path on each request and selection.
-    fn visit(&self, requests: &MetadataRequests) -> Result<(), ResolveError> {
-        self.directory.ensure_exists()?;
-        requests.record_metadata(&self.directory.name);
-        Ok(())
-    }
 }
 
 /// All known versions for each package, from the version maps and the installed packages,
