@@ -1,9 +1,10 @@
 on:
   workflow_call:
     inputs:
-      artifact-name:
-        type: string
-        default: ""
+      publish-artifact:
+        description: "Publish one Astral code quality review artifact instead of inline comments"
+        type: boolean
+        default: false
     secrets:
       OPENAI_IDENTITY_PROVIDER_ID:
         required: true
@@ -16,7 +17,7 @@ permissions: {}
 
 env:
   UV_LOCKED: 1
-  REVIEW_ARTIFACT_NAME: ${{ inputs.artifact-name }}
+  REVIEW_ARTIFACT_NAME: &artifact-name ${{ inputs.publish-artifact && 'Astral code quality review' || '' }}
 
 jobs:
   review:
@@ -39,7 +40,7 @@ jobs:
       pull-requests: read
     uses: $/.github/workflows/codex-pull-request-code-quality-review.yml
     with:
-      artifact-name: ${{ inputs.artifact-name }}
+      artifact-name: *artifact-name
     secrets:
       OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
       OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
@@ -79,7 +80,7 @@ jobs:
     # A clean review replaces the previous artifact too.
     if: >-
       needs.prepare.outputs.result != '' &&
-      (inputs.artifact-name != '' || fromJSON(needs.prepare.outputs.result).comments[0] != null)
+      (inputs.publish-artifact || fromJSON(needs.prepare.outputs.result).comments[0] != null)
     runs-on: github-ubuntu-24.04-x86_64-4
     environment:
       name: automations

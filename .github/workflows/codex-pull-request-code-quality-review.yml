@@ -4,7 +4,7 @@ on:
     inputs:
       artifact-name:
         type: string
-        required: true
+        default: ""
     secrets:
       OPENAI_IDENTITY_PROVIDER_ID:
         required: true
