@@ -130,7 +130,7 @@ impl Preference {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PreferenceIndex {
     /// The preference should match to any index.
     Any,
@@ -257,26 +257,50 @@ impl Preferences {
         Self(map)
     }
 
-    /// Insert a preference after any entries for the same version.
-    pub(crate) fn insert(
+    /// Record the version selected by a completed fork for use by later forks.
+    ///
+    /// Only deduplicate pins from completed forks. A prerelease pinned in the
+    /// lockfile can be eligible even when the same version from another fork isn't.
+    pub(crate) fn insert_fork(
         &mut self,
         package_name: PackageName,
         index: Option<IndexUrl>,
-        markers: UniversalMarker,
-        pin: impl Into<Pin>,
-        source: PreferenceSource,
+        marker: UniversalMarker,
+        version: &Version,
     ) {
-        let entries = self.0.entry(package_name).or_default();
-        let pin = pin.into();
+        // Bound the search when many forks pick the same version with different
+        // markers. Missing an older duplicate just means we store another copy.
+        const LOOKBACK: usize = 32;
 
-        let end = entries.partition_point(|e| e.pin.version >= pin.version);
+        let entries = self.0.entry(package_name).or_default();
+        let index = PreferenceIndex::from(index);
+
+        // Insert after ties to preserve discovery order. Within each version, pins
+        // from completed forks follow all the initial preferences.
+        let end = entries.partition_point(|entry| entry.pin.version() >= version);
+        for entry in entries[..end].iter().rev().take(LOOKBACK) {
+            if entry.pin.version() != version || entry.source != PreferenceSource::Resolver {
+                break;
+            }
+
+            // Ranking only considers the PEP 508 marker, so conflicting extras can
+            // share a pin. Version equality ignores trailing zeros, but we still
+            // want to distinguish `1.0` from `1.0.0`.
+            if entry.marker.pep508() == marker.pep508()
+                && entry.index == index
+                && entry.pin.version.release().len() == version.release().len()
+            {
+                return;
+            }
+        }
+
         entries.insert(
             end,
             Entry {
-                marker: markers,
-                index: PreferenceIndex::from(index),
-                pin,
-                source,
+                marker,
+                index,
+                pin: version.clone().into(),
+                source: PreferenceSource::Resolver,
             },
         );
     }
