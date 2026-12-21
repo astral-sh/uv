@@ -16,6 +16,7 @@ permissions: {}
 
 env:
   UV_LOCKED: 1
+  REVIEW_ARTIFACT_NAME: ${{ inputs.publish-artifact && 'code-quality-review' || '' }}
 
 jobs:
   review:
@@ -52,62 +53,33 @@ jobs:
       contents: read
     outputs:
       result: ${{ steps.comments.outputs.result }}
-      artifact: ${{ steps.artifact.outputs.result }}
     steps:
       - name: "Checkout review helpers"
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: astral-sh/github-actions
-          ref: 67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+          ref: 5a5dd5f243170305d36926cf6c22292fe601f17f # astral-sh/github-actions#104
           sparse-checkout: pull-request-review
           persist-credentials: false
 
       - uses: $/.github/actions/setup-uv-toolchain
         with:
           enable-cache: auto
-          group: ${{ inputs.publish-artifact && 'jaq' || '' }}
 
       - name: "Prepare review findings"
         id: comments
         run: bash pull-request-review/scripts/prepare.sh
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          REVIEW_RESULT: ${{ needs.review.outputs.result }}
-
-      - name: "Format review artifact"
-        id: artifact
-        if: inputs.publish-artifact
-        env:
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           MERGE_BASE: ${{ needs.review.outputs.merge-base }}
-          REVIEW_RESULT: ${{ steps.comments.outputs.result }}
-        run: |
-          # shellcheck disable=SC2016 # Keep the jaq filter literal.
-          jaq --raw-output --arg repo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            --arg head "$HEAD_SHA" --arg base "${MERGE_BASE:?}" '
-            def location:
-              (if .side == "LEFT" then $base else $head end) as $revision
-              | (.path | split("/") | map(@uri) | join("/")) as $path
-              | (if .start_line then "L\(.start_line)-L\(.line)" else "L\(.line)" end) as $lines
-              | (if .side == "LEFT" then "_Before this change_\n\n" else "" end)
-                + "\($repo)/blob/\($revision)/\($path)#\($lines)";
-
-            {
-              commit_oid: $head,
-              body: (
-                if .comments == [] then "No actionable findings."
-                else .comments | map(location + "\n\n" + .body) | join("\n\n---\n\n")
-                end
-              )
-            } | "result=\(tojson)"
-          ' <<< "$REVIEW_RESULT" >> "$GITHUB_OUTPUT"
+          REVIEW_RESULT: ${{ needs.review.outputs.result }}
 
   report:
     needs: prepare
     # A clean review replaces the previous artifact too.
     if: >-
-      (inputs.publish-artifact && needs.prepare.outputs.artifact != '') ||
-      (!inputs.publish-artifact && needs.prepare.outputs.result != '' && fromJSON(needs.prepare.outputs.result).comments[0] != null)
+      needs.prepare.outputs.result != '' &&
+      (inputs.publish-artifact || fromJSON(needs.prepare.outputs.result).comments[0] != null)
     runs-on: github-ubuntu-24.04-x86_64-4
     environment:
       name: automations
@@ -118,11 +90,10 @@ jobs:
       id-token: write # for the credential broker
     steps:
       - name: "Checkout review helpers"
-        if: ${{ !inputs.publish-artifact }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: astral-sh/github-actions
-          ref: 67dc9ee1ddc113eccd8116e7b949fb6cdcd89889 # 2026.11.16.0
+          ref: 5a5dd5f243170305d36926cf6c22292fe601f17f # astral-sh/github-actions#104
           sparse-checkout: pull-request-review
           persist-credentials: false
 
@@ -137,30 +108,9 @@ jobs:
             pull_requests: write
 
       - name: "Publish review findings"
-        if: ${{ !inputs.publish-artifact }}
         run: bash pull-request-review/scripts/publish.sh
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PULL_REQUEST_NUMBER: ${{ github.event.pull_request.number }}
           REVIEW_RESULT: ${{ needs.prepare.outputs.result }}
-
-      - name: "Publish review artifact"
-        if: inputs.publish-artifact
-        env:
-          GH_TOKEN: ${{ steps.token.outputs.token }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PULL_REQUEST_NUMBER: ${{ github.event.pull_request.number }}
-          REVIEW_RESULT: ${{ needs.prepare.outputs.artifact }}
-        run: |
-          current_head="$(gh pr view "$PULL_REQUEST_NUMBER" --repo "$GITHUB_REPOSITORY" \
-            --json headRefOid --jq .headRefOid)"
-          if [[ "$current_head" != "$HEAD_SHA" ]]; then
-            echo "Skipping the review artifact because the pull request head changed."
-            exit 0
-          fi
-
-          gh api --method PUT \
-            -H "X-GitHub-Api-Version: 2026-03-10" \
-            "repos/$GITHUB_REPOSITORY/pulls/$PULL_REQUEST_NUMBER/artifacts/code-quality-review" \
-            --input - --silent <<< "$REVIEW_RESULT"
