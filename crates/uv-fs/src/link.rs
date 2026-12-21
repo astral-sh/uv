@@ -441,6 +441,14 @@ where
         let relative = path.strip_prefix(src).expect("walkdir starts with root");
         let target = dst.join(relative);
 
+        // Finish each top-level tree before touching the next entry. A failure in the
+        // tree should still prevent us from overwriting a later file in site-packages.
+        #[cfg(feature = "rayon")]
+        if parallel && entry.depth() == 1 {
+            state = link_subtrees(&mut pending, state, options)?;
+            split_directory = true;
+        }
+
         if !entry.file_type().is_dir() {
             state = link_file(path, &target, state, options)?;
             continue;
@@ -452,10 +460,6 @@ where
             continue;
         }
 
-        #[cfg(feature = "rayon")]
-        if entry.depth() == 1 {
-            split_directory = parallel;
-        }
         #[cfg(feature = "rayon")]
         if split_directory {
             if fs_err::create_dir(&target).is_ok() {
