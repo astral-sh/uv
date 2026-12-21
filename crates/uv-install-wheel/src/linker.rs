@@ -295,7 +295,9 @@ impl LinkPolicy for WheelLinkPolicy<'_> {
         } else if name
             .as_os_str()
             .eq_ignore_ascii_case(self.data_dir_name.as_os_str())
-            || name.extension().is_some_and(|ext| ext == "egg-info")
+            || name
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("egg-info"))
         {
             // A failed install can leave metadata or staged files that affect a retry.
             LinkOrder::Serial
