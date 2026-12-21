@@ -1,5 +1,4 @@
-//! Reuse an initial fork and all its descendants once solving them adds
-//! no preferences and leaves the graph's edge markers unchanged.
+//! Reuse a solution if neither the initial fork nor any of its descendants added a preference.
 
 use std::ops::Range;
 
@@ -65,15 +64,10 @@ impl ForkCache {
         None
     }
 
-    pub(super) fn finish_fork(&mut self, preferences_changed: bool, edges_changed: bool) {
-        // A new preference can affect any later solve, even if this fork never repeats.
-        // Edge coverage only grows, so new edges leave earlier solutions valid.
-        if preferences_changed {
-            self.solved.clear();
-        }
-
-        if preferences_changed || edges_changed {
-            self.recording = None;
-        }
+    /// A new preference can change the result of any fork, including the one
+    /// we're still recording.
+    pub(super) fn invalidate(&mut self) {
+        self.solved.clear();
+        self.recording = None;
     }
 }

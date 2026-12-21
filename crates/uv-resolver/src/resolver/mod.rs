@@ -563,12 +563,12 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
 
                             // Let later forks reuse these versions, giving pins from the lockfile
                             // precedence when the preferences would otherwise tie.
-                            let mut preferences_changed = false;
                             if share_preferences {
                                 let marker = resolution
                                     .env
                                     .try_universal_markers()
                                     .unwrap_or(UniversalMarker::TRUE);
+                                let mut preferences_changed = false;
                                 for (package, version) in &resolution.nodes {
                                     preferences_changed |= preferences.insert_fork(
                                         package.name.clone(),
@@ -576,6 +576,10 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                                         marker,
                                         version,
                                     );
+                                }
+
+                                if preferences_changed && let Some(cache) = &mut cache {
+                                    cache.invalidate();
                                 }
                             }
 
@@ -593,11 +597,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                                 );
                             }
                             resolution.trace_resolution();
-
-                            let edges_changed = resolutions.push(resolution)?;
-                            if let Some(cache) = &mut cache {
-                                cache.finish_fork(preferences_changed, edges_changed);
-                            }
+                            resolutions.push(resolution)?;
                             continue 'FORK;
                         };
                         trace!(

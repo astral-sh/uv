@@ -78,8 +78,7 @@ impl<'a> ResolutionGraphBuilder<'a> {
     }
 
     /// Consume a completed fork, retaining artifacts and metadata only for new nodes.
-    /// Return whether the fork added an edge or extended the environments it covers.
-    pub(crate) fn push(&mut self, resolution: Resolution<'_>) -> Result<bool, ResolveError> {
+    pub(crate) fn push(&mut self, resolution: Resolution<'_>) -> Result<(), ResolveError> {
         if self.fork_markers.is_empty() {
             self.graph.reserve_nodes(resolution.nodes.len());
             self.graph.reserve_edges(resolution.edges.len());
@@ -130,7 +129,6 @@ impl<'a> ResolutionGraphBuilder<'a> {
 
         // Add every edge to the graph, propagating the marker for the current fork, if
         // necessary. Only retain the duplicate-edge lookup while consuming this fork.
-        let mut changed = false;
         let mut seen = FxHashSet::default();
         for edge in resolution.edges {
             let from_index = edge
@@ -144,9 +142,9 @@ impl<'a> ResolutionGraphBuilder<'a> {
                 continue;
             }
 
-            changed |= add_edge(&mut self.graph, from_index, to_index, &edge, marker);
+            add_edge(&mut self.graph, from_index, to_index, &edge, marker);
         }
-        Ok(changed)
+        Ok(())
     }
 
     /// The forks are already merged. Preserve their order and multiplicity in the output.
@@ -266,7 +264,7 @@ fn add_edge(
     to_index: NodeIndex,
     edge: &ResolutionDependencyEdge,
     marker: UniversalMarker,
-) -> bool {
+) {
     let edge_marker = {
         let mut edge_marker = edge.universal_marker();
         edge_marker.and(marker);
@@ -279,12 +277,9 @@ fn add_edge(
     {
         // If either the existing marker or new marker is `true`, then the dependency is
         // included unconditionally, and so the combined marker is `true`.
-        let old = *weight;
         weight.or(edge_marker);
-        old != *weight
     } else {
         graph.update_edge(from_index, to_index, edge_marker);
-        true
     }
 }
 
