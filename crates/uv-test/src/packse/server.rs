@@ -33,8 +33,6 @@ use super::scenario::{
 use super::scenarios_dir;
 use super::wheel::{DEFAULT_WHEEL_TAG, WheelBuilder, generate_sdist, sha256_hex};
 
-const PACKSE_UPLOAD_TIME: &str = "2024-03-24T00:00:00Z";
-
 /// Information about a file listed by the Simple API.
 struct IndexFile {
     filename: String,
@@ -474,12 +472,7 @@ fn build_simple_api_response(
             }
             // `variants.json` is listed alongside distributions without these attributes.
             if let Some(distribution) = &file.distribution {
-                let artifact = &distribution.artifact;
-                if !artifact.omit_upload_time {
-                    let upload_time = artifact
-                        .upload_time
-                        .as_deref()
-                        .unwrap_or(PACKSE_UPLOAD_TIME);
+                if let Some(upload_time) = &distribution.artifact.upload_time {
                     file_obj["upload-time"] = json!(upload_time);
                 }
                 if let Some(requires_python) = &distribution.requires_python {
@@ -583,7 +576,7 @@ wheel = {}
 wheel = false
 
 [packages.d.versions."1.0.0"]
-wheel = { omit_upload_time = true }
+wheel = { upload_time = false }
 "#,
         )?;
 

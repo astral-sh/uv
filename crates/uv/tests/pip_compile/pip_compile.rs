@@ -3536,7 +3536,7 @@ fn compile_exclude_newer_mixed_upload_times() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.probe.versions."1"]
-        wheel = { omit_upload_time = true }
+        wheel = { upload_time = false }
         sdist = { upload_time = "2024-01-02T00:00:00Z" }
 
         [packages.probe.versions."2"]
@@ -3598,7 +3598,7 @@ fn compile_exclude_newer_undated_release() -> Result<()> {
 
         [packages.probe.versions."1.5"]
         sdist = false
-        wheel = { omit_upload_time = true }
+        wheel = { upload_time = false }
 
         [packages.probe.versions."2"]
 
