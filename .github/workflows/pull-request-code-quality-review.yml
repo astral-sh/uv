@@ -1,9 +1,9 @@
 on:
   workflow_call:
     inputs:
-      publish-artifact:
-        type: boolean
-        default: false
+      artifact-name:
+        type: string
+        default: ""
     secrets:
       OPENAI_IDENTITY_PROVIDER_ID:
         required: true
@@ -16,7 +16,7 @@ permissions: {}
 
 env:
   UV_LOCKED: 1
-  REVIEW_ARTIFACT_NAME: ${{ inputs.publish-artifact && 'code-quality-review' || '' }}
+  REVIEW_ARTIFACT_NAME: ${{ inputs.artifact-name }}
 
 jobs:
   review:
@@ -39,7 +39,7 @@ jobs:
       pull-requests: read
     uses: $/.github/workflows/codex-pull-request-code-quality-review.yml
     with:
-      publish-artifact: ${{ inputs.publish-artifact }}
+      artifact-name: ${{ inputs.artifact-name }}
     secrets:
       OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
       OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
@@ -58,7 +58,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: astral-sh/github-actions
-          ref: 5a5dd5f243170305d36926cf6c22292fe601f17f # astral-sh/github-actions#104
+          ref: 195c933b1b8c5402f6fe7760fd3bafb0616111b3 # astral-sh/github-actions#104
           sparse-checkout: pull-request-review
           persist-credentials: false
 
@@ -79,7 +79,7 @@ jobs:
     # A clean review replaces the previous artifact too.
     if: >-
       needs.prepare.outputs.result != '' &&
-      (inputs.publish-artifact || fromJSON(needs.prepare.outputs.result).comments[0] != null)
+      (inputs.artifact-name != '' || fromJSON(needs.prepare.outputs.result).comments[0] != null)
     runs-on: github-ubuntu-24.04-x86_64-4
     environment:
       name: automations
@@ -93,7 +93,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: astral-sh/github-actions
-          ref: 5a5dd5f243170305d36926cf6c22292fe601f17f # astral-sh/github-actions#104
+          ref: 195c933b1b8c5402f6fe7760fd3bafb0616111b3 # astral-sh/github-actions#104
           sparse-checkout: pull-request-review
           persist-credentials: false
 
