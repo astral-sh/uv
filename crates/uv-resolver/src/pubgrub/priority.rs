@@ -1,4 +1,5 @@
 use std::cmp::Reverse;
+use std::mem::{Discriminant, discriminant};
 
 use hashbrown::hash_map::{EntryRef, OccupiedEntry};
 use pubgrub::DependencyProvider;
@@ -32,6 +33,30 @@ pub(crate) struct PubGrubPriorities {
 }
 
 impl PubGrubPriorities {
+    /// Preserve comparisons now and after later priority increases. On a
+    /// trail without conflicts, the first insert for a package assigns
+    /// both its name's rank and its tiebreaker. Further inserts can only
+    /// raise the priority class. Thus, for the selected names, their rank
+    /// order is exactly their order of first occurrence in this sequence.
+    pub(crate) fn relative_order(
+        &self,
+        include: impl Fn(&PackageName) -> bool,
+    ) -> Vec<(PubGrubPackage, Discriminant<PubGrubPriority>)> {
+        let mut entries = self
+            .virtual_package_tiebreaker
+            .iter()
+            .filter_map(|(p, &rank)| {
+                let name = p.name_no_root().filter(|n| include(n))?;
+                Some((
+                    rank,
+                    (p.clone(), discriminant(&self.package_priority[name])),
+                ))
+            })
+            .collect::<Vec<_>>();
+        entries.sort_unstable_by_key(|(rank, _)| *rank);
+        entries.into_iter().map(|(_, entry)| entry).collect()
+    }
+
     /// Add a [`PubGrubPackage`] to the priority map.
     pub(crate) fn insert(
         &mut self,

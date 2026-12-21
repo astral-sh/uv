@@ -12073,3 +12073,181 @@ fn conflicting_extras_with_environment_dependent_dependency() -> Result<()> {
 
     Ok(())
 }
+
+const BRUSH: &str = indoc! {r#"
+    [packages.brush.versions."1"]
+    requires = [
+        "pigment==1; sys_platform != 'win32'",
+        "pigment==3; sys_platform == 'win32'",
+    ]
+    [packages.brush.versions."2"]
+    requires = ["pigment==2"]
+    [packages.brush.versions."3"]
+    requires = ["pigment==3"]
+"#};
+
+const PIGMENT: &str = indoc! {r#"
+    [packages.pigment.versions."1"]
+    [packages.pigment.versions."2"]
+    [packages.pigment.versions."3"]
+"#};
+
+const CHART: &str = indoc! {r#"
+    [project]
+    name = "chart"
+    version = "1"
+    requires-python = ">=3.12"
+
+    [project.optional-dependencies]
+    auto = ["brush"]
+    dark = ["brush==3"]
+    light = ["brush"]
+    matte = ["brush==2"]
+    pdf = ["brush==1"]
+    png = ["brush==1"]
+    screen = ["brush==1"]
+    svg = ["brush==1"]
+    tiff = ["brush==1"]
+    webp = ["brush==1"]
+
+    [tool.uv]
+    conflicts = [[
+        {extra = "auto"}, {extra = "dark"}, {extra = "light"}, {extra = "matte"},
+        {extra = "pdf"}, {extra = "png"}, {extra = "screen"},
+        {extra = "svg"}, {extra = "tiff"}, {extra = "webp"},
+    ]]
+"#};
+
+fn check_chart_indexes(lock: &str, brush: &PackseServer, pigment: &PackseServer) -> Result<()> {
+    let lock: toml::Value = toml::from_str(lock)?;
+    let packages = lock["package"]
+        .as_array()
+        .ok_or_else(|| anyhow!("Missing locked packages"))?;
+    for (name, server) in [("brush", brush), ("pigment", pigment)] {
+        let sources = packages
+            .iter()
+            .filter(|row| row["name"].as_str() == Some(name))
+            .map(|row| row["source"]["registry"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            sources,
+            [Some(server.index_url().as_str()); 3],
+            "locked {name} sources"
+        );
+    }
+    Ok(())
+}
+
+/// The light and auto extras have the same requirements. By the time
+/// we resolve auto, the dark extra has made brush 3 the preferred version.
+/// A solution from light must not carry the earlier preference over to auto.
+#[test]
+fn conflicting_extras_respect_preferences_from_previous_solutions() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let brush = PackseServer::from_inline_toml(&format!("{BRUSH}\n{PIGMENT}"))?;
+    context.temp_dir.child("pyproject.toml").write_str(CHART)?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--default-index").arg(brush.index_url()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 7 packages in [TIME]
+    ");
+    check_chart_indexes(&context.read("uv.lock"), &brush, &brush)?;
+
+    uv_snapshot!(context.filters(), context.sync()
+        .arg("--frozen")
+        .arg("--extra=light"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 2 packages in [TIME]
+    Installed 2 packages in [TIME]
+     + brush==2
+     + pigment==2
+    ");
+
+    uv_snapshot!(context.filters(), context.sync()
+        .arg("--frozen")
+        .arg("--extra=auto"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 2 packages in [TIME]
+    Uninstalled 2 packages in [TIME]
+    Installed 2 packages in [TIME]
+     - brush==2
+     + brush==3
+     - pigment==2
+     + pigment==3
+    ");
+
+    // Both pdf and png split again after choosing brush 1.
+    uv_snapshot!(context.filters(), context.sync()
+        .arg("--frozen")
+        .arg("--extra=pdf")
+        .arg("--python-platform=windows"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 1 package in [TIME]
+    Uninstalled 1 package in [TIME]
+    Installed 1 package in [TIME]
+     - brush==3
+     + brush==1
+    ");
+
+    uv_snapshot!(context.filters(), context.sync()
+        .arg("--frozen")
+        .arg("--extra=png")
+        .arg("--python-platform=linux"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 1 package in [TIME]
+    Uninstalled 1 package in [TIME]
+    Installed 1 package in [TIME]
+     - pigment==3
+     + pigment==1
+    ");
+    Ok(())
+}
+
+/// These extras make the same selections. Each solution includes packages
+/// from both implicit indexes, so it cannot be saved with a single registry.
+#[test]
+fn conflicting_extras_can_select_from_different_implicit_indexes() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let brush = PackseServer::from_inline_toml(BRUSH)?;
+    let pigment = PackseServer::from_inline_toml(PIGMENT)?;
+    context.temp_dir.child("pyproject.toml").write_str(CHART)?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--default-index").arg(brush.index_url())
+        .arg("--index").arg(pigment.index_url()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 7 packages in [TIME]
+    ");
+    check_chart_indexes(&context.read("uv.lock"), &brush, &pigment)?;
+
+    uv_snapshot!(context.filters(), context.sync()
+        .arg("--frozen")
+        .arg("--extra=pdf")
+        .arg("--python-platform=windows"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 2 packages in [TIME]
+    Installed 2 packages in [TIME]
+     + brush==1
+     + pigment==3
+    ");
+
+    uv_snapshot!(context.filters(), context.sync()
+        .arg("--frozen")
+        .arg("--extra=png")
+        .arg("--python-platform=linux"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Prepared 1 package in [TIME]
+    Uninstalled 1 package in [TIME]
+    Installed 1 package in [TIME]
+     - pigment==3
+     + pigment==1
+    ");
+    Ok(())
+}

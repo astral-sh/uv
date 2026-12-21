@@ -15,6 +15,8 @@ use crate::ResolverEnvironment;
 use crate::pubgrub::Range;
 use crate::universal_marker::UniversalMarker;
 
+pub(crate) mod observed;
+
 #[derive(thiserror::Error, Debug)]
 pub enum PreferenceError {
     #[error(transparent)]
@@ -130,7 +132,7 @@ impl Preference {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PreferenceIndex {
     /// The preference should match to any index.
     Any,
@@ -177,7 +179,7 @@ pub(crate) enum PreferenceSource {
 }
 
 #[derive(Debug, Clone)]
-struct Entry {
+pub(crate) struct Entry {
     marker: UniversalMarker,
     index: PreferenceIndex,
     pin: Pin,
@@ -257,7 +259,7 @@ impl Preferences {
         Self(map)
     }
 
-    /// Insert a preference after any entries for the same version.
+    /// Insert a preference after any entries for the same version and return the new entry.
     pub(crate) fn insert(
         &mut self,
         package_name: PackageName,
@@ -265,7 +267,7 @@ impl Preferences {
         markers: UniversalMarker,
         pin: impl Into<Pin>,
         source: PreferenceSource,
-    ) {
+    ) -> &Entry {
         let entries = self.0.entry(package_name).or_default();
         let pin = pin.into();
 
@@ -279,6 +281,7 @@ impl Preferences {
                 source,
             },
         );
+        &entries[end]
     }
 
     /// Returns an iterator over the preferences.

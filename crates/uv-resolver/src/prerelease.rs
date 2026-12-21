@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::iter;
 
 use rustc_hash::FxHashMap;
 use uv_configuration::{Prerelease, PrereleaseMode, specifier_opts_into_prereleases};
@@ -34,6 +35,17 @@ enum PrereleasePolicy {
 }
 
 impl PrereleaseStrategy {
+    pub(crate) fn fork_independent(&self) -> bool {
+        iter::once(&self.default)
+            .chain(self.package.values())
+            .all(|policy| match policy {
+                PrereleasePolicy::Explicit(_) => false,
+                PrereleasePolicy::Allow
+                | PrereleasePolicy::Disallow
+                | PrereleasePolicy::IfNecessary => true,
+            })
+    }
+
     #[allow(deprecated)]
     pub(crate) fn from_prerelease(
         prerelease: &Prerelease,

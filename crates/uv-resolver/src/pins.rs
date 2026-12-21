@@ -2,7 +2,8 @@ use std::collections::hash_map::Entry;
 
 use rustc_hash::FxHashMap;
 
-use uv_distribution_types::{DistributionId, Identifier, IndexUrl, ResolvedDist};
+use std::sync::Arc;
+use uv_distribution_types::{Dist, DistributionId, Identifier, IndexUrl, ResolvedDist};
 use uv_normalize::PackageName;
 use uv_pep440::Version;
 
@@ -36,6 +37,10 @@ enum PinMetadata<'index> {
 pub(crate) struct FilePins<'index>(FxHashMap<(PackageName, Version), FilePin<'index>>);
 
 impl<'index> FilePins<'index> {
+    pub(crate) fn names(&self) -> impl Iterator<Item = &PackageName> {
+        self.0.keys().map(|(name, _)| name)
+    }
+
     /// Pin a registry candidate, registering its metadata at most once in this fork.
     ///
     /// Within a fork, each `(name, version)` selects the same artifact. Proxy packages may pin it
@@ -153,5 +158,44 @@ impl<'index> FilePins<'index> {
             )),
             FilePin::Url(_) => None,
         }
+    }
+}
+
+/// All file selections visible to a solve resumed after a backjump.
+/// Require registry pins whose metadata tasks are identified by distribution
+/// ID in the solve's shared registry. Decline if the task isn't registered.
+#[derive(PartialEq, Eq)]
+pub(crate) struct EarlierPins(FxHashMap<(PackageName, Version), EarlierFile>);
+#[derive(PartialEq, Eq)]
+struct EarlierFile {
+    artifact: Arc<Dist>,
+    version: Option<Version>,
+    metadata: DistributionId,
+}
+impl FilePins<'_> {
+    pub(crate) fn earlier(&self, external: impl Fn(&PackageName) -> bool) -> Option<EarlierPins> {
+        self.0
+            .iter()
+            .filter(|((name, _), _)| external(name))
+            .map(|(id, pin)| {
+                let FilePin::Registry {
+                    dist: ResolvedDist::Installable { dist, version },
+                    metadata: PinMetadata::Registered(metadata),
+                    variants_json: None,
+                } = pin
+                else {
+                    return None;
+                };
+                Some((
+                    id.clone(),
+                    EarlierFile {
+                        artifact: dist.clone(),
+                        version: version.clone(),
+                        metadata: metadata.id().clone(),
+                    },
+                ))
+            })
+            .collect::<Option<_>>()
+            .map(EarlierPins)
     }
 }
