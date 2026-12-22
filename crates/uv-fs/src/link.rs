@@ -138,6 +138,27 @@ pub enum LinkOrder {
     Last,
 }
 
+/// Which top-level entries to link in a pass over the source directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkPhase {
+    /// Link all entries in policy order.
+    All,
+    /// Link only the ordinary entries.
+    Ordinary,
+    /// Link only the deferred entries, followed by the last entries.
+    Deferred,
+}
+
+impl LinkPhase {
+    /// Whether an entry with this order is linked in this phase.
+    pub fn includes(self, order: LinkOrder) -> bool {
+        match order {
+            LinkOrder::Serial | LinkOrder::Parallel => self != Self::Deferred,
+            LinkOrder::Deferred | LinkOrder::Last => self != Self::Ordinary,
+        }
+    }
+}
+
 /// How to link an individual file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkAction {
@@ -173,6 +194,7 @@ pub struct LinkOptions<'a> {
     /// The linking strategy to use.
     mode: LinkMode,
     policy: &'a dyn LinkPolicy,
+    phase: LinkPhase,
     /// Optional locks for synchronized copying during concurrent operations.
     copy_locks: Option<&'a CopyLocks>,
     /// What to do when the destination directory already exists.
@@ -185,6 +207,7 @@ impl<'a> LinkOptions<'a> {
         Self {
             mode,
             policy: &DefaultLinkPolicy,
+            phase: LinkPhase::All,
             copy_locks: None,
             on_existing_directory: OnExistingDirectory::default(),
         }
@@ -194,6 +217,12 @@ impl<'a> LinkOptions<'a> {
     #[must_use]
     pub fn with_policy(self, policy: &'a dyn LinkPolicy) -> Self {
         Self { policy, ..self }
+    }
+
+    /// Limit the walk to one phase so the caller can prepare files before linking deferred entries.
+    #[must_use]
+    pub fn with_phase(self, phase: LinkPhase) -> Self {
+        Self { phase, ..self }
     }
 
     /// Set the locks for synchronized copying.
@@ -422,6 +451,12 @@ fn link_entries(
 
         if root && entry.depth() == 1 {
             let order = options.policy.order(relative, entry.file_type());
+            if !options.phase.includes(order) {
+                if entry.file_type().is_dir() {
+                    entries.skip_current_dir();
+                }
+                continue;
+            }
             #[cfg(feature = "rayon")]
             {
                 split_directory = parallel && order == LinkOrder::Parallel;
@@ -780,6 +815,11 @@ fn try_clone_dir_recursive(
     options: &LinkOptions<'_>,
     kind: WalkKind,
 ) -> Result<(), LinkError> {
+    // Cloning the entire root would include entries from the other phase.
+    if kind == WalkKind::Root && options.phase != LinkPhase::All {
+        fs_err::create_dir_all(dst)?;
+        return clone_dir_merge(src, dst, options, kind);
+    }
     match reflink_copy::reflink(src, dst) {
         Ok(()) => {
             if kind == WalkKind::Root {
@@ -823,7 +863,11 @@ fn clone_dir_merge(
 
         let file_type = entry.file_type()?;
         if kind == WalkKind::Root {
-            match options.policy.order(Path::new(&name), file_type) {
+            let order = options.policy.order(Path::new(&name), file_type);
+            if !options.phase.includes(order) {
+                continue;
+            }
+            match order {
                 LinkOrder::Deferred => {
                     deferred.push((src_path, dst_path, file_type));
                     continue;

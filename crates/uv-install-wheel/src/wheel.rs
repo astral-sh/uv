@@ -238,6 +238,7 @@ impl DistInfoName {
 pub(crate) struct ValidatedWheel<'wheel> {
     path: &'wheel Path,
     dist_info_name: &'wheel DistInfoName,
+    has_library_data: bool,
 }
 
 impl<'wheel> ValidatedWheel<'wheel> {
@@ -247,6 +248,13 @@ impl<'wheel> ValidatedWheel<'wheel> {
         dist_info_name: &'wheel DistInfoName,
     ) -> Result<Self, Error> {
         let data_dir = wheel.join(dist_info_name.data_dir_name());
+        if !data_dir.is_dir() {
+            return Ok(Self {
+                path: wheel,
+                dist_info_name,
+                has_library_data: false,
+            });
+        }
         for (source, destination) in [
             (data_dir.join("scripts"), &layout.scheme.scripts),
             (data_dir.join("data"), &layout.scheme.data),
@@ -272,6 +280,8 @@ impl<'wheel> ValidatedWheel<'wheel> {
         Ok(Self {
             path: wheel,
             dist_info_name,
+            has_library_data: data_dir.join("purelib").try_exists()?
+                || data_dir.join("platlib").try_exists()?,
         })
     }
 
@@ -281,6 +291,10 @@ impl<'wheel> ValidatedWheel<'wheel> {
 
     pub(crate) fn dist_info_name(&self) -> &DistInfoName {
         self.dist_info_name
+    }
+
+    pub(crate) fn has_library_data(&self) -> bool {
+        self.has_library_data
     }
 }
 

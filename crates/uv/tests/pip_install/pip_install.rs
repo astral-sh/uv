@@ -17236,6 +17236,80 @@ fn reserved_script_name() -> Result<()> {
     Ok(())
 }
 
+/// A startup hook must be able to import modules from both wheel library directories
+/// even if installing the wheel's metadata fails.
+#[cfg(unix)]
+#[test]
+fn wheel_data_before_startup_hooks() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let (filename, wheel) = WheelBuilder::new(&"foo".parse()?, &"0.1.0".parse()?)
+        .files(&[
+            ("foo.pth", "import foo_pure, foo_plat\n"),
+            ("foo-0.1.0.data/purelib/foo_pure.py", "print('purelib')\n"),
+            ("foo-0.1.0.data/platlib/foo_plat.py", "print('platlib')\n"),
+        ])
+        .build();
+    let path = context.temp_dir.join(filename);
+    fs::write(&path, wheel)?;
+
+    // A regular file blocks creation of the metadata directory after the hook is linked.
+    fs::write(context.site_packages().join("foo-0.1.0.dist-info"), "")?;
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--link-mode")
+        .arg("copy")
+        .arg(&path), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    error: Failed to install: foo-0.1.0-py3-none-any.whl (foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl))
+      cause: Failed to create directory `[SITE_PACKAGES]/foo-0.1.0.dist-info/`
+      cause: failed to create directory `[SITE_PACKAGES]/foo-0.1.0.dist-info/`: File exists (os error 17)
+    ");
+
+    uv_snapshot!(context.python_command().arg("-c").arg("pass"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    purelib
+    platlib
+    ");
+
+    Ok(())
+}
+
+/// If a library cannot be relocated, Python must not run the wheel's startup hooks.
+#[cfg(unix)]
+#[test]
+fn wheel_data_relocation_failure() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let (filename, wheel) = WheelBuilder::new(&"foo".parse()?, &"0.1.0".parse()?)
+        .files(&[
+            ("foo.pth", "import foo_plat\n"),
+            ("sitecustomize.py", "import foo_plat\n"),
+            ("foo-0.1.0.data/platlib/foo_plat/__init__.py", ""),
+        ])
+        .build();
+    let path = context.temp_dir.join(filename);
+    fs::write(&path, wheel)?;
+
+    // The file blocks the package's final destination but allows staging in .data.
+    fs::write(context.site_packages().join("foo_plat"), "")?;
+    uv_snapshot!(context.filters(), context.pip_install().arg(&path), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    error: Failed to install: foo-0.1.0-py3-none-any.whl (foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl))
+      cause: failed to create directory `[SITE_PACKAGES]/foo_plat`: File exists (os error 17)
+    ");
+
+    assert!(!context.site_packages().join("foo.pth").exists());
+    assert!(!context.site_packages().join("sitecustomize.py").exists());
+    assert!(!context.site_packages().join("foo-0.1.0.dist-info").exists());
+
+    Ok(())
+}
+
 /// Wheel data can follow a symlink that remains within the scheme root.
 #[cfg(unix)]
 #[test]

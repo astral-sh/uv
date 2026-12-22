@@ -14,8 +14,8 @@ use tracing::{debug, instrument};
 use uv_distribution_filename::WheelFilename;
 use uv_fs::Simplified;
 use uv_fs::link::{
-    CopyLocks, LinkAction, LinkOptions, LinkOrder, LinkPolicy, OnExistingDirectory, link_dir,
-    try_hardlink_atomic,
+    CopyLocks, LinkAction, LinkOptions, LinkOrder, LinkPhase, LinkPolicy, OnExistingDirectory,
+    link_dir, try_hardlink_atomic,
 };
 use uv_preview::{Preview, PreviewFeature};
 use uv_warnings::warn_user;
@@ -281,12 +281,12 @@ struct WheelLinkPolicy<'a> {
     data_dir_name: PathBuf,
 }
 
-impl LinkPolicy for WheelLinkPolicy<'_> {
-    fn order(&self, name: &Path, file_type: FileType) -> LinkOrder {
+impl WheelLinkPolicy<'_> {
+    fn link_order(&self, name: &Path, is_dir: bool) -> LinkOrder {
         // Startup hooks can import modules from paths added by .pth files, so defer them together.
         let is_customization =
             |module: &OsStr| module == "sitecustomize" || module == "usercustomize";
-        let is_startup_hook = if file_type.is_dir() {
+        let is_startup_hook = if is_dir {
             is_customization(name.as_os_str())
         } else {
             match name.extension().and_then(OsStr::to_str) {
@@ -298,7 +298,7 @@ impl LinkPolicy for WheelLinkPolicy<'_> {
 
         if is_startup_hook {
             LinkOrder::Deferred
-        } else if !file_type.is_dir() {
+        } else if !is_dir {
             LinkOrder::Serial
         } else if name == self.dist_info_name {
             LinkOrder::Last
@@ -315,6 +315,12 @@ impl LinkPolicy for WheelLinkPolicy<'_> {
             LinkOrder::Parallel
         }
     }
+}
+
+impl LinkPolicy for WheelLinkPolicy<'_> {
+    fn order(&self, name: &Path, file_type: FileType) -> LinkOrder {
+        self.link_order(name, file_type.is_dir())
+    }
 
     fn action(&self, path: &Path) -> LinkAction {
         // We rewrite RECORD during installation, so it must be independent of the cache.
@@ -326,7 +332,7 @@ impl LinkPolicy for WheelLinkPolicy<'_> {
     }
 }
 
-/// Extract a wheel by linking all of its files into site packages.
+/// Link the selected top-level entries of a wheel into site-packages.
 #[instrument(skip_all)]
 pub(crate) fn link_wheel_files(
     link_mode: Option<LinkMode>,
@@ -334,6 +340,7 @@ pub(crate) fn link_wheel_files(
     wheel: &ValidatedWheel<'_>,
     state: &InstallState,
     filename: &WheelFilename,
+    phase: LinkPhase,
 ) -> Result<(), Error> {
     let policy = WheelLinkPolicy {
         dist_info_name: wheel.dist_info_name().as_path(),
@@ -341,10 +348,13 @@ pub(crate) fn link_wheel_files(
     };
     let wheel = wheel.as_path();
     let site_packages = site_packages.as_ref();
-    state.register_installed_paths(wheel, filename)?;
+    if phase != LinkPhase::Deferred {
+        state.register_installed_paths(wheel, filename)?;
+    }
 
     let options = LinkOptions::new(link_mode.unwrap_or_default())
         .with_policy(&policy)
+        .with_phase(phase)
         .with_copy_locks(state.copy_locks())
         .with_on_existing_directory(OnExistingDirectory::Merge);
     let used_link_mode = link_dir(wheel, site_packages, &options)?;
@@ -356,7 +366,7 @@ pub(crate) fn link_wheel_files(
             && link_mode.is_none()
             && let Some(metadata) = state.archive_file_metadata(wheel)
         {
-            hardlink_binary_files(wheel, site_packages, &metadata);
+            hardlink_binary_files(wheel, site_packages, &metadata, &policy, phase);
         }
 
         // The directory mtime is not updated when cloning and the mtime is
@@ -372,8 +382,24 @@ pub(crate) fn link_wheel_files(
 }
 
 /// Share executable and native-library inodes while leaving ordinary files cloned.
-fn hardlink_binary_files(wheel: &Path, site_packages: &Path, metadata: &ArchiveFileMetadata) {
+fn hardlink_binary_files(
+    wheel: &Path,
+    site_packages: &Path,
+    metadata: &ArchiveFileMetadata,
+    policy: &WheelLinkPolicy<'_>,
+    phase: LinkPhase,
+) {
     for relative in metadata.binary_paths() {
+        // An executable startup hook must not be hardlinked before its dependencies.
+        if phase != LinkPhase::All {
+            let mut components = relative.iter();
+            let Some(name) = components.next() else {
+                continue;
+            };
+            if !phase.includes(policy.link_order(Path::new(name), components.next().is_some())) {
+                continue;
+            }
+        }
         let source = wheel.join(relative);
         match try_hardlink_atomic(&source, &site_packages.join(relative)) {
             Ok(true) => {}

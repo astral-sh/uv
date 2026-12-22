@@ -8,6 +8,7 @@ use fs_err::File;
 use tracing::{instrument, trace};
 
 use uv_distribution_filename::WheelFilename;
+use uv_fs::link::LinkPhase;
 use uv_pep440::Version;
 use uv_pypi_types::{DirectUrl, Metadata10};
 
@@ -108,9 +109,24 @@ pub fn install_wheel<Cache: serde::Serialize, Build: serde::Serialize>(
         layout.python_version.1,
     )?;
 
+    // Startup hooks can import modules from .data/purelib or .data/platlib. Those modules
+    // are only importable once install_data has moved them into site-packages.
+    let link = |phase| {
+        link_wheel_files(
+            link_mode,
+            site_packages,
+            &validated_wheel,
+            state,
+            filename,
+            phase,
+        )
+    };
     trace!(?name, "Extracting wheel files");
-    link_wheel_files(link_mode, site_packages, &validated_wheel, state, filename)?;
-    trace!(?name, "Extracted wheel files");
+    if validated_wheel.has_library_data() {
+        link(LinkPhase::Ordinary)?;
+    } else {
+        link(LinkPhase::All)?;
+    }
 
     // Read the RECORD file.
     let mut record_file = File::open(dist_info_path.join("RECORD"))?;
@@ -151,6 +167,11 @@ pub fn install_wheel<Cache: serde::Serialize, Build: serde::Serialize>(
     } else {
         trace!(?name, "No data");
     }
+
+    if validated_wheel.has_library_data() {
+        link(LinkPhase::Deferred)?;
+    }
+    trace!(?name, "Extracted wheel files");
 
     match installer_metadata {
         InstallerMetadata::Disabled => {}
