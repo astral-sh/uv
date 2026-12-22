@@ -437,6 +437,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                 action: ForkAction::Initial,
             })
             .collect();
+        let mut registry = registry_fragment::Cache::new(self.as_ref(), forked_states.len());
         let mut resolutions = ResolutionGraphBuilder::new(
             self.project.as_ref(),
             &self.workspace_members,
@@ -446,14 +447,13 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             &self.git,
         );
 
-        let mut registry = registry_fragment::Cache::new(self.as_ref(), forked_states.len());
         'FORK: while let Some(fork) = forked_states.pop() {
-            let mut directories = SelectedDirectories::default();
             let mut phase = if registry.is_some() && fork.local_prefix {
                 registry_fragment::Phase::Local
             } else {
                 registry_fragment::Phase::Disabled
             };
+            let mut directories = SelectedDirectories::default();
             let mut state = self.materialize_fork(fork, incompatibility_arena, requests)?;
             if let Some(split) = state.env.end_user_fork_display() {
                 let requires_python = state.python_requirement.target();
