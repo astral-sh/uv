@@ -17309,7 +17309,61 @@ fn wheel_data_scheme_is_file() -> Result<()> {
     Ok(())
 }
 
-/// On a case-sensitive filesystem, `record` is a separate file listed in `RECORD`.
+/// A relocated directory cannot occupy the path of the generated `RECORD`.
+#[test]
+fn wheel_data_record_is_directory() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let (filename, wheel) = WheelBuilder::new(&"foo".parse()?, &"0.1.0".parse()?)
+        .files(&[(
+            "foo-0.1.0.data/purelib/foo-0.1.0.dist-info/RECORD/notes",
+            "",
+        )])
+        .build();
+    let path = context.temp_dir.join(filename);
+    fs::write(&path, wheel)?;
+
+    uv_snapshot!(context.filters(), context.pip_install().arg(&path), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    error: Failed to install: foo-0.1.0-py3-none-any.whl (foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl))
+      cause: The wheel is invalid: Expected a file at `foo-0.1.0.dist-info/RECORD`
+    ");
+
+    assert!(!context.site_packages().join("foo").exists());
+    assert!(!context.site_packages().join("foo-0.1.0.dist-info").exists());
+
+    Ok(())
+}
+
+/// Wheels normally omit signatures from `RECORD`. If the wheel lists them,
+/// uninstall must remove them along with the other metadata.
+#[test]
+fn wheel_data_recorded_signatures() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let (filename, wheel) = WheelBuilder::new(&"foo".parse()?, &"0.1.0".parse()?)
+        .files(&[
+            ("foo-0.1.0.data/purelib/helper.py", ""),
+            ("foo-0.1.0.dist-info/RECORD.jws", "jws"),
+            ("foo-0.1.0.dist-info/RECORD.p7s", "p7s"),
+        ])
+        .build();
+    let path = context.temp_dir.join(filename);
+    fs::write(&path, wheel)?;
+
+    context.pip_install().arg(&path).assert().success();
+    let dist_info = context.site_packages().join("foo-0.1.0.dist-info");
+    assert_eq!(context.read(dist_info.join("RECORD.jws")), "jws");
+    assert_eq!(context.read(dist_info.join("RECORD.p7s")), "p7s");
+    context.pip_uninstall().arg("foo").assert().success();
+    assert!(!dist_info.exists());
+
+    Ok(())
+}
+
+/// On a case-sensitive filesystem, `Record` is a distinct destination even
+/// when a symlink at that path points to `RECORD`.
 #[cfg(target_os = "linux")]
 #[test]
 fn wheel_data_lowercase_record() -> Result<()> {
@@ -17326,8 +17380,12 @@ fn wheel_data_lowercase_record() -> Result<()> {
     let path = context.temp_dir.join(filename);
     fs::write(&path, wheel)?;
 
-    context.pip_install().arg(&path).assert().success();
     let dist_info = context.site_packages().join("foo-0.1.0.dist-info");
+    fs::create_dir_all(&dist_info)?;
+    symlink("RECORD", dist_info.join("Record"))?;
+
+    context.pip_install().arg(&path).assert().success();
+    assert!(!dist_info.join("Record").is_symlink());
     assert_eq!(context.read(dist_info.join("record")), "extra metadata");
     assert_eq!(context.read(dist_info.join("Record")), "relocated metadata");
     context.pip_uninstall().arg("foo").assert().success();
@@ -17442,14 +17500,15 @@ fn wheel_data_before_target_startup_hooks() -> Result<()> {
     Ok(())
 }
 
-/// A failed library install must leave startup hooks inactive and allow a rebuilt wheel
-/// of the same version to install with a different set of library files.
+/// A failed library install must leave startup hooks inactive. A rebuilt wheel of the
+/// same version can omit modules from the wheel root as well as the library directories.
 #[cfg(unix)]
 #[test]
 fn wheel_data_relocation_failure() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let (filename, wheel) = WheelBuilder::new(&"foo".parse()?, &"0.1.0".parse()?)
         .files(&[
+            ("foo/obsolete.py", ""),
             ("foo.pth", "import foo_plat\n"),
             ("sitecustomize.py", "import foo_plat\n"),
             ("foo-0.1.0.data/purelib/bar.pth", "import foo_plat\n"),
@@ -17467,9 +17526,10 @@ fn wheel_data_relocation_failure() -> Result<()> {
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
     error: Failed to install: foo-0.1.0-py3-none-any.whl (foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl))
-      cause: failed to create directory `[SITE_PACKAGES]/foo_plat`: File exists (os error 17)
+      cause: Expected a directory at `[SITE_PACKAGES]/foo_plat`
     ");
 
+    assert!(!context.site_packages().join("foo/obsolete.py").exists());
     assert!(!context.site_packages().join("foo.pth").exists());
     assert!(!context.site_packages().join("sitecustomize.py").exists());
     assert!(!context.site_packages().join("bar.pth").exists());
@@ -17491,8 +17551,42 @@ fn wheel_data_relocation_failure() -> Result<()> {
     ");
 
     assert!(context.site_packages().join("new.py").is_file());
+    assert!(!context.site_packages().join("foo/obsolete.py").exists());
     assert!(!context.site_packages().join("foo_plat").exists());
     assert!(!context.site_packages().join("bar.pth").exists());
+
+    Ok(())
+}
+
+/// A directory blocking a library file must be detected before any wheel
+/// files overwrite modules that are already in site-packages.
+#[test]
+fn wheel_data_obstructed_library_file() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let (filename, wheel) = WheelBuilder::new(&"foo".parse()?, &"0.1.0".parse()?)
+        .files(&[
+            ("existing.py", "new"),
+            ("foo-0.1.0.data/purelib/shared/module.py", ""),
+        ])
+        .build();
+    let path = context.temp_dir.join(filename);
+    fs::write(&path, wheel)?;
+
+    let site_packages = context.site_packages();
+    fs::write(site_packages.join("existing.py"), "original")?;
+    fs::create_dir_all(site_packages.join("shared/module.py"))?;
+    uv_snapshot!(context.filters(), context.pip_install().arg(&path), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    error: Failed to install: foo-0.1.0-py3-none-any.whl (foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl))
+      cause: Expected a file at `[SITE_PACKAGES]/shared/module.py`
+    ");
+
+    assert_eq!(context.read(site_packages.join("existing.py")), "original");
+    assert!(!site_packages.join("foo").exists());
+    assert!(site_packages.join("shared/module.py").is_dir());
 
     Ok(())
 }
@@ -17683,7 +17777,8 @@ fn wheel_data_uninstall_after_installer_failure() -> Result<()> {
 }
 
 /// Both .pth files and native customization modules can depend on paths added
-/// by a top-level .pth file.
+/// by a top-level .pth file. Even relocated metadata must wait for these hooks,
+/// since an empty .dist-info directory makes the package appear installed.
 #[cfg(unix)]
 #[test]
 fn wheel_data_hook_after_top_level_hook() -> Result<()> {
@@ -17693,6 +17788,7 @@ fn wheel_data_hook_after_top_level_hook() -> Result<()> {
             ("a.pth", "extras\n"),
             ("extras/foo_helper.py", ""),
             ("foo-0.1.0.data/purelib/b.pth", "import foo_helper\n"),
+            ("foo-0.1.0.data/purelib/foo-0.1.0.dist-info/extra.txt", ""),
             ("foo-0.1.0.data/platlib/sitecustomize.abi3.so", ""),
         ])
         .build();
@@ -19045,7 +19141,7 @@ fn wheel_data_module_conflicts() -> Result<()> {
     let foo = context.temp_dir.join(filename);
     fs::write(&foo, wheel)?;
     let (filename, wheel) = WheelBuilder::new(&"bar".parse()?, &"0.1.0".parse()?)
-        .files(&[("shared/public.py", "x = 100")])
+        .files(&[("bar-0.1.0.data/purelib/shared/public.py", "x = 100")])
         .build();
     let bar = context.temp_dir.join(filename);
     fs::write(&bar, wheel)?;

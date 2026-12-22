@@ -123,6 +123,8 @@ pub enum FormatError {
     UnknownWheelDataType(OsString),
     #[error("The wheel is invalid: Expected a directory at `{}`", .0.display())]
     WheelDataNotDirectory(PathBuf),
+    #[error("The wheel is invalid: Expected a file at `{}`", .0.display())]
+    WheelRecordNotFile(PathBuf),
     #[error("The wheel is invalid: `entry_points.txt` is invalid: {0}")]
     InvalidEntryPoints(astral_ini::Error),
     #[error("The wheel is invalid: Invalid entry point name in [{section}]: {name:?}")]

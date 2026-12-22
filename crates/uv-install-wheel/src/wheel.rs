@@ -26,7 +26,7 @@ use uv_warnings::warn_user_once;
 
 use crate::linker::WheelLinker;
 use crate::record::{RecordEntry, read_record, write_record};
-use crate::requested::remove_requested_entries;
+use crate::requested::update_requested_entries;
 use crate::script::{EntryPoints, Script};
 use crate::{Error, FormatError, Layout};
 
@@ -644,16 +644,19 @@ pub(crate) fn write_installer_metadata<Cache: serde::Serialize, Build: serde::Se
     record: &mut Vec<RecordEntry>,
 ) -> Result<(), Error> {
     let dist_info_dir = dist_info_name.as_path();
-    // A marker can come from the wheel or an earlier installation into the same directory.
+    // Recovery writes RECORD even on failure. Keep any bundled marker's row
+    // until its replacement or removal succeeds.
     let relative = dist_info_dir.join("REQUESTED");
-    remove_requested_entries(record, site_packages, &relative);
+    let marker = site_packages.join(&relative);
     if requested {
-        write_file_recorded(site_packages, &relative, "", record)?;
-    } else if let Err(err) = fs::remove_file(site_packages.join(relative))
+        uv_fs::write_atomic_sync(marker, b"")?;
+    } else if let Err(err) = fs::remove_file(marker)
         && err.kind() != io::ErrorKind::NotFound
     {
         return Err(err.into());
     }
+    update_requested_entries(record, site_packages, &relative, requested);
+
     if let Some(direct_url) = direct_url {
         write_file_recorded(
             site_packages,
@@ -897,6 +900,7 @@ mod test {
     use anyhow::Result;
     use assert_fs::prelude::*;
     use indoc::{formatdoc, indoc};
+    use test_case::test_case;
 
     use super::{
         EntryPoints, Error, RecordEntry, Script, WheelFile, find_dist_info, find_script_encoding,
@@ -1192,6 +1196,30 @@ mod test {
         let script_path = get_script_executable(&dot_python_exe, false);
         assert_eq!(script_path, dot_python_exe.to_path_buf());
 
+        Ok(())
+    }
+
+    /// A directory at REQUESTED forces the marker operation to fail on any platform.
+    #[test_case(false; "remove")]
+    #[test_case(true; "replace")]
+    fn test_write_installer_metadata_failed_marker(requested: bool) -> Result<()> {
+        let dir = assert_fs::TempDir::new()?;
+        dir.child("foo-1.0.dist-info/REQUESTED").create_dir_all()?;
+        let contents = b"foo-1.0.dist-info/REQUESTED,,5\n";
+        let mut record = read_record(contents.as_slice())?;
+
+        let result = write_installer_metadata::<(), ()>(
+            dir.path(),
+            &find_dist_info(dir.path())?,
+            requested,
+            None,
+            None,
+            None,
+            None,
+            &mut record,
+        );
+        assert!(result.is_err());
+        assert!(record == read_record(contents.as_slice())?);
         Ok(())
     }
 

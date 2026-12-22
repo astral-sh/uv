@@ -1,6 +1,7 @@
 //! Plan the installation of wheel data from the unpacked archive. Only the
 //! source tree determines which files belong to the wheel.
 
+use std::io;
 use std::path::{Path, PathBuf};
 
 use fs_err as fs;
@@ -144,8 +145,8 @@ impl<'a> InstallPlan<'a> {
         destination: &Path,
         pending: &mut FxHashMap<PathBuf, RecordEntry>,
     ) -> Result<(), Error> {
-        let metadata = source == self.wheel.join(self.dist_info.as_path());
-        let library = if metadata {
+        let archive_metadata = source == self.wheel.join(self.dist_info.as_path());
+        let library = if archive_metadata {
             None
         } else {
             self.library_root(destination)
@@ -158,11 +159,12 @@ impl<'a> InstallPlan<'a> {
                 .push(Step::RegisterLibrary(source.to_path_buf()));
             self.libraries
                 .push(Step::Directory(destination.to_path_buf()));
-        } else if !metadata {
+        } else if !archive_metadata {
             self.remaining
                 .push(Step::Directory(destination.to_path_buf()));
         }
 
+        let mut metadata = archive_metadata;
         let mut hook = false;
         let mut entries = WalkDir::new(source)
             .min_depth(1)
@@ -176,7 +178,7 @@ impl<'a> InstallPlan<'a> {
                 .expect("walkdir starts with root");
             let target = destination.join(relative);
             let is_dir = entry.file_type().is_dir();
-            if !metadata
+            if !archive_metadata
                 && library.is_none()
                 && is_dir
                 && let Some(root) = self.library_root(&target)
@@ -189,18 +191,31 @@ impl<'a> InstallPlan<'a> {
             // The adjacent lowercase `record` may be a distinct metadata file.
             if target == manifest {
                 if is_dir {
-                    entries.skip_current_dir();
+                    return Err(FormatError::WheelRecordNotFile(
+                        self.dist_info.as_path().join("RECORD"),
+                    )
+                    .into());
                 }
                 continue;
             }
-            // Defer a customization package together with its children.
+            // Classify the entire subtree by its top-level destination. Even an
+            // empty .dist-info directory makes a package visible to installers.
             if entry.depth() == 1 {
+                metadata = archive_metadata
+                    || target
+                        .as_os_str()
+                        .eq_ignore_ascii_case(dist_info.as_os_str())
+                    || (is_dir && same_directory(&target, &dist_info));
                 hook = library.is_some() && is_startup_hook(relative, is_dir);
             }
             let step = if is_dir {
                 Step::Directory(target)
-            } else if metadata && matches!(relative.to_str(), Some("RECORD.jws" | "RECORD.p7s")) {
-                // Wheel signatures are deliberately omitted from RECORD.
+            } else if archive_metadata
+                && matches!(relative.to_str(), Some("RECORD.jws" | "RECORD.p7s"))
+                && !pending.contains_key(&self.dist_info.as_path().join(relative))
+            {
+                // Signatures can be omitted from RECORD. Keep explicit rows so
+                // uninstall owns the files when a wheel does list them.
                 Step::Signature {
                     source: entry.into_path(),
                     target,
@@ -209,7 +224,7 @@ impl<'a> InstallPlan<'a> {
                 validate_data_script_destination(&target, &self.layout.scheme.scripts)?;
                 // Compare possible aliases only once the generated RECORD exists.
                 // A directory symlink can give the manifest a different parent path.
-                let check_manifest = !metadata
+                let check_manifest = !archive_metadata
                     && entry.file_name().eq_ignore_ascii_case("RECORD")
                     && (target
                         .as_os_str()
@@ -320,6 +335,7 @@ impl<'a> InstallPlan<'a> {
         let Some(data_dir) = &self.data_dir else {
             return linker.link_root(self.site_packages, LinkPhase::All);
         };
+        check_library_destinations(&self.libraries)?;
         linker.link_root(self.site_packages, LinkPhase::Ordinary(data_dir))?;
         linker.install_steps(self.libraries.drain(..), record)?;
 
@@ -330,7 +346,7 @@ impl<'a> InstallPlan<'a> {
         let destination = self.site_packages.join(self.dist_info.as_path());
         fs::create_dir_all(&destination)?;
         if !fs::symlink_metadata(&destination)?.is_dir() {
-            return Err(Error::Io(std::io::Error::other(format!(
+            return Err(Error::Io(io::Error::other(format!(
                 "Expected a directory at `{}`",
                 destination.user_display()
             ))));
@@ -385,7 +401,10 @@ impl WheelLinker<'_> {
                 Step::CheckManifest {
                     ref file,
                     ref manifest,
-                } if file.target.is_file()
+                } if file
+                    .target
+                    .symlink_metadata()
+                    .is_ok_and(|metadata| metadata.is_file())
                     && is_same_file_allow_missing(&file.target, manifest) == Some(true) => {}
                 Step::Link(file) | Step::CheckManifest { file, .. } => {
                     self.link_file(&file.source, &file.target)?;
@@ -395,6 +414,52 @@ impl WheelLinker<'_> {
         }
         Ok(())
     }
+}
+
+/// An obstructed library path must fail before we publish modules at the
+/// wheel root. Until the hooks are installed there is no RECORD to uninstall them.
+fn check_library_destinations(steps: &[Step]) -> io::Result<()> {
+    let mut missing = None;
+    for step in steps {
+        let (path, directory) = match step {
+            Step::Directory(path) => (path, true),
+            Step::Link(file) => (&file.target, false),
+            Step::RegisterLibrary(_) | Step::Signature { .. } | Step::CheckManifest { .. } => {
+                continue;
+            }
+        };
+
+        // The plan is in traversal order. Once a directory is missing, none
+        // of its children can be obstructed by a previous install.
+        if missing.is_some_and(|parent: &Path| path.starts_with(parent)) {
+            continue;
+        }
+        missing = None;
+        let metadata = match path.symlink_metadata() {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if directory {
+                    missing = Some(path.as_path());
+                }
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        // Follow symlinks to directories, but replace symlinks at file destinations.
+        if directory && !(metadata.is_dir() || (metadata.is_symlink() && path.is_dir())) {
+            return Err(io::Error::other(format!(
+                "Expected a directory at `{}`",
+                path.user_display()
+            )));
+        }
+        if !directory && metadata.is_dir() {
+            return Err(io::Error::other(format!(
+                "Expected a file at `{}`",
+                path.user_display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Avoid opening non-directories such as named pipes to check their identity.

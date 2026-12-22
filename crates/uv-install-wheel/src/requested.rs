@@ -56,10 +56,7 @@ impl PreparedRequestedUpdate {
         let file = File::open(dist_info.join("RECORD"))?;
         let permissions = file.metadata()?.permissions();
         let mut record = record_entries(file).collect::<Result<Vec<_>, _>>()?;
-        remove_requested_entries(&mut record, site_packages, &relative);
-        if requested {
-            record.push(RecordEntry::from_bytes(&relative, b""));
-        }
+        update_requested_entries(&mut record, site_packages, &relative, requested);
 
         // Replace `RECORD` atomically, as it may be hardlinked.
         let file = uv_fs::tempfile_in_with_permissions(dist_info, Some(permissions.clone()))?;
@@ -102,11 +99,13 @@ impl PreparedRequestedUpdate {
     }
 }
 
-/// Remove all entries referring to this distribution's marker, including absolute paths.
-pub(crate) fn remove_requested_entries(
+/// Replace all entries for this distribution's marker, including absolute paths,
+/// with a single relative entry if the marker is present.
+pub(crate) fn update_requested_entries(
     record: &mut Vec<RecordEntry>,
     site_packages: &Path,
     relative: &Path,
+    requested: bool,
 ) {
     let marker = uv_fs::normalize_path(site_packages.join(relative));
     record.retain(|entry| {
@@ -122,6 +121,9 @@ pub(crate) fn remove_requested_entries(
         !path.ends_with(relative)
             || uv_fs::is_same_file_allow_missing(parent, dist_info) != Some(true)
     });
+    if requested {
+        record.push(RecordEntry::from_bytes(relative, b""));
+    }
 }
 
 #[cfg(test)]
