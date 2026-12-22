@@ -52,9 +52,14 @@ fn main() {
     let out_file = File::create(version_metadata_compressed)
         .expect("failed to open download-metadata.json.zst");
 
-    // Compress the embedded catalog to reduce the binary size.
+    // Favor fast catalog generation in development and a smaller binary in release builds.
+    let level = if env::var(EnvVars::PROFILE).as_deref() == Ok("debug") {
+        zstd::DEFAULT_COMPRESSION_LEVEL
+    } else {
+        19
+    };
     let mut encoder =
-        Encoder::new(out_file, 19).expect("Failed to create download metadata encoder");
+        Encoder::new(out_file, level).expect("Failed to create download metadata encoder");
     encoder
         .write_all(
             serde_json::to_string(&filtered_data)
