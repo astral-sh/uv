@@ -164,18 +164,23 @@ def baseline_run(branch: str, sha: str) -> dict | None:
     return None
 
 
-def reports(run_id: int) -> dict[str, dict] | None:
-    prefix = f"actions/runs/{run_id}"
+def reports(run: dict) -> dict[str, dict] | None:
+    prefix = f"actions/runs/{run['id']}"
     jobs = {}
-    for job in pages(f"{prefix}/jobs", "jobs"):
+    for job in pages(f"{prefix}/attempts/{run['run_attempt']}/jobs", "jobs"):
+        # When CI skips test.yml for a docs-only PR, GitHub lists only the caller.
+        if job["name"] == "test" and job["conclusion"] == "skipped":
+            return None
         if artifact_name := ARTIFACT_BY_JOB.get(job["name"]):
             jobs[artifact_name] = job
             if len(jobs) == len(ARTIFACT_BY_JOB):
                 break
 
-    # The CI plan skips the entire test workflow for documentation-only PRs.
+    if not REQUIRED <= jobs.keys():
+        return {}
     if all(job["conclusion"] == "skipped" for job in jobs.values()):
         return None
+
     results = {}
     for artifact in pages(f"{prefix}/artifacts", "artifacts"):
         name = artifact["name"]
@@ -262,8 +267,9 @@ def _single_line(name: str) -> str:
 def by_suite(tests: Inventory) -> defaultdict[str, list[str]]:
     suites = defaultdict(list)
     for suite, classname, name in sorted(tests):
-        key = f"{classname}::{name}" if classname else name
-        suites[suite].append(_single_line(key))
+        if classname and classname != suite:
+            name = f"{classname}::{name}"
+        suites[suite].append(_single_line(name))
     return suites
 
 
@@ -321,7 +327,7 @@ def revision_link(label: str, run: dict | None, sha: str) -> str:
 
 
 def prepare(run: dict, revision: dict) -> str | None:
-    current = reports(run["id"])
+    current = reports(run)
     if current is None:
         return None
 
@@ -340,7 +346,7 @@ def prepare(run: dict, revision: dict) -> str | None:
         reason = "No CI run was found for the tested base revision."
         return f"{TITLE}\n\nComparison unavailable. {reason}\n\n{links}"
 
-    before = reports(baseline["id"]) or {}
+    before = reports(baseline) or {}
     shared = current.keys() & before.keys()
     if not REQUIRED <= shared:
         reason = "One or more Linux or Windows reports are missing, expired, or from unsuccessful jobs."
