@@ -23,6 +23,7 @@ on:
 permissions: {}
 
 env:
+  UV_LOCKED: 1
   RUN_ID: ${{ inputs.run }}
   RUN_ATTEMPT: ${{ inputs.run_attempt }}
   HEAD_SHA: ${{ inputs.head_sha }}
@@ -47,11 +48,13 @@ jobs:
           sparse-checkout: scripts
           persist-credentials: false
 
+      - uses: $/.github/actions/setup-uv-toolchain
+
       - name: Compare test inventories
         id: report
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/publish_test_inventory.py prepare
+        run: uv run --python 3.12 --script scripts/publish_test_inventory.py prepare
 
   publish:
     name: Publish the PR artifact
@@ -78,6 +81,8 @@ jobs:
           sparse-checkout: scripts
           persist-credentials: false
 
+      - uses: $/.github/actions/setup-uv-toolchain
+
       - name: Get report publishing token
         id: token
         uses: astral-sh/github-actions/simple-token-service@999996b006ba2a3fc1a6de043b530ee2628f81f5 # 2026.12.20
@@ -94,4 +99,4 @@ jobs:
           PUBLISH_TOKEN: ${{ steps.token.outputs.token }}
           PULL_REQUEST: ${{ needs.prepare.outputs.pull-request }}
           REPORT: ${{ needs.prepare.outputs.report }}
-        run: python3 scripts/publish_test_inventory.py publish
+        run: uv run --python 3.12 --script scripts/publish_test_inventory.py publish
