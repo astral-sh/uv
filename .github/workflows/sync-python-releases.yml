@@ -9,6 +9,10 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: sync-python-releases
+  cancel-in-progress: false
+
 env:
   UV_LOCKED: 1
 
@@ -25,6 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: main
           persist-credentials: false
       - uses: $/.github/actions/setup-uv-toolchain
         with:
@@ -58,21 +63,49 @@ jobs:
             contents: write
             pull_requests: write
 
-      - name: "Create Pull Request"
-        uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # v8.1.1
-        with:
-          token: ${{ steps.token.outputs.token }}
-          commit-message: "Sync latest Python releases"
-          committer: "astral-automations-bot[bot] <305554984+astral-automations-bot[bot]@users.noreply.github.com>"
-          author: "astral-automations-bot[bot] <305554984+astral-automations-bot[bot]@users.noreply.github.com>"
-          add-paths: |
-            .python-versions
-            crates/uv-python-managed/download-metadata.json
-            crates/uv-dev/src/generate_sysconfig_mappings.rs
-            crates/uv-python-managed/src/sysconfig/generated_mappings.rs
+      - name: "Create or update pull request"
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+        run: |
+          branch=sync-python-releases
+          title="Sync latest Python releases"
+          bot_email="305554984+astral-automations-bot[bot]@users.noreply.github.com"
+          git add -- \
+            .python-versions \
+            crates/uv-python-managed/download-metadata.json \
+            crates/uv-dev/src/generate_sysconfig_mappings.rs \
+            crates/uv-python-managed/src/sysconfig/generated_mappings.rs \
             crates/uv-test/src/lib.rs
-          branch: "sync-python-releases"
-          title: "Sync latest Python releases"
-          body: "Automated update for Python releases."
-          base: "main"
-          draft: true
+
+          pull_request=""
+          previous=$(git ls-remote origin "refs/heads/$branch" | cut -f1)
+          if [ -n "$previous" ]; then
+            git fetch --depth=1 origin "$previous"
+            if [ "$(git log -1 --format=%ce "$previous")" != "$bot_email" ]; then
+              echo "::warning::Skipping the sync to avoid overwriting a non-bot commit on $branch."
+              exit 0
+            fi
+            pull_request=$(gh pr list --base main --head "$branch" \
+              --json number,isCrossRepository --jq '.[] | select(.isCrossRepository == false) | .number')
+          fi
+
+          if git diff --cached --quiet; then
+            if [ -n "$pull_request" ]; then
+              gh pr close "$pull_request"
+            fi
+            exit 0
+          fi
+
+          # Rebuild the sync commit on main only when the resulting tree changes.
+          if [ -z "$previous" ] || ! git diff --cached --quiet "$previous"; then
+            git -c user.name="astral-automations-bot[bot]" -c user.email="$bot_email" \
+              commit --message "$title"
+            git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push \
+              --force-with-lease="refs/heads/$branch:$previous" origin "HEAD:refs/heads/$branch"
+          fi
+
+          if [ -z "$pull_request" ]; then
+            gh pr create --draft --base main --head "$branch" \
+              --title "$title" --body "Automated update for Python releases."
+          fi
