@@ -69,8 +69,10 @@ jobs:
           GH_TOKEN: ${{ steps.token.outputs.token }}
         run: |
           branch=sync-python-releases
+          ref="refs/heads/$branch"
           title="Sync latest Python releases"
           bot_email="305554984+astral-automations-bot[bot]@users.noreply.github.com"
+
           git add -- \
             .python-versions \
             crates/uv-python-managed/download-metadata.json \
@@ -78,34 +80,29 @@ jobs:
             crates/uv-python-managed/src/sysconfig/generated_mappings.rs \
             crates/uv-test/src/lib.rs
 
-          pull_request=""
-          previous=$(git ls-remote origin "refs/heads/$branch" | cut -f1)
+          previous=$(git ls-remote origin "$ref" | cut -f1)
           if [ -n "$previous" ]; then
             git fetch --depth=1 origin "$previous"
             if [ "$(git log -1 --format=%ce "$previous")" != "$bot_email" ]; then
-              echo "::warning::Skipping the sync to avoid overwriting a non-bot commit on $branch."
+              echo "::warning::Leaving a non-bot commit on $branch untouched."
               exit 0
             fi
-            pull_request=$(gh pr list --base main --head "$branch" \
-              --json number,isCrossRepository --jq '.[] | select(.isCrossRepository == false) | .number')
           fi
 
+          pr=$(gh api "repos/{owner}/{repo}/pulls?base=main&head={owner}:$branch" --jq '.[0].number')
           if git diff --cached --quiet; then
-            if [ -n "$pull_request" ]; then
-              gh pr close "$pull_request"
-            fi
+            [ -z "$pr" ] || gh pr close "$pr"
             exit 0
           fi
 
-          # Rebuild the sync commit on main only when the resulting tree changes.
           if [ -z "$previous" ] || ! git diff --cached --quiet "$previous"; then
             git -c user.name="astral-automations-bot[bot]" -c user.email="$bot_email" \
               commit --message "$title"
-            git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push \
-              --force-with-lease="refs/heads/$branch:$previous" origin "HEAD:refs/heads/$branch"
+            gh auth setup-git
+            git push --force-with-lease="$ref:$previous" origin "HEAD:$ref"
           fi
 
-          if [ -z "$pull_request" ]; then
+          if [ -z "$pr" ]; then
             gh pr create --draft --base main --head "$branch" \
               --title "$title" --body "Automated update for Python releases."
           fi
