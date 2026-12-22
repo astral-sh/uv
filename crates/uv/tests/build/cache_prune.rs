@@ -342,6 +342,38 @@ fn prune_ci_empty_cache() -> Result<()> {
     Ok(())
 }
 
+/// `cache prune --ci` should remove extracted files even if an environment hardlinks them.
+#[test]
+fn prune_ci_hardlinked_file() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_filtered_sizes_and_units();
+
+    let cached = context
+        .cache_bucket(CacheBucket::Files)
+        .child("shard/payload");
+    cached.write_str("value = 42")?;
+    let installed = context.site_packages().join("example.py");
+    fs_err::hard_link(&cached, &installed)?;
+
+    uv_snapshot!(context.filters(), context.prune(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Pruning cache at: [CACHE_DIR]/
+    No unused entries found
+    ");
+    assert!(cached.is_file());
+
+    uv_snapshot!(context.filters(), context.prune().arg("--ci"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Pruning cache at: [CACHE_DIR]/
+    Removed 1 file ([SIZE])
+    ");
+    assert_path_missing(cached);
+    assert_eq!(context.read(installed), "value = 42");
+
+    Ok(())
+}
+
 /// `cache prune --ci` should remove all unzipped archives.
 #[test]
 fn prune_unzipped() -> Result<()> {

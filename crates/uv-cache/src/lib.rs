@@ -914,7 +914,13 @@ impl CacheCleanup {
         }
 
         summary += self.prune_archive_metadata()?;
-        summary += self.prune_archive_files()?;
+        if ci {
+            // Built wheels are stored separately as `.whl` files. Installed hardlinks remain
+            // valid when we remove the extracted files from the cache.
+            summary += self.remove_path(self.bucket(CacheBucket::Files))?;
+        } else {
+            summary += self.prune_archive_files()?;
+        }
 
         Ok(summary)
     }
