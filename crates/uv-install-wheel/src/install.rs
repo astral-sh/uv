@@ -136,8 +136,13 @@ pub fn install_wheel<Cache: serde::Serialize, Build: serde::Serialize>(
     if validated_wheel.has_library_data() {
         install_libraries(layout, site_packages, &data_dir, &mut record, || {
             link(LinkPhase::Deferred)
-        })?;
-        link(LinkPhase::Last)?;
+        })
+        .and_then(|()| link(LinkPhase::Last))
+        .inspect_err(|_| validated_wheel.remove_staged_data(&data_dir))?;
+
+        // The wheel's RECORD still points into .data. Uninstall needs the relocated
+        // paths even if creating a launcher or installing the remaining data fails.
+        write_record(site_packages, &dist_info_name, &mut record)?;
     }
     trace!(?name, "Extracted wheel files");
 
@@ -194,7 +199,7 @@ pub fn install_wheel<Cache: serde::Serialize, Build: serde::Serialize>(
     }
 
     trace!(?name, "Writing record");
-    write_record(site_packages, &dist_info_name, record)?;
+    write_record(site_packages, &dist_info_name, &mut record)?;
 
     Ok(())
 }

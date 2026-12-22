@@ -17283,7 +17283,8 @@ fn wheel_data_before_startup_hooks() -> Result<()> {
     Ok(())
 }
 
-/// If a library cannot be relocated, Python must not run the wheel's startup hooks.
+/// A failed relocation must leave startup hooks inactive and allow a rebuilt wheel
+/// of the same version to install with a different set of library files.
 #[cfg(unix)]
 #[test]
 fn wheel_data_relocation_failure() -> Result<()> {
@@ -17313,7 +17314,57 @@ fn wheel_data_relocation_failure() -> Result<()> {
     assert!(!context.site_packages().join("foo.pth").exists());
     assert!(!context.site_packages().join("sitecustomize.py").exists());
     assert!(!context.site_packages().join("bar.pth").exists());
+    assert!(!context.site_packages().join("foo-0.1.0.data").exists());
     assert!(!context.site_packages().join("foo-0.1.0.dist-info").exists());
+
+    fs::remove_file(context.site_packages().join("foo_plat"))?;
+    let (_, wheel) = WheelBuilder::new(&"foo".parse()?, &"0.1.0".parse()?)
+        .files(&[("foo-0.1.0.data/platlib/new.py", "")])
+        .build();
+    fs::write(&path, wheel)?;
+    uv_snapshot!(context.filters(), context.pip_install().arg("--reinstall").arg(&path), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl)
+    ");
+
+    assert!(context.site_packages().join("new.py").is_file());
+    assert!(!context.site_packages().join("foo_plat/__init__.py").exists());
+    assert!(!context.site_packages().join("bar.pth").exists());
+
+    Ok(())
+}
+
+/// Uninstall needs the relocated hook's path in RECORD even if writing a launcher fails.
+#[cfg(unix)]
+#[test]
+fn wheel_data_uninstall_after_launcher_failure() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let (filename, wheel) = WheelBuilder::new(&"foo".parse()?, &"0.1.0".parse()?)
+        .entry_points(&["foo".to_string()])
+        .files(&[("foo-0.1.0.data/purelib/foo.pth", "import foo\n")])
+        .build();
+    let path = context.temp_dir.join(filename);
+    fs::write(&path, wheel)?;
+
+    context.venv.child("bin/foo").create_dir_all()?;
+    uv_snapshot!(context.filters(), context.pip_install().arg(&path), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    error: Failed to install: foo-0.1.0-py3-none-any.whl (foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl))
+      cause: failed to rename file from [SITE_PACKAGES]/../../../bin/[TMP] to [SITE_PACKAGES]/../../../bin/foo: Is a directory (os error 21)
+    ");
+
+    let site_packages = context.site_packages();
+    assert!(site_packages.join("foo.pth").is_file());
+    context.pip_uninstall().arg("foo").assert().success();
+    assert!(!site_packages.join("foo").exists());
+    assert!(!site_packages.join("foo.pth").exists());
 
     Ok(())
 }
@@ -17333,6 +17384,10 @@ fn wheel_data_hook_after_top_level_hook() -> Result<()> {
     let path = context.temp_dir.join(filename);
     fs::write(&path, wheel)?;
 
+    // Cleanup must leave files that predate the merge into .data alone.
+    let data_dir = context.site_packages().join("foo-0.1.0.data");
+    fs::create_dir(&data_dir)?;
+    fs::write(data_dir.join("unrelated"), "keep")?;
     fs::create_dir(context.site_packages().join("a.pth"))?;
     uv_snapshot!(context.filters(), context.pip_install()
         .arg("--link-mode")
@@ -17349,6 +17404,8 @@ fn wheel_data_hook_after_top_level_hook() -> Result<()> {
 
     assert!(!context.site_packages().join("b.pth").exists());
     assert!(!context.site_packages().join("foo-0.1.0.dist-info").exists());
+    assert!(!data_dir.join("purelib").exists());
+    assert_eq!(context.read(data_dir.join("unrelated")), "keep");
 
     Ok(())
 }

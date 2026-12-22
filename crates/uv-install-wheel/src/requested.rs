@@ -63,7 +63,7 @@ impl PreparedRequestedUpdate {
 
         // Replace `RECORD` atomically, as it may be hardlinked.
         let file = uv_fs::tempfile_in_with_permissions(dist_info, Some(permissions.clone()))?;
-        write_record_entries(file.as_file(), record)?;
+        write_record_entries(file.as_file(), &mut record)?;
         file.as_file().set_permissions(permissions)?;
 
         Ok(Some(Self {

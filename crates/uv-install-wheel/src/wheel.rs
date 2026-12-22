@@ -297,6 +297,38 @@ impl<'wheel> ValidatedWheel<'wheel> {
     pub(crate) fn has_library_data(&self) -> bool {
         self.has_library_data
     }
+
+    /// Before .dist-info is installed, a retry cannot uninstall files left in .data.
+    /// Linking merges into existing directories, so remove only this wheel's files
+    /// and empty directories, without following symlinks in the destination.
+    pub(crate) fn remove_staged_data(&self, data_dir: &Path) {
+        let source = self.path.join(self.dist_info_name.data_dir_name());
+        for entry in WalkDir::new(data_dir)
+            .follow_root_links(false)
+            .contents_first(true)
+            .into_iter()
+            .flatten()
+        {
+            let path = entry.path();
+            let relative = path
+                .strip_prefix(data_dir)
+                .expect("walkdir starts with root");
+            let Ok(original) = fs::symlink_metadata(source.join(relative)) else {
+                continue;
+            };
+            if original.is_dir() != entry.file_type().is_dir() {
+                continue;
+            }
+            let result = if original.is_dir() {
+                fs::remove_dir(path)
+            } else {
+                fs::remove_file(path)
+            };
+            if let Err(err) = result {
+                debug!("Failed to remove staged path `{}`: {err}", path.display());
+            }
+        }
+    }
 }
 
 fn validate_data_script_destination(target: &Path, scripts: &Path) -> Result<(), FormatError> {
@@ -1167,7 +1199,7 @@ pub fn validate_and_heal_record<'a>(
             size: Some(size),
         });
     }
-    write_record(wheel_dir, &dist_info_name, record)?;
+    write_record(wheel_dir, &dist_info_name, &mut record)?;
     Ok(Some(record_path))
 }
 
@@ -1290,8 +1322,8 @@ mod test {
         let record = dist_info.child("RECORD");
         fs_err::hard_link(&cached, &record)?;
 
-        let entries = read_record(b"foo.py,,4\n".as_slice())?;
-        write_record(dir.path(), &find_dist_info(dir.path())?, entries)?;
+        let mut entries = read_record(b"foo.py,,4\n".as_slice())?;
+        write_record(dir.path(), &find_dist_info(dir.path())?, &mut entries)?;
 
         cached.assert("original");
         record.assert("foo.py,,4\n");

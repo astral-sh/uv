@@ -69,7 +69,7 @@ pub fn read_record(record: impl Read) -> Result<Vec<RecordEntry>, Error> {
 pub(crate) fn write_record(
     site_packages: &Path,
     dist_info_name: &DistInfoName,
-    record: Vec<RecordEntry>,
+    record: &mut [RecordEntry],
 ) -> Result<(), Error> {
     // A file relocated from `.data` can link the installed RECORD back to the wheel cache.
     // Write a new file in the same directory so we can replace the link atomically.
@@ -82,7 +82,7 @@ pub(crate) fn write_record(
 
 pub(crate) fn write_record_entries(
     file: impl Write,
-    mut record: Vec<RecordEntry>,
+    record: &mut [RecordEntry],
 ) -> Result<(), Error> {
     let mut record_writer = csv::WriterBuilder::new()
         .has_headers(false)
