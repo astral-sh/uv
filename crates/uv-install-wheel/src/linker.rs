@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs::FileType;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -275,11 +276,44 @@ impl InstallState {
 }
 
 /// Link order and mutable files for an unpacked wheel.
-struct WheelLinkPolicy;
+struct WheelLinkPolicy<'a> {
+    dist_info_name: &'a Path,
+    data_dir_name: PathBuf,
+}
 
-impl LinkPolicy for WheelLinkPolicy {
-    fn order(&self, _name: &Path, _file_type: FileType) -> LinkOrder {
-        LinkOrder::Parallel
+impl LinkPolicy for WheelLinkPolicy<'_> {
+    fn order(&self, name: &Path, file_type: FileType) -> LinkOrder {
+        // Startup hooks can import modules from paths added by .pth files, so defer them together.
+        let is_customization =
+            |module: &OsStr| module == "sitecustomize" || module == "usercustomize";
+        let is_startup_hook = if file_type.is_dir() {
+            is_customization(name.as_os_str())
+        } else {
+            match name.extension().and_then(OsStr::to_str) {
+                Some("pth" | "start") => true,
+                Some("py" | "pyc") => name.file_stem().is_some_and(is_customization),
+                _ => false,
+            }
+        };
+
+        if is_startup_hook {
+            LinkOrder::Deferred
+        } else if !file_type.is_dir() {
+            LinkOrder::Serial
+        } else if name == self.dist_info_name {
+            LinkOrder::Last
+        } else if name
+            .as_os_str()
+            .eq_ignore_ascii_case(self.data_dir_name.as_os_str())
+            || name
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("egg-info"))
+        {
+            // A failed install can leave metadata or staged files that affect a retry.
+            LinkOrder::Serial
+        } else {
+            LinkOrder::Parallel
+        }
     }
 
     fn action(&self, path: &Path) -> LinkAction {
@@ -301,12 +335,16 @@ pub(crate) fn link_wheel_files(
     state: &InstallState,
     filename: &WheelFilename,
 ) -> Result<(), Error> {
+    let policy = WheelLinkPolicy {
+        dist_info_name: wheel.dist_info_name().as_path(),
+        data_dir_name: wheel.dist_info_name().data_dir_name(),
+    };
     let wheel = wheel.as_path();
     let site_packages = site_packages.as_ref();
     state.register_installed_paths(wheel, filename)?;
 
     let options = LinkOptions::new(link_mode.unwrap_or_default())
-        .with_policy(&WheelLinkPolicy)
+        .with_policy(&policy)
         .with_copy_locks(state.copy_locks())
         .with_on_existing_directory(OnExistingDirectory::Merge);
     let used_link_mode = link_dir(wheel, site_packages, &options)?;
