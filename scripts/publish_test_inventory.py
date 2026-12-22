@@ -166,11 +166,13 @@ def baseline_run(branch: str, sha: str) -> dict | None:
 
 def reports(run_id: int) -> dict[str, dict] | None:
     prefix = f"actions/runs/{run_id}"
-    jobs = {
-        ARTIFACT_BY_JOB[job["name"]]: job
-        for job in pages(f"{prefix}/jobs", "jobs")
-        if job["name"] in ARTIFACT_BY_JOB
-    }
+    jobs = {}
+    for job in pages(f"{prefix}/jobs", "jobs"):
+        if artifact_name := ARTIFACT_BY_JOB.get(job["name"]):
+            jobs[artifact_name] = job
+            if len(jobs) == len(ARTIFACT_BY_JOB):
+                break
+
     # The CI plan skips the entire test workflow for documentation-only PRs.
     if all(job["conclusion"] == "skipped" for job in jobs.values()):
         return None
