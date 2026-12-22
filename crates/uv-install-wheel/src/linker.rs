@@ -281,22 +281,24 @@ struct WheelLinkPolicy<'a> {
     data_dir_name: PathBuf,
 }
 
+/// Whether Python runs this entry when it appears directly in site-packages.
+pub(crate) fn is_startup_hook(name: &Path, is_dir: bool) -> bool {
+    // Startup hooks can import modules from paths added by .pth files, so defer them together.
+    let is_customization = |module: &OsStr| module == "sitecustomize" || module == "usercustomize";
+    if is_dir {
+        is_customization(name.as_os_str())
+    } else {
+        match name.extension().and_then(OsStr::to_str) {
+            Some("pth" | "start") => true,
+            Some("py" | "pyc") => name.file_stem().is_some_and(is_customization),
+            _ => false,
+        }
+    }
+}
+
 impl WheelLinkPolicy<'_> {
     fn link_order(&self, name: &Path, is_dir: bool) -> LinkOrder {
-        // Startup hooks can import modules from paths added by .pth files, so defer them together.
-        let is_customization =
-            |module: &OsStr| module == "sitecustomize" || module == "usercustomize";
-        let is_startup_hook = if is_dir {
-            is_customization(name.as_os_str())
-        } else {
-            match name.extension().and_then(OsStr::to_str) {
-                Some("pth" | "start") => true,
-                Some("py" | "pyc") => name.file_stem().is_some_and(is_customization),
-                _ => false,
-            }
-        };
-
-        if is_startup_hook {
+        if is_startup_hook(name, is_dir) {
             LinkOrder::Deferred
         } else if !is_dir {
             LinkOrder::Serial
@@ -348,7 +350,7 @@ pub(crate) fn link_wheel_files(
     };
     let wheel = wheel.as_path();
     let site_packages = site_packages.as_ref();
-    if phase != LinkPhase::Deferred {
+    if matches!(phase, LinkPhase::All | LinkPhase::Ordinary) {
         state.register_installed_paths(wheel, filename)?;
     }
 
@@ -362,7 +364,8 @@ pub(crate) fn link_wheel_files(
     if used_link_mode == LinkMode::Clone {
         // On macOS, clonefile can clone a whole directory in one call. Use the paths
         // recorded at extraction time so we don't have to walk the cloned tree.
-        if state.hardlink_binaries
+        if phase != LinkPhase::Last
+            && state.hardlink_binaries
             && link_mode.is_none()
             && let Some(metadata) = state.archive_file_metadata(wheel)
         {

@@ -145,16 +145,20 @@ pub enum LinkPhase {
     All,
     /// Link only the ordinary entries.
     Ordinary,
-    /// Link only the deferred entries, followed by the last entries.
+    /// Link only the deferred entries.
     Deferred,
+    /// Link only the entries marked last.
+    Last,
 }
 
 impl LinkPhase {
     /// Whether an entry with this order is linked in this phase.
     pub fn includes(self, order: LinkOrder) -> bool {
-        match order {
-            LinkOrder::Serial | LinkOrder::Parallel => self != Self::Deferred,
-            LinkOrder::Deferred | LinkOrder::Last => self != Self::Ordinary,
+        match self {
+            Self::All => true,
+            Self::Ordinary => matches!(order, LinkOrder::Serial | LinkOrder::Parallel),
+            Self::Deferred => order == LinkOrder::Deferred,
+            Self::Last => order == LinkOrder::Last,
         }
     }
 }
@@ -379,6 +383,13 @@ fn clone_dir(src: &Path, dst: &Path, options: &LinkOptions<'_>) -> Result<LinkMo
     // On macOS, try to clone the entire directory in one syscall.
     #[cfg(target_os = "macos")]
     {
+        // A partial clone has to visit the top-level entries. Only use the merge
+        // implementation when the caller allows replacing existing files.
+        if options.phase != LinkPhase::All
+            && options.on_existing_directory == OnExistingDirectory::Fail
+        {
+            return walk_and_link(src, dst, LinkMode::Clone, options);
+        }
         match try_clone_dir_recursive(src, dst, options, WalkKind::Root) {
             Ok(()) => return Ok(LinkMode::Clone),
             Err(e) => {

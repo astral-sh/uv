@@ -17,7 +17,7 @@ use crate::record::{read_record, write_record};
 use crate::script::EntryPoints;
 use crate::wheel::{
     DistInfoName, LibKind, ValidatedWheel, WheelFile, find_dist_info, install_data,
-    write_installer_metadata, write_script_entrypoints,
+    install_libraries, write_installer_metadata, write_script_entrypoints,
 };
 use crate::{Error, FormatError, Layout};
 
@@ -110,7 +110,7 @@ pub fn install_wheel<Cache: serde::Serialize, Build: serde::Serialize>(
     )?;
 
     // Startup hooks can import modules from .data/purelib or .data/platlib. Those modules
-    // are only importable once install_data has moved them into site-packages.
+    // are only importable once install_libraries has moved them into site-packages.
     let link = |phase| {
         link_wheel_files(
             link_mode,
@@ -132,6 +132,15 @@ pub fn install_wheel<Cache: serde::Serialize, Build: serde::Serialize>(
     let mut record_file = File::open(dist_info_path.join("RECORD"))?;
     let mut record = read_record(&mut record_file)?;
 
+    let data_dir = site_packages.join(dist_info_name.data_dir_name());
+    if validated_wheel.has_library_data() {
+        install_libraries(layout, site_packages, &data_dir, &mut record, || {
+            link(LinkPhase::Deferred)
+        })?;
+        link(LinkPhase::Last)?;
+    }
+    trace!(?name, "Extracted wheel files");
+
     if entry_points.is_empty() {
         trace!(?name, "No entrypoints");
     } else {
@@ -149,7 +158,6 @@ pub fn install_wheel<Cache: serde::Serialize, Build: serde::Serialize>(
 
     // 2.a Unpacked archive includes distribution-1.0.dist-info/ and (if there is data) distribution-1.0.data/.
     // 2.b Move each subtree of distribution-1.0.data/ onto its destination path. Each subdirectory of distribution-1.0.data/ is a key into a dict of destination directories, such as distribution-1.0.data/(purelib|platlib|headers|scripts|data). The initially supported paths are taken from distutils.command.install.
-    let data_dir = site_packages.join(dist_info_name.data_dir_name());
     if data_dir.is_dir() {
         install_data(
             layout,
@@ -167,11 +175,6 @@ pub fn install_wheel<Cache: serde::Serialize, Build: serde::Serialize>(
     } else {
         trace!(?name, "No data");
     }
-
-    if validated_wheel.has_library_data() {
-        link(LinkPhase::Deferred)?;
-    }
-    trace!(?name, "Extracted wheel files");
 
     match installer_metadata {
         InstallerMetadata::Disabled => {}

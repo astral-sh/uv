@@ -24,6 +24,7 @@ use uv_shell::escape_posix_for_single_quotes;
 use uv_trampoline_builder::windows_script_launcher;
 use uv_warnings::warn_user_once;
 
+use crate::linker::is_startup_hook;
 use crate::record::{RecordEntry, read_record, write_record};
 use crate::requested::remove_requested_entries;
 use crate::script::{EntryPoints, Script};
@@ -524,6 +525,58 @@ pub(crate) enum LibKind {
     Plat,
 }
 
+/// Move the library payloads before publishing any startup hooks. A hook in a library
+/// directory can depend on a path added by a top-level `.pth` file, so move those hooks last.
+pub(crate) fn install_libraries(
+    layout: &Layout,
+    site_packages: &Path,
+    data_dir: &Path,
+    record: &mut [RecordEntry],
+    link_hooks: impl FnOnce() -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut has_other_data = false;
+    let mut hooks = Vec::new();
+    for entry in fs::read_dir(data_dir)? {
+        let entry = entry?;
+        let destination = match entry.file_name().to_str() {
+            Some("purelib") => &layout.scheme.purelib,
+            Some("platlib") => &layout.scheme.platlib,
+            _ => {
+                has_other_data = true;
+                continue;
+            }
+        };
+        let path = entry.path();
+        trace!(
+            "Installing `{}` to `{}`",
+            path.user_display(),
+            destination.user_display()
+        );
+        move_folder_recorded(
+            &path,
+            destination,
+            &layout.scheme.scripts,
+            site_packages,
+            record,
+            Some(&mut hooks),
+        )?;
+    }
+
+    link_hooks()?;
+    let mut rename_or_copy = RenameOrCopy::default();
+    for (entry, target) in hooks {
+        if entry.file_type().is_dir() {
+            fs::create_dir_all(target)?;
+        } else {
+            rename_or_copy.rename_or_copy(entry.path(), target)?;
+        }
+    }
+    if !has_other_data {
+        fs::remove_dir_all(data_dir)?;
+    }
+    Ok(())
+}
+
 /// Moves the files and folders in src to dest, updating the RECORD in the process
 fn move_folder_recorded(
     src_dir: &Path,
@@ -531,6 +584,7 @@ fn move_folder_recorded(
     scripts: &Path,
     site_packages: &Path,
     record: &mut [RecordEntry],
+    mut hooks: Option<&mut Vec<(walkdir::DirEntry, PathBuf)>>,
 ) -> Result<(), Error> {
     // Index only the subtree we relocate. Scanning the entire RECORD for every file
     // is quadratic for wheels that ship many files in .data.
@@ -544,8 +598,14 @@ fn move_folder_recorded(
         }
     }
     let mut rename_or_copy = RenameOrCopy::default();
+    let mut defer = false;
     for entry in WalkDir::new(src_dir) {
         let entry = entry?;
+        // A customization package is deferred as a whole, including its subdirectories.
+        if entry.depth() == 1 {
+            defer = hooks.is_some()
+                && is_startup_hook(Path::new(entry.file_name()), entry.file_type().is_dir());
+        }
         let src = entry.path();
         // This is the base path for moving to the actual target for the data
         // e.g. for data it's without <..>.data/data/
@@ -553,15 +613,13 @@ fn move_folder_recorded(
             .strip_prefix(src_dir)
             .expect("walkdir prefix must not change");
         let target = dest_dir.join(relative_to_data);
-        if entry.file_type().is_dir() {
-            fs::create_dir_all(&target)?;
-        } else if entry.depth() == 0 {
-            // The root maps to the destination directory itself. Copying a file there would
-            // stage it in the destination's parent, potentially outside the environment.
-            return Err(FormatError::WheelDataNotDirectory(prefix.to_path_buf()).into());
-        } else {
+        if !entry.file_type().is_dir() {
+            if entry.depth() == 0 {
+                // The root maps to the destination directory itself. Copying a file there would
+                // stage it in the destination's parent, potentially outside the environment.
+                return Err(FormatError::WheelDataNotDirectory(prefix.to_path_buf()).into());
+            }
             validate_data_script_destination(&target, scripts)?;
-            rename_or_copy.rename_or_copy(src, &target)?;
             let entry =
                 entries
                     .remove(relative_to_data)
@@ -572,6 +630,13 @@ fn move_folder_recorded(
             entry.path = relative_to(&target, site_packages)?
                 .portable_display()
                 .to_string();
+        }
+        if defer && let Some(hooks) = &mut hooks {
+            hooks.push((entry, target));
+        } else if entry.file_type().is_dir() {
+            fs::create_dir_all(&target)?;
+        } else {
+            rename_or_copy.rename_or_copy(src, &target)?;
         }
     }
     Ok(())
@@ -810,6 +875,8 @@ pub(crate) fn install_data(
         let path = entry.path();
 
         match path.file_name().and_then(|name| name.to_str()) {
+            // The libraries were installed before the startup hooks.
+            Some("purelib" | "platlib") => {}
             Some("data") => {
                 trace!(
                     ?dist_name,
@@ -823,6 +890,7 @@ pub(crate) fn install_data(
                     &layout.scheme.scripts,
                     site_packages,
                     record,
+                    None,
                 )?;
             }
             Some("scripts") => {
@@ -880,34 +948,7 @@ pub(crate) fn install_data(
                     &layout.scheme.scripts,
                     site_packages,
                     record,
-                )?;
-            }
-            Some("purelib") => {
-                trace!(
-                    ?dist_name,
-                    "Installing data/purelib to `{}`",
-                    layout.scheme.purelib.user_display()
-                );
-                move_folder_recorded(
-                    &path,
-                    &layout.scheme.purelib,
-                    &layout.scheme.scripts,
-                    site_packages,
-                    record,
-                )?;
-            }
-            Some("platlib") => {
-                trace!(
-                    ?dist_name,
-                    "Installing data/platlib to `{}`",
-                    layout.scheme.platlib.user_display()
-                );
-                move_folder_recorded(
-                    &path,
-                    &layout.scheme.platlib,
-                    &layout.scheme.scripts,
-                    site_packages,
-                    record,
+                    None,
                 )?;
             }
             _ => {
