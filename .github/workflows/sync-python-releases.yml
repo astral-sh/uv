@@ -52,6 +52,15 @@ jobs:
       - name: "Update Python version constants"
         run: uv run --locked --python 3.12 --no-build --script scripts/sync-python-version-constants.py
 
+      - name: "Stage Python release files"
+        run: |
+          git add -- \
+            .python-versions \
+            crates/uv-test/src/lib.rs \
+            crates/uv-dev/src/generate_sysconfig_mappings.rs \
+            crates/uv-python-managed/download-metadata.json \
+            crates/uv-python-managed/src/sysconfig/generated_mappings.rs
+
       - name: "Get uv token"
         id: token
         uses: astral-sh/github-actions/simple-token-service@a1219d234dc374e5d5724f1295a66c59dd51e6d2 # 2026.12.19.0
@@ -63,62 +72,13 @@ jobs:
             contents: write
             pull_requests: write
 
-      - name: "Create or update pull request"
-        shell: bash
-        env:
-          GH_TOKEN: ${{ steps.token.outputs.token }}
-          BOT_EMAIL: 305554984+astral-automations-bot[bot]@users.noreply.github.com
-        run: |
-          branch=sync-python-releases
-          title="Sync latest Python releases"
-
-          git add -- \
-            .python-versions \
-            crates/uv-test/src/lib.rs \
-            crates/uv-dev/src/generate_sysconfig_mappings.rs \
-            crates/uv-python-managed/download-metadata.json \
-            crates/uv-python-managed/src/sysconfig/generated_mappings.rs
-
-          # The head filter only specifies the owner and branch, so exclude forks.
-          head_sha=$(gh api "repos/{owner}/{repo}/pulls?base=main&head={owner}:$branch" \
-            --jq '.[] | select(.head.repo.id == .base.repo.id) | .head.sha')
-
-          if [ -n "$head_sha" ]; then
-            git fetch --depth=1 --no-tags origin "$head_sha"
-
-            # Check the author too, since the bot can rebase a maintainer's fix.
-            author_email=$(git log -1 --format=%ae "$head_sha")
-            committer_email=$(git log -1 --format=%ce "$head_sha")
-            if [ "$author_email" != "$BOT_EMAIL" ] || [ "$committer_email" != "$BOT_EMAIL" ]; then
-              exit 0
-            fi
-          fi
-
-          # Protect both updates and deletions from concurrent pushes.
-          # An empty SHA requires the branch to be absent.
-          lease="refs/heads/$branch:$head_sha"
-          gh auth setup-git
-
-          # Deleting the branch closes the PR when main is already up to date.
-          if git diff --cached --quiet HEAD; then
-            if [ -n "$head_sha" ]; then
-              git push --force-with-lease="$lease" --delete origin "$branch"
-            fi
-            exit 0
-          fi
-
-          # Avoid restarting CI when the PR already has the same contents.
-          if [ -n "$head_sha" ] && git diff --cached --quiet "$head_sha"; then
-            exit 0
-          fi
-
-          git -c user.name="astral-automations-bot[bot]" -c user.email="$BOT_EMAIL" \
-            commit --message "$title"
-
-          git push --force-with-lease="$lease" origin "HEAD:$branch"
-
-          if [ -z "$head_sha" ]; then
-            gh pr create --draft --base main --head "$branch" \
-              --title "$title" \
-              --body "Automated update for Python releases."
-          fi
+      - name: "Sync Python release pull request"
+        uses: astral-sh/github-actions/sync-pr@eb41535b2e304cd5362ef76d369b7b17fc07956d # astral-sh/github-actions#106
+        with:
+          token: ${{ steps.token.outputs.token }}
+          bot-name: "astral-automations-bot[bot]"
+          bot-email: "305554984+astral-automations-bot[bot]@users.noreply.github.com"
+          branch: sync-python-releases
+          title: "Sync latest Python releases"
+          body: "Automated update for Python releases."
+          draft: true
