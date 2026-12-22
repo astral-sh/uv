@@ -96,18 +96,10 @@ def tested_merge(run: dict) -> tuple[int, str] | None:
 
 
 def ci_runs(sha: str, **filters: str) -> Iterator[dict]:
-    # Other jobs can fail or still be running after the test jobs finish.
-    # Verify the jobs that produced the reports separately.
+    # Unrelated jobs can fail or still be running after the test jobs succeed.
     for run in pages(CI_RUNS, "workflow_runs", head_sha=sha, **filters):
-        if (
-            run["repository"]["id"] == REPOSITORY_ID
-            and run["path"] == CI
-            and run["head_sha"] == sha
-            and (
-                run["status"] == "in_progress"
-                or run["conclusion"] in {"success", "failure"}
-            )
-        ):
+        state = run["conclusion"] or run["status"]
+        if state in {"success", "failure", "in_progress"}:
             yield run
 
 
@@ -156,7 +148,6 @@ def baseline_run(branch: str, sha: str) -> dict | None:
     for run in ci_runs(sha, branch=branch):
         if (
             run["event"] in {"push", "workflow_dispatch"}
-            and run["head_branch"] == branch
             and (run["head_repository"] or {}).get("id") == REPOSITORY_ID
         ):
             return run
@@ -168,7 +159,7 @@ def baseline_run(branch: str, sha: str) -> dict | None:
         return None
     for run in ci_runs(parents[1]["sha"], event="pull_request"):
         merge = tested_merge(run)
-        if run["event"] == "pull_request" and merge and merge[1] == sha:
+        if merge and merge[1] == sha:
             return run
     return None
 
