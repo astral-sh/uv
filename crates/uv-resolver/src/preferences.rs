@@ -448,6 +448,29 @@ mod tests {
     use super::*;
     use std::str::FromStr;
 
+    /// The CPU and GPU forks prefer the same pin on Python 3.12 and later.
+    /// Keep the first marker for that range and the separate marker for older Python.
+    #[test]
+    fn test_deduplicate_fork_markers() -> Result<(), Box<dyn std::error::Error>> {
+        let cpu = UniversalMarker::from_combined(
+            "python_version >= '3.12' and extra == 'extra-3-app-cpu'".parse()?,
+        );
+        let gpu = UniversalMarker::from_combined(
+            "python_version >= '3.12' and extra == 'extra-3-app-gpu'".parse()?,
+        );
+        let older = UniversalMarker::from_combined("python_version < '3.12'".parse()?);
+
+        let pin =
+            Preference::from_locked("foo".parse()?, "1.0".parse()?, None, vec![cpu, gpu, older]);
+        let preferences = Preferences::from_iter([pin], &ResolverEnvironment::universal(vec![]));
+
+        let (_, entries) = preferences.iter().next().expect("one locked package");
+        let markers = entries.map(|(marker, ..)| *marker).collect::<Vec<_>>();
+        assert_eq!(markers, [cpu, older]);
+
+        Ok(())
+    }
+
     /// Test that [`PreferenceIndex::matches`] correctly ignores credentials when comparing URLs.
     ///
     /// This is relevant for matching lockfile preferences (stored without credentials)
