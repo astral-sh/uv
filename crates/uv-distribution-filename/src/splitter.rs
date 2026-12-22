@@ -42,9 +42,42 @@ impl<'a> Iterator for MemchrSplitter<'a> {
         // We know we'll return at least one item if there's remaining text.
         let min = usize::from(self.offset < self.haystack.len());
 
-        // Maximum possible splits is remaining length divided by 2 (minimum one char between delimiters).
-        let max = (self.haystack.len() - self.offset).div_ceil(2) + min;
+        // Each remaining byte can yield at most one item: a delimiter produces
+        // a piece (possibly empty), and a final unterminated piece produces one
+        // more. Consecutive delimiters mean the old `div_ceil(2)` bound could
+        // underestimate the actual count (e.g. "----" yields four pieces).
+        let remaining = self.haystack.len() - self.offset;
+        let max = remaining;
 
         (min, Some(max))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MemchrSplitter;
+
+    #[test]
+    fn size_hint_bounds_the_item_count() {
+        for (input, delimiter) in [
+            ("", b'-'),
+            ("-", b'-'),
+            ("--", b'-'),
+            ("---", b'-'),
+            ("----", b'-'),
+            ("a-b", b'-'),
+            ("a--b", b'-'),
+            ("a....b", b'.'),
+        ] {
+            let iter = MemchrSplitter::split(input, delimiter);
+            let (lower, upper) = iter.size_hint();
+            let count = iter.count();
+
+            assert!(lower <= count, "lower {lower} > count {count} for {input:?}");
+            assert!(
+                upper.is_some_and(|upper| upper >= count),
+                "upper {upper:?} < count {count} for {input:?}"
+            );
+        }
     }
 }
