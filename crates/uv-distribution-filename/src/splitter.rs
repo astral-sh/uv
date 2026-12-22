@@ -73,7 +73,10 @@ mod tests {
             let (lower, upper) = iter.size_hint();
             let count = iter.count();
 
-            assert!(lower <= count, "lower {lower} > count {count} for {input:?}");
+            assert!(
+                lower <= count,
+                "lower {lower} > count {count} for {input:?}"
+            );
             assert!(
                 upper.is_some_and(|upper| upper >= count),
                 "upper {upper:?} < count {count} for {input:?}"
