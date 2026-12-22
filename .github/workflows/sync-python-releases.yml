@@ -30,8 +30,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
-          fetch-depth: 0
-          filter: blob:none
           persist-credentials: false
       - uses: $/.github/actions/setup-uv-toolchain
         with:
@@ -66,6 +64,7 @@ jobs:
             pull_requests: write
 
       - name: "Create or update pull request"
+        shell: bash
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           BOT_EMAIL: 305554984+astral-automations-bot[bot]@users.noreply.github.com
@@ -77,7 +76,10 @@ jobs:
             crates/uv-python-managed/download-metadata.json \
             crates/uv-python-managed/src/sysconfig/generated_mappings.rs
 
-          if previous=$(git rev-parse --verify --quiet "origin/$branch"); then
+          ref="refs/heads/$branch"
+          previous=$(git ls-remote origin "$ref" | cut -f1)
+          if [ -n "$previous" ]; then
+            git fetch --depth=1 --no-tags origin "$previous"
             # Leave maintainer commits alone.
             [ "$(git log -1 --format=%ce "$previous")" = "$BOT_EMAIL" ] || exit 0
           fi
@@ -89,7 +91,7 @@ jobs:
           elif [ -z "$previous" ] || ! git diff --cached --quiet "$previous"; then
             git -c user.name="astral-automations-bot[bot]" -c user.email="$BOT_EMAIL" commit -m "$title"
             gh auth setup-git
-            git push --force-with-lease origin "HEAD:$branch"
+            git push --force-with-lease="$ref:$previous" origin "HEAD:$ref"
           fi
 
           if [ -z "$pr" ]; then
