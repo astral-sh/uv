@@ -15,8 +15,6 @@ use uv_pep440::Version;
 use uv_pep508::MarkerTree;
 use uv_pypi_types::ConflictItemRef;
 
-use crate::python_requirement::PythonRequirement;
-use crate::resolver::environment::ResolverEnvironment;
 use crate::resolver::expansion::Applicability;
 
 /// Run the filters on every visit when their trace messages are visible.
@@ -69,22 +67,19 @@ impl<'a> RequirementContext<'a> {
 pub(super) struct RequirementExpander<'a> {
     constraints: &'a Constraints,
     modifiers: &'a DependencyModifiers,
-    pub(super) env: Applicability<'a>,
-    python_requirement: &'a PythonRequirement,
+    env: Applicability<'a>,
 }
 
 impl<'a> RequirementExpander<'a> {
     pub(super) fn new(
         constraints: &'a Constraints,
         modifiers: &'a DependencyModifiers,
-        env: &'a ResolverEnvironment,
-        python_requirement: &'a PythonRequirement,
+        env: Applicability<'a>,
     ) -> Self {
         Self {
             constraints,
             modifiers,
-            env: Applicability::new(env, python_requirement.to_marker_tree()),
-            python_requirement,
+            env,
         }
     }
 
@@ -244,7 +239,6 @@ impl<'a> RequirementExpander<'a> {
         extra: Option<&ExtraName>,
     ) -> bool {
         let env = &self.env;
-        let python_requirement = self.python_requirement;
         // If the requirement isn't relevant for the current platform, skip it.
         let extras = extra.map_or(&[][..], slice::from_ref);
         if !requirement.evaluate_markers(env.marker_environment(), extras) {
@@ -261,7 +255,7 @@ impl<'a> RequirementExpander<'a> {
         if env.excluded_by_python(requirement.marker) {
             trace!(
                 "Skipping {requirement} because of Requires-Python: {requires_python}",
-                requires_python = python_requirement.target(),
+                requires_python = env.python_requirement.target(),
             );
             return false;
         }

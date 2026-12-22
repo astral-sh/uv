@@ -2085,8 +2085,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                 let expander = RequirementExpander::new(
                     &self.constraints,
                     &self.modifiers,
-                    env,
-                    python_requirement,
+                    expansion::Applicability::new(env, python_requirement),
                 );
                 let requirements = expander.expand(&self.requirements, RequirementContext::Root);
 
@@ -2313,10 +2312,10 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                 RequirementContext::Package { name, version },
             ),
         };
-        let expander =
-            RequirementExpander::new(&self.constraints, &self.modifiers, env, python_requirement);
+        let applicability = expansion::Applicability::new(env, python_requirement);
         let dependencies = cache
-            .expand(package, version, response, &expander.env, || {
+            .expand(package, version, response, applicability, |env| {
+                let expander = RequirementExpander::new(&self.constraints, &self.modifiers, env);
                 let requirements = expander.expand(requirements, context);
 
                 PubGrubDependency::from_requirements(
