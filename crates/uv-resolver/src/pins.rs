@@ -36,6 +36,26 @@ enum PinMetadata<'index> {
 pub(crate) struct FilePins<'index>(FxHashMap<(PackageName, Version), FilePin<'index>>);
 
 impl<'index> FilePins<'index> {
+    /// Include metadata for releases rejected during backtracking.
+    pub(crate) fn registered(
+        &self,
+    ) -> impl Iterator<Item = (&PackageName, &RegisteredMetadata<'index>)> {
+        self.0.iter().filter_map(|((name, _), pin)| {
+            let metadata = match pin {
+                FilePin::Registry {
+                    metadata: PinMetadata::Registered(m),
+                    ..
+                }
+                | FilePin::Url(m) => m,
+                FilePin::Registry {
+                    metadata: PinMetadata::Unrequested(_),
+                    ..
+                } => return None,
+            };
+            Some((name, metadata))
+        })
+    }
+
     /// Pin a registry candidate, registering its metadata at most once in this fork.
     ///
     /// Within a fork, each `(name, version)` selects the same artifact. Proxy packages may pin it

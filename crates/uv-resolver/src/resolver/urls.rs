@@ -38,6 +38,34 @@ pub(crate) struct Urls {
 }
 
 impl Urls {
+    pub(super) fn local_sources(
+        &self,
+        members: &std::collections::BTreeSet<PackageName>,
+    ) -> Option<super::FxHashSet<PackageName>> {
+        if !self.overrides.is_empty()
+            || self.workspace_members.len() != members.len()
+            || members
+                .iter()
+                .any(|name| !self.workspace_members.contains_key(name))
+        {
+            return None;
+        }
+        let mut names = super::FxHashSet::from_iter(members.iter().cloned());
+        for (name, urls) in &self.regular {
+            if members.contains(name) {
+                continue;
+            }
+            let [url] = urls.as_slice() else {
+                return None;
+            };
+            if !matches!(url.parsed_url, ParsedUrl::GitDirectory(_)) {
+                return None;
+            }
+            names.insert(name.clone());
+        }
+        Some(names)
+    }
+
     pub(crate) fn from_manifest(
         manifest: &Manifest,
         env: &ResolverEnvironment,

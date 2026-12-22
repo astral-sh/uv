@@ -34,6 +34,12 @@ enum PrereleasePolicy {
 }
 
 impl PrereleaseStrategy {
+    pub(crate) fn independent_of_extras(&self) -> bool {
+        std::iter::once(&self.default)
+            .chain(self.package.values())
+            .all(|p| !matches!(p, PrereleasePolicy::Explicit(_)))
+    }
+
     #[allow(deprecated)]
     pub(crate) fn from_prerelease(
         prerelease: &Prerelease,

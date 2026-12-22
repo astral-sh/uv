@@ -111,6 +111,7 @@ mod index;
 mod indexes;
 mod package_source;
 mod provider;
+mod registry_fragment;
 mod reporter;
 mod requests;
 mod requirements;
@@ -432,6 +433,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             .into_iter()
             .map(|state| PendingFork {
                 state: Rc::new(state),
+                local_prefix: true,
                 action: ForkAction::Initial,
             })
             .collect();
@@ -444,8 +446,14 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             &self.git,
         );
 
+        let mut registry = registry_fragment::Cache::new(self.as_ref(), forked_states.len());
         'FORK: while let Some(fork) = forked_states.pop() {
             let mut directories = SelectedDirectories::default();
+            let mut phase = if registry.is_some() && fork.local_prefix {
+                registry_fragment::Phase::Local
+            } else {
+                registry_fragment::Phase::Disabled
+            };
             let mut state = self.materialize_fork(fork, incompatibility_arena, requests)?;
             if let Some(split) = state.env.end_user_fork_display() {
                 let requires_python = state.python_requirement.target();
@@ -460,6 +468,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     ForkContinuation::Propagate => {
                         // Run unit propagation.
                         let result = state.pubgrub.unit_propagation(state.next);
+                        let mut backjump = false;
                         match result {
                             Err(err) => {
                                 // If unit propagation failed, there is no solution.
@@ -475,6 +484,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                             }
                             Ok(conflicts) => {
                                 for (affected, incompatibility) in conflicts {
+                                    backjump = true;
                                     // Conflict tracking: If there was a conflict, track affected and
                                     // culprit for all root cause incompatibilities
                                     state.record_conflict(affected, None, &incompatibility);
@@ -496,7 +506,11 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                             )?;
                         }
 
+                        let pending = state.conflict_tracker.deprioritize.len();
                         state.reprioritize_conflicts();
+                        if backjump || pending > 0 {
+                            phase.backtracked(pending, &state);
+                        }
 
                         trace!(
                             "Assigned packages: {}",
@@ -511,12 +525,18 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                         // Choose a package.
                         // We aren't allowed to use the term intersection as it would extend the
                         // mutable borrow of `state`.
-                        let Some((highest_priority_pkg, _)) =
-                            state.pubgrub.partial_solution.pick_highest_priority_pkg(
-                                |id, _range| state.priorities.get(&state.pubgrub.package_store[id]),
-                            )
-                        else {
-                            // All packages have been assigned, the fork has been successfully resolved
+                        let next = state
+                            .pubgrub
+                            .partial_solution
+                            .pick_highest_priority_pkg(|id, _range| {
+                                state.priorities.get(&state.pubgrub.package_store[id])
+                            })
+                            .map(|(id, _)| id);
+                        let tail = registry.as_ref().and_then(|cache| {
+                            cache.lookup(self.as_ref(), &mut phase, &state, next?)
+                        });
+                        let Some(highest_priority_pkg) = next.filter(|_| tail.is_none()) else {
+                            // Every version is decided, possibly by an earlier solve.
                             if tracing::enabled!(Level::DEBUG) {
                                 state.prefetcher.log_tried_versions();
                             }
@@ -526,7 +546,11 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                                 start.elapsed().as_secs_f32()
                             );
 
-                            let (resolution, mut arena) = state.into_resolution();
+                            let saved = registry
+                                .as_ref()
+                                .and_then(|cache| cache.snapshot(phase, &state));
+                            let (resolution, mut arena) = state.into_resolution(tail);
+                            let mut changed = false;
                             if let Some(next) = forked_states.last() {
                                 arena.rewind_to(&next.state.pubgrub);
                             } else {
@@ -549,7 +573,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                                     .try_universal_markers()
                                     .unwrap_or(UniversalMarker::TRUE);
                                 for (package, version) in &resolution.nodes {
-                                    preferences.insert_fork(
+                                    changed |= preferences.insert_fork(
                                         package.name.clone(),
                                         package.index.clone(),
                                         marker,
@@ -558,6 +582,9 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                                 }
                             }
 
+                            if let Some(cache) = &mut registry {
+                                cache.record(self.as_ref(), changed, &resolution, saved);
+                            }
                             if tracing::enabled!(Level::DEBUG)
                                 && let Some(env) = resolution.env.end_user_fork_display()
                             {
@@ -673,6 +700,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                         if let PubGrubPackageInner::Package { name, .. } = &**next_package {
                             // Check if the decision was due to the package being unavailable
                             if let Some(reason) = self.unavailable_packages.pin().get(name) {
+                                phase.local_failure();
                                 state.pubgrub.add_unavailable(
                                     next_id,
                                     range.clone(),
@@ -682,6 +710,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                             }
                         }
 
+                        phase.local_failure();
                         state.pubgrub.add_no_versions(next_id, range.clone());
                         continue;
                     };
@@ -694,6 +723,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                             continue 'FORK;
                         }
                         ResolverVersion::Unavailable(version, reason) => {
+                            phase.local_failure();
                             state.add_unavailable_version(
                                 version,
                                 reason,
@@ -762,6 +792,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                             &self.index,
                             &self.installed_packages,
                         );
+                        phase.local_failure();
                         state.pubgrub.add_unavailable(
                             next_id,
                             versions,
@@ -859,6 +890,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                             &version,
                             forks,
                             &diverging_packages,
+                            matches!(phase, registry_fragment::Phase::Local),
                         ));
                         continue 'FORK;
                     }
@@ -907,6 +939,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                             &self.index,
                             &self.installed_packages,
                         );
+                        phase.local_failure();
                         state.pubgrub.add_unavailable(
                             next_id,
                             versions,
@@ -943,6 +976,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         version: &Version,
         forks: Vec<Fork>,
         diverging_packages: &BTreeSet<PackageName>,
+        local_prefix: bool,
     ) -> impl Iterator<Item = PendingFork<'index>> {
         debug!(
             "Splitting resolution on {}=={} over {} into {} resolution{} with separate markers",
@@ -960,6 +994,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         let version = version.clone();
         forks.into_iter().map(move |fork| PendingFork {
             state: Rc::clone(&state),
+            local_prefix,
             action: ForkAction::Dependencies {
                 fork,
                 version: version.clone(),
@@ -975,6 +1010,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         let state = Rc::new(current_state);
         forks.into_iter().map(move |fork| PendingFork {
             state: Rc::clone(&state),
+            local_prefix: false,
             action: ForkAction::Version(fork),
         })
     }
@@ -3003,6 +3039,9 @@ enum ForkContinuation {
 /// Forks run sequentially. Keeping only their changes here avoids copying the incompatibility
 /// arena and assignment history for every sibling while those siblings are still waiting.
 struct PendingFork<'index> {
+    /// A dependency split before the first registry decision still has only
+    /// local clauses. All other children start with reuse disabled.
+    local_prefix: bool,
     state: Rc<ForkState<'index>>,
     action: ForkAction,
 }
@@ -3496,6 +3535,7 @@ impl<'index> ForkState<'index> {
 
     fn into_resolution(
         mut self,
+        tail: Option<&registry_fragment::Fragment>,
     ) -> (
         Resolution<'index>,
         IncompatibilityArena<UvDependencyProvider>,
@@ -3527,7 +3567,11 @@ impl<'index> ForkState<'index> {
                 }
             })
             .collect();
-        let nodes: Vec<_> = nodes.into_iter().collect();
+        let mut nodes: Vec<_> = nodes.into_iter().collect();
+        let offset = nodes.len();
+        if let Some(tail) = tail {
+            nodes.extend_from_slice(&tail.nodes);
+        }
         let node_indices: FxHashMap<_, _> = nodes
             .iter()
             .enumerate()
@@ -3574,14 +3618,18 @@ impl<'index> ForkState<'index> {
                 let Some(dependency_range) = dependency.dependency_versions else {
                     continue;
                 };
-                let Some(dependency_version) = solution.get(&dependency.dependency) else {
-                    continue;
-                };
+                let dependency_package = &self.pubgrub.package_store[dependency.dependency];
+                let (dependency_version, reused_index) =
+                    if let Some(version) = solution.get(&dependency.dependency) {
+                        (version, None)
+                    } else if let Some(choice) = tail.and_then(|f| f.selected(dependency_package)) {
+                        (choice.0, Some(choice.1))
+                    } else {
+                        continue;
+                    };
                 if !dependency_range.contains(dependency_version) {
                     continue;
                 }
-
-                let dependency_package = &self.pubgrub.package_store[dependency.dependency];
 
                 let (name, kind, marker) = match &**dependency_package {
                     PubGrubPackageInner::Package { name, kind, marker } => {
@@ -3622,7 +3670,11 @@ impl<'index> ForkState<'index> {
                     | PubGrubPackageInner::Python(_)
                     | PubGrubPackageInner::System(_) => continue,
                 };
-                let (url, index) = self.source(name, dependency_version);
+                let (url, index) = if let Some(index) = reused_index {
+                    (None, Some(index))
+                } else {
+                    self.source(name, dependency_version)
+                };
                 edges.push(ResolutionDependencyEdge {
                     from,
                     to: node_indices[&(name, &kind, url, index, dependency_version)],
@@ -3642,6 +3694,9 @@ impl<'index> ForkState<'index> {
             }
         }
 
+        if let Some(tail) = tail {
+            tail.append_edges(offset, &mut edges);
+        }
         // The owned result contains no solver IDs or borrowed incompatibility records.
         let arena = self.pubgrub.take_incompatibility_arena();
         (

@@ -12145,3 +12145,155 @@ fn conflicting_extras_reuse_pin_from_same_index() -> Result<()> {
 
     Ok(())
 }
+
+/// Both groups use the project's registry packages. When their versions
+/// agree, exporting a group still needs its own edges to those packages.
+#[test]
+fn conflicting_groups_keep_their_own_registry_edges() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::from_inline_toml(
+        r#"
+        [packages.carrier.versions]
+        "1" = { requires = ["ordinary"], sdist = false }
+        "2" = { requires = ["ordinary"], sdist = false }
+        [packages.ordinary.versions]
+        "1" = { sdist = false }
+        [packages.tie.versions]
+        "1" = { sdist = false }
+        "2" = { sdist = false }
+        "#,
+    )?;
+    context.temp_dir.child("manual/pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "manual"
+        version = "1"
+        requires-python = ">=3.12"
+        dependencies = ["carrier"]
+        [tool.uv]
+        package = false
+    "#,
+    )?;
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "1"
+        requires-python = ">=3.12"
+        dependencies = [
+            "carrier",
+            "ordinary",
+            "tie==1; sys_platform == 'linux'",
+            "tie==2; sys_platform != 'linux'",
+        ]
+
+        [project.optional-dependencies]
+        cap = ["carrier<2"]
+        modern = ["carrier>=2"]
+
+        [dependency-groups]
+        docs = ["manual"]
+        static = ["ordinary"]
+
+        [tool.uv]
+        package = false
+        conflicts = [
+            [{ extra = "cap" }, { extra = "modern" }],
+            [{ group = "docs" }, { group = "static" }],
+        ]
+        [tool.uv.workspace]
+        members = ["manual"]
+        [tool.uv.sources]
+        manual = {workspace = true}
+        "#,
+    )?;
+
+    let url = server.index_url();
+    let index = ["--default-index", url.as_str()];
+    uv_snapshot!(context.filters(), context.lock().args(index), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 7 packages in [TIME]
+    ");
+    uv_snapshot!(context.filters(), context.lock().args(index).args(["-P", "carrier"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 7 packages in [TIME]
+    ");
+
+    let flags = ["--frozen", "--no-header", "--no-annotate", "--no-hashes"];
+    uv_snapshot!(context.filters(), context.export().args(flags).arg("--only-group=docs"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    carrier==2
+    ordinary==1
+    ");
+    uv_snapshot!(context.filters(), context.export().args(flags).arg("--only-group=static"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    ordinary==1
+    ");
+    uv_snapshot!(context.filters(), context.export().args(flags).arg("--extra=cap"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    carrier==1
+    ordinary==1
+    tie==1 ; sys_platform == 'linux'
+    tie==2 ; sys_platform != 'linux'
+    ");
+    Ok(())
+}
+
+/// A saved fork can name extras on packages outside the workspace. Only
+/// the fork that includes b[foo] sees the conflict introduced by a[foo].
+#[test]
+fn locked_external_filters_still_expose_conflicts() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::from_inline_toml(
+        r#"
+        [packages.a.versions."1"]
+        sdist = false
+        extras = { foo = ["b>=2"] }
+        [packages.b.versions."1"]
+        sdist = false
+        "#,
+    )?;
+    let path = context.temp_dir.child("pyproject.toml");
+    let manifest = indoc! {r#"
+        [project]
+        name = "project"
+        version = "1"
+        requires-python = ">=3.12"
+        dependencies = ["a", "b==1"]
+
+        [dependency-groups]
+        red = []
+        green = []
+        chair = []
+        table = []
+
+        [tool.uv]
+        conflicts = [
+            [{ group = "red" }, { group = "green" }],
+            [{ group = "chair" }, { group = "table" }],
+        ]
+    "#};
+    path.write_str(manifest)?;
+    let mut lock = assert_cmd::Command::from_std(context.lock());
+    lock.args(["--default-index", server.index_url().as_str()]);
+    lock.assert().success();
+
+    let file = context.temp_dir.child("uv.lock");
+    let mut seed = fs_err::read_to_string(file.path())?.parse::<toml_edit::DocumentMut>()?;
+    seed["resolution-markers"] = toml_edit::value(toml_edit::Array::from_iter([
+        "extra != 'extra-1-b-foo'",
+        "extra == 'extra-1-b-foo'",
+    ]));
+    file.write_str(&seed.to_string())?;
+    path.write_str(&manifest.replace("\"a\"", "\"a[foo]\""))?;
+    lock.assert().code(1).stderr(predicates::str::contains(
+        "all versions of a[foo] depend on b>=2",
+    ));
+    assert_eq!(fs_err::read_to_string(file.path())?, seed.to_string());
+    Ok(())
+}

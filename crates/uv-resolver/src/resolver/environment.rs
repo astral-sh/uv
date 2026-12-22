@@ -5,6 +5,7 @@ use itertools::Itertools;
 use tracing::trace;
 
 use uv_distribution_types::{RequiresPython, RequiresPythonRange};
+use uv_normalize::PackageName;
 use uv_pep440::VersionSpecifiers;
 use uv_pep508::{MarkerEnvironment, MarkerTree};
 use uv_pypi_types::{
@@ -123,6 +124,22 @@ enum Kind {
 }
 
 impl ResolverEnvironment {
+    /// A previous lock can contribute extra or group filters beyond
+    /// the conflicts declared by today's workspace. Such a filter can
+    /// change the dependencies of a registry package between forks.
+    pub(super) fn has_external_filters(&self, members: &BTreeSet<PackageName>) -> bool {
+        let Kind::Universal {
+            include, exclude, ..
+        } = &self.kind
+        else {
+            return false;
+        };
+        include
+            .iter()
+            .chain(exclude.iter())
+            .any(|item| !members.contains(item.package()))
+    }
+
     /// Create a resolver environment that is fixed to one and only one marker
     /// environment.
     ///
