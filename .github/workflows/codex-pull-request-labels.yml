@@ -7,10 +7,10 @@ on:
       OPENAI_SERVICE_ACCOUNT_ID:
         required: true
     inputs:
-      head_sha:
+      head-sha:
         type: string
         required: false
-      pull_request:
+      pull-request:
         type: number
         required: true
     outputs:
@@ -44,7 +44,7 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.head_sha || format('refs/pull/{0}/head', inputs.pull_request) }}
+          ref: ${{ inputs.head-sha || format('refs/pull/{0}/head', inputs.pull-request) }}
           path: pull-request
           persist-credentials: false
 
@@ -70,7 +70,7 @@ jobs:
             > .pull-request-labels.json
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PULL_REQUEST_NUMBER: ${{ inputs.pull_request }}
+          PULL_REQUEST_NUMBER: ${{ inputs.pull-request }}
 
       - name: "Determine pull request labels"
         id: labels
