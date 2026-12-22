@@ -30,6 +30,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
+          fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
       - uses: $/.github/actions/setup-uv-toolchain
         with:
@@ -64,42 +66,30 @@ jobs:
             pull_requests: write
 
       - name: "Create or update pull request"
-        shell: bash
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
+          BOT_EMAIL: 305554984+astral-automations-bot[bot]@users.noreply.github.com
         run: |
           branch=sync-python-releases
-          ref="refs/heads/$branch"
           title="Sync latest Python releases"
-          bot_email="305554984+astral-automations-bot[bot]@users.noreply.github.com"
-
-          git add -- \
-            .python-versions \
-            crates/uv-python-managed/download-metadata.json \
+          git add .python-versions crates/uv-test/src/lib.rs \
             crates/uv-dev/src/generate_sysconfig_mappings.rs \
-            crates/uv-python-managed/src/sysconfig/generated_mappings.rs \
-            crates/uv-test/src/lib.rs
+            crates/uv-python-managed/download-metadata.json \
+            crates/uv-python-managed/src/sysconfig/generated_mappings.rs
 
-          previous=$(git ls-remote origin "$ref" | cut -f1)
-          if [ -n "$previous" ]; then
-            git fetch --depth=1 origin "$previous"
-            if [ "$(git log -1 --format=%ce "$previous")" != "$bot_email" ]; then
-              echo "::warning::Leaving a non-bot commit on $branch untouched."
-              exit 0
-            fi
+          if previous=$(git rev-parse --verify --quiet "origin/$branch"); then
+            # Leave maintainer commits alone.
+            [ "$(git log -1 --format=%ce "$previous")" = "$BOT_EMAIL" ] || exit 0
           fi
 
           pr=$(gh api "repos/{owner}/{repo}/pulls?base=main&head={owner}:$branch" --jq '.[0].number')
           if git diff --cached --quiet; then
             [ -z "$pr" ] || gh pr close "$pr"
             exit 0
-          fi
-
-          if [ -z "$previous" ] || ! git diff --cached --quiet "$previous"; then
-            git -c user.name="astral-automations-bot[bot]" -c user.email="$bot_email" \
-              commit --message "$title"
+          elif [ -z "$previous" ] || ! git diff --cached --quiet "$previous"; then
+            git -c user.name="astral-automations-bot[bot]" -c user.email="$BOT_EMAIL" commit -m "$title"
             gh auth setup-git
-            git push --force-with-lease="$ref:$previous" origin "HEAD:$ref"
+            git push --force-with-lease origin "HEAD:$branch"
           fi
 
           if [ -z "$pr" ]; then
