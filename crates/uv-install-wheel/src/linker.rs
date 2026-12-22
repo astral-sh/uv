@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs::FileType;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -283,13 +284,16 @@ struct WheelLinkPolicy<'a> {
 impl LinkPolicy for WheelLinkPolicy<'_> {
     fn order(&self, name: &Path, file_type: FileType) -> LinkOrder {
         // Startup hooks can import modules from paths added by .pth files, so defer them together.
+        let is_customization =
+            |module: &OsStr| module == "sitecustomize" || module == "usercustomize";
         let is_startup_hook = if file_type.is_dir() {
-            name.as_os_str() == "sitecustomize"
+            is_customization(name.as_os_str())
         } else {
-            name.as_os_str() == "sitecustomize.py"
-                || name
-                    .extension()
-                    .is_some_and(|ext| ext == "pth" || ext == "start")
+            match name.extension().and_then(OsStr::to_str) {
+                Some("pth" | "start") => true,
+                Some("py" | "pyc") => name.file_stem().is_some_and(is_customization),
+                _ => false,
+            }
         };
 
         if is_startup_hook {
