@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use itertools::Itertools;
 use rustc_hash::FxHashSet;
 use tracing::debug;
 
@@ -575,7 +576,7 @@ async fn do_lock(
 
         // Ensure that the environments are disjoint.
         if let Some(environments) = &environments {
-            for [lhs, rhs] in environments.as_markers().array_windows() {
+            for (lhs, rhs) in environments.as_markers().iter().tuple_combinations() {
                 if !lhs.is_disjoint(*rhs) {
                     let hint = lhs.negate().and(*rhs);
 
@@ -604,7 +605,11 @@ async fn do_lock(
     let required_environments = if let Some(required_environments) = target.required_environments()
     {
         // Ensure that the environments are disjoint.
-        for [lhs, rhs] in required_environments.as_markers().array_windows() {
+        for (lhs, rhs) in required_environments
+            .as_markers()
+            .iter()
+            .tuple_combinations()
+        {
             if !lhs.is_disjoint(*rhs) {
                 let hint = lhs.negate().and(*rhs);
 
