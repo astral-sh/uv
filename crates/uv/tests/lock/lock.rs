@@ -29219,6 +29219,78 @@ fn lock_overlapping_environment() -> Result<()> {
     Ok(())
 }
 
+/// Overlapping environments must be rejected even when the overlapping
+/// pair is not adjacent in the list.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_overlapping_environment_non_adjacent() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = []
+
+        [tool.uv]
+        environments = [
+            "sys_platform == 'linux' and python_version >= '3.13'",
+            "sys_platform == 'darwin'",
+            "sys_platform == 'linux'",
+        ]
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Supported environments must be disjoint, but the following markers overlap: `python_full_version >= '3.13' and sys_platform == 'linux'` and `sys_platform == 'linux'`
+
+    hint: replace `sys_platform == 'linux'` with `python_full_version < '3.13' and sys_platform == 'linux'`
+    ");
+
+    Ok(())
+}
+
+/// Overlapping required environments must be rejected even when the
+/// overlapping pair is not adjacent in the list.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_overlapping_required_environment_non_adjacent() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = []
+
+        [tool.uv]
+        required-environments = [
+            "sys_platform == 'linux' and python_version >= '3.13'",
+            "sys_platform == 'darwin'",
+            "sys_platform == 'linux'",
+        ]
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Supported environments must be disjoint, but the following markers overlap: `python_full_version >= '3.13' and sys_platform == 'linux'` and `sys_platform == 'linux'`
+
+    hint: replace `sys_platform == 'linux'` with `python_full_version < '3.13' and sys_platform == 'linux'`
+    ");
+
+    Ok(())
+}
+
 /// Lock a non-project workspace root with forked dev dependencies.
 #[cfg(feature = "test-universal")]
 #[test]
