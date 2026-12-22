@@ -102,6 +102,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PUBLISH_TOKEN: ${{ steps.token.outputs.token }}
-          PULL_REQUEST: ${{ needs.prepare.outputs.pull-request }}
           REPORT: ${{ needs.prepare.outputs.report }}
         run: uv run --script scripts/publish_test_inventory.py publish
