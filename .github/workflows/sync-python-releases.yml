@@ -73,7 +73,7 @@ jobs:
             pull_requests: write
 
       - name: "Sync Python release pull request"
-        uses: astral-sh/github-actions/sync-pr@62650f7f014992474b0d7ebc4d7868823915fe45 # astral-sh/github-actions#106
+        uses: astral-sh/github-actions/sync-pr@6868287cb01d715da5c2d7b023b625022922e6aa # astral-sh/github-actions#106
         with:
           token: ${{ steps.token.outputs.token }}
           bot-name: "astral-automations-bot[bot]"
