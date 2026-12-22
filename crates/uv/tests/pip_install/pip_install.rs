@@ -17332,7 +17332,7 @@ fn wheel_data_relocation_failure() -> Result<()> {
     ");
 
     assert!(context.site_packages().join("new.py").is_file());
-    assert!(!context.site_packages().join("foo_plat/__init__.py").exists());
+    assert!(!context.site_packages().join("foo_plat").exists());
     assert!(!context.site_packages().join("bar.pth").exists());
 
     Ok(())
