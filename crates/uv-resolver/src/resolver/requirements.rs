@@ -1,12 +1,10 @@
 //! Expand requirements before lowering them into PubGrub dependencies.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::{iter, slice};
 
 use either::Either;
-use indexmap::IndexSet;
 use rustc_hash::FxHashSet;
 use tracing::trace;
 
@@ -15,10 +13,11 @@ use uv_distribution_types::Requirement;
 use uv_normalize::{ExtraName, PackageName};
 use uv_pep440::Version;
 use uv_pep508::MarkerTree;
-use uv_pypi_types::{ConflictItem, ConflictItemRef};
+use uv_pypi_types::ConflictItemRef;
 
 use crate::python_requirement::PythonRequirement;
 use crate::resolver::environment::ResolverEnvironment;
+use crate::resolver::expansion::{CheckRecorder, RequirementCheck};
 
 /// The dependency scope whose requirements are being expanded.
 #[derive(Clone, Copy)]
@@ -58,36 +57,6 @@ impl<'a> RequirementContext<'a> {
             Self::Extra { extra, .. } => Some(extra),
             Self::Root | Self::Package { .. } | Self::Group { .. } => None,
         }
-    }
-}
-
-/// A question whose answer can change when we expand the same requirement in
-/// another fork. A skipped requirement matters just as much as an included one.
-#[derive(Eq, Hash, PartialEq)]
-pub(super) enum RequirementCheck {
-    RequiresPython { marker: MarkerTree, excluded: bool },
-    Marker { marker: MarkerTree, included: bool },
-    Group { group: ConflictItem, included: bool },
-}
-
-/// The distinct checks made while expanding a single dependency list.
-///
-/// Several lazy iterators borrow the expander at the same time. They record
-/// checks as they yield requirements, so we only borrow the set for each insert.
-#[derive(Default)]
-pub(super) struct CheckRecorder {
-    checks: RefCell<IndexSet<RequirementCheck>>,
-}
-
-impl CheckRecorder {
-    fn record(&self, check: RequirementCheck) {
-        self.checks.borrow_mut().insert(check);
-    }
-
-    /// Keep the order of the first occurrence of each check. We only need
-    /// sequential access when replaying them, so we can drop the hash table.
-    pub(super) fn finish(self) -> Box<[RequirementCheck]> {
-        self.checks.into_inner().into_iter().collect()
     }
 }
 
@@ -135,8 +104,8 @@ impl<'a> RequirementExpander<'a> {
     /// that this fork would never activate.
     pub(super) fn agrees_with(&self, checks: &[RequirementCheck]) -> bool {
         checks.iter().all(|check| match *check {
-            RequirementCheck::RequiresPython { marker, excluded } => {
-                self.excluded_by_python(marker) == excluded
+            RequirementCheck::RequiresPython { marker, included } => {
+                self.included_by_python(marker) == included
             }
             RequirementCheck::Marker { marker, included } => {
                 self.included_by_marker(marker) == included
@@ -148,14 +117,14 @@ impl<'a> RequirementExpander<'a> {
         })
     }
 
-    fn excluded_by_python(&self, marker: MarkerTree) -> bool {
-        let excluded = self.python_requirement.to_marker_tree().is_disjoint(marker);
+    fn included_by_python(&self, marker: MarkerTree) -> bool {
+        let included = !self.python_requirement.to_marker_tree().is_disjoint(marker);
 
         if let Some(recorder) = self.recorder {
-            recorder.record(RequirementCheck::RequiresPython { marker, excluded });
+            recorder.record(RequirementCheck::RequiresPython { marker, included });
         }
 
-        excluded
+        included
     }
 
     fn included_by_marker(&self, marker: MarkerTree) -> bool {
@@ -253,7 +222,7 @@ impl<'a> RequirementExpander<'a> {
                     .marker
                     .simplify_extras(slice::from_ref(&extra))
                     .simplify_not_extras_with(|candidate| candidate != &extra);
-                if self.excluded_by_python(applicable_marker)
+                if !self.included_by_python(applicable_marker)
                     || !self.included_by_marker(applicable_marker)
                 {
                     continue;
@@ -351,7 +320,7 @@ impl<'a> RequirementExpander<'a> {
 
         // If the requirement would not be selected with any Python version
         // supported by the root, skip it.
-        if self.excluded_by_python(requirement.marker) {
+        if !self.included_by_python(requirement.marker) {
             trace!(
                 "Skipping {requirement} because of Requires-Python: {requires_python}",
                 requires_python = python_requirement.target(),
