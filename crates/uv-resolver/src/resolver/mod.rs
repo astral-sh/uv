@@ -106,6 +106,7 @@ mod availability;
 mod batch_prefetch;
 mod derivation;
 mod environment;
+mod expansion;
 mod fork_map;
 mod index;
 mod indexes;
@@ -444,8 +445,13 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             &self.git,
         );
 
+        let mut cache = expansion::ExpansionCache::default();
         'FORK: while let Some(fork) = forked_states.pop() {
             let mut directories = SelectedDirectories::default();
+            if !forked_states.is_empty() {
+                cache.enable();
+            }
+
             let mut state = self.materialize_fork(fork, incompatibility_arena, requests)?;
             if let Some(split) = state.env.end_user_fork_display() {
                 let requires_python = state.python_requirement.target();
@@ -744,6 +750,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
 
                 // Retrieve that package dependencies.
                 let forked_deps = self.get_dependencies_forking(
+                    &mut cache,
                     next_id,
                     next_package,
                     &version,
@@ -2027,6 +2034,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
     /// Given a candidate package and version, return its dependencies.
     fn get_dependencies_forking(
         &self,
+        cache: &mut expansion::ExpansionCache,
         id: Id<PubGrubPackage>,
         package: &PubGrubPackage,
         version: &Version,
@@ -2035,8 +2043,16 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         python_requirement: &PythonRequirement,
         pubgrub: &State<UvDependencyProvider>,
     ) -> Result<ForkedDependencies, ResolveError> {
-        let dependencies =
-            self.get_dependencies(id, package, version, pins, env, python_requirement, pubgrub)?;
+        let dependencies = self.get_dependencies(
+            cache,
+            id,
+            package,
+            version,
+            pins,
+            env,
+            python_requirement,
+            pubgrub,
+        )?;
         if env.marker_environment().is_some() {
             Ok(ForkedDependencies::from_dependencies_platform_specific(
                 dependencies,
@@ -2055,6 +2071,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
     #[instrument(skip_all, fields(%package, %version))]
     fn get_dependencies(
         &self,
+        cache: &mut expansion::ExpansionCache,
         id: Id<PubGrubPackage>,
         package: &PubGrubPackage,
         version: &Version,
@@ -2141,6 +2158,8 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                 };
 
                 return Ok(self.dependencies_from_metadata(
+                    cache,
+                    &response,
                     package,
                     name,
                     version,
@@ -2235,6 +2254,8 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
     /// Expand the selected distribution's metadata for the requested package, extra, or group.
     fn dependencies_from_metadata(
         &self,
+        cache: &mut expansion::ExpansionCache,
+        response: &Arc<MetadataResponse>,
         package: &PubGrubPackage,
         name: &PackageName,
         version: &Version,
@@ -2294,18 +2315,21 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         };
         let expander =
             RequirementExpander::new(&self.constraints, &self.modifiers, env, python_requirement);
-        let requirements = expander.expand(requirements, context);
+        let dependencies = cache
+            .expand(package, version, response, &expander.env, || {
+                let requirements = expander.expand(requirements, context);
 
-        let dependencies = PubGrubDependency::from_requirements(
-            &self.conflicts,
-            requirements,
-            kind.group(),
-            Some(package),
-        )
-        .map(|mut dependencies| {
-            dependencies.extend(system_dependencies);
-            dependencies
-        });
+                PubGrubDependency::from_requirements(
+                    &self.conflicts,
+                    requirements,
+                    kind.group(),
+                    Some(package),
+                )
+            })
+            .map(|mut dependencies| {
+                dependencies.extend(system_dependencies);
+                dependencies
+            });
         Dependencies::from_requirements(dependencies)
     }
 
