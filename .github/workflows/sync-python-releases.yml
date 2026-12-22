@@ -79,41 +79,45 @@ jobs:
             crates/uv-python-managed/download-metadata.json \
             crates/uv-python-managed/src/sysconfig/generated_mappings.rs
 
-          pull_request=$(gh api "repos/{owner}/{repo}/pulls?base=main&head={owner}:$branch" \
-            --jq '.[0] | [.number, .head.sha] | @tsv')
-          read -r pr_number head_sha <<< "$pull_request"
+          # The head filter only specifies the owner and branch, so exclude forks.
+          head_sha=$(gh api "repos/{owner}/{repo}/pulls?base=main&head={owner}:$branch" \
+            --jq '.[] | select(.head.repo.id == .base.repo.id) | .head.sha')
 
-          if [ -n "$pr_number" ]; then
-            # Maintainers sometimes push fixes directly to the sync branch.
+          if [ -n "$head_sha" ]; then
             git fetch --depth=1 --no-tags origin "$head_sha"
+
+            # Check the author too, since the bot can rebase a maintainer's fix.
+            author_email=$(git log -1 --format=%ae "$head_sha")
             committer_email=$(git log -1 --format=%ce "$head_sha")
-            if [ "$committer_email" != "$BOT_EMAIL" ]; then
+            if [ "$author_email" != "$BOT_EMAIL" ] || [ "$committer_email" != "$BOT_EMAIL" ]; then
               exit 0
             fi
           fi
 
-          # If main is up to date, the open PR is obsolete.
+          # Protect both updates and deletions from concurrent pushes.
+          # An empty SHA requires the branch to be absent.
+          lease="refs/heads/$branch:$head_sha"
+          gh auth setup-git
+
+          # Deleting the branch closes the PR when main is already up to date.
           if git diff --cached --quiet HEAD; then
-            if [ -n "$pr_number" ]; then
-              gh pr close "$pr_number" --delete-branch
+            if [ -n "$head_sha" ]; then
+              git push --force-with-lease="$lease" --delete origin "$branch"
             fi
             exit 0
           fi
 
           # Avoid restarting CI when the PR already has the same contents.
-          if [ -n "$pr_number" ] && git diff --cached --quiet "$head_sha"; then
+          if [ -n "$head_sha" ] && git diff --cached --quiet "$head_sha"; then
             exit 0
           fi
 
           git -c user.name="astral-automations-bot[bot]" -c user.email="$BOT_EMAIL" \
             commit --message "$title"
 
-          # Replace the sync commit only if the branch still points to the SHA
-          # we fetched. An empty SHA requires the branch to be absent.
-          gh auth setup-git
-          git push --force-with-lease="refs/heads/$branch:$head_sha" origin "HEAD:$branch"
+          git push --force-with-lease="$lease" origin "HEAD:$branch"
 
-          if [ -z "$pr_number" ]; then
+          if [ -z "$head_sha" ]; then
             gh pr create --draft --base main --head "$branch" \
               --title "$title" \
               --body "Automated update for Python releases."
