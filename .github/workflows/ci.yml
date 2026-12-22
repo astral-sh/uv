@@ -54,6 +54,7 @@ jobs:
     with:
       setup: uv-sync-dev
       use-depot: true
+      publish-artifact: ${{ needs.plan.outputs.code-quality-review == 'artifact' }}
     permissions:
       contents: read
       id-token: write
