@@ -68,6 +68,18 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           BOT_EMAIL: 305554984+astral-automations-bot[bot]@users.noreply.github.com
+          # A previous run may have pushed the branch but failed to open the PR.
+          SYNC_QUERY: |
+            query($ref: String!) {
+              repository(owner: "astral-sh", name: "uv") {
+                ref(qualifiedName: $ref) {
+                  target { ... on Commit { oid tree { oid } committer { email } } }
+                  prs: associatedPullRequests(first: 100, states: OPEN, baseRefName: "main") {
+                    nodes { number isCrossRepository }
+                  }
+                }
+              }
+            }
         run: |
           branch=sync-python-releases
           title="Sync latest Python releases"
@@ -77,18 +89,20 @@ jobs:
             crates/uv-python-managed/src/sysconfig/generated_mappings.rs
 
           ref="refs/heads/$branch"
-          previous=$(git ls-remote origin "$ref" | cut -f1)
-          if [ -n "$previous" ]; then
-            git fetch --depth=1 --no-tags origin "$previous"
-            # Leave maintainer commits alone.
-            [ "$(git log -1 --format=%ce "$previous")" = "$BOT_EMAIL" ] || exit 0
-          fi
+          result=$(gh api graphql -f ref="$ref" -f query="$SYNC_QUERY" --jq '
+            .data.repository.ref |
+            [.target.oid, .target.tree.oid, .target.committer.email,
+             (.prs.nodes // [] | map(select(.isCrossRepository == false))[0].number)] | @tsv')
+          IFS=$'\t' read -r previous tree email pr <<< "$result"
 
-          pr=$(gh api "repos/{owner}/{repo}/pulls?base=main&head={owner}:$branch" --jq '.[0].number')
+          # Leave maintainer commits alone.
+          if [ -n "$previous" ] && [ "$email" != "$BOT_EMAIL" ]; then
+            exit 0
+          fi
           if git diff --cached --quiet; then
             [ -z "$pr" ] || gh pr close "$pr"
             exit 0
-          elif [ -z "$previous" ] || ! git diff --cached --quiet "$previous"; then
+          elif [ "$(git write-tree)" != "$tree" ]; then
             git -c user.name="astral-automations-bot[bot]" -c user.email="$BOT_EMAIL" commit -m "$title"
             gh auth setup-git
             git push --force-with-lease="$ref:$previous" origin "HEAD:$ref"
