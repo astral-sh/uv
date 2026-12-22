@@ -1,7 +1,7 @@
 use std::str::FromStr;
 
 use either::Either;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::trace;
 
 use uv_distribution_types::{IndexUrl, InstalledDist, InstalledDistKind};
@@ -201,7 +201,7 @@ impl Preferences {
         env: &ResolverEnvironment,
     ) -> Self {
         let mut map = FxHashMap::<PackageName, Vec<_>>::default();
-        for preference in preferences {
+        for mut preference in preferences {
             // Filter non-matching preferences when resolving for an environment.
             if let Some(markers) = env.marker_environment() {
                 if !preference.marker.evaluate(markers, &[]) {
@@ -235,6 +235,16 @@ impl Preferences {
                     source: preference.source,
                 });
             } else {
+                // Once we've filtered by environment, only the PEP 508 marker affects
+                // how we rank this pin. Keep the first occurrence of each marker, even
+                // if it appears in several forks with different conflicting extras.
+                if preference.fork_markers.len() > 1 {
+                    let mut seen = FxHashSet::default();
+                    preference
+                        .fork_markers
+                        .retain(|marker| seen.insert(marker.pep508()));
+                }
+
                 for fork_marker in preference.fork_markers {
                     map.entry(preference.name.clone()).or_default().push(Entry {
                         marker: fork_marker,
@@ -437,6 +447,29 @@ impl From<Version> for Pin {
 mod tests {
     use super::*;
     use std::str::FromStr;
+
+    /// The CPU and GPU forks prefer the same pin on Python 3.12 and later.
+    /// Keep the first marker for that range and the separate marker for older Python.
+    #[test]
+    fn test_deduplicate_fork_markers() -> Result<(), Box<dyn std::error::Error>> {
+        let cpu = UniversalMarker::from_combined(
+            "python_version >= '3.12' and extra == 'extra-3-app-cpu'".parse()?,
+        );
+        let gpu = UniversalMarker::from_combined(
+            "python_version >= '3.12' and extra == 'extra-3-app-gpu'".parse()?,
+        );
+        let older = UniversalMarker::from_combined("python_version < '3.12'".parse()?);
+
+        let pin =
+            Preference::from_locked("foo".parse()?, "1.0".parse()?, None, vec![cpu, gpu, older]);
+        let preferences = Preferences::from_iter([pin], &ResolverEnvironment::universal(vec![]));
+
+        let (_, entries) = preferences.iter().next().expect("one locked package");
+        let markers = entries.map(|(marker, ..)| *marker).collect::<Vec<_>>();
+        assert_eq!(markers, [cpu, older]);
+
+        Ok(())
+    }
 
     /// Test that [`PreferenceIndex::matches`] correctly ignores credentials when comparing URLs.
     ///
