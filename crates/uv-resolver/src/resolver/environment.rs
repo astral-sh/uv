@@ -134,6 +134,7 @@ impl ResolverEnvironment {
         else {
             return false;
         };
+
         include
             .iter()
             .chain(exclude.iter())

@@ -259,6 +259,9 @@ impl Preferences {
 
     /// Record the version selected by a completed fork for use by later forks.
     ///
+    /// Returns whether we inserted a preference. Any insertion can change version
+    /// selection in a subsequent fork, invalidating cached registry graphs.
+    ///
     /// Only deduplicate pins from completed forks. A prerelease pinned in the
     /// lockfile can be eligible even when the same version from another fork isn't.
     pub(crate) fn insert_fork(

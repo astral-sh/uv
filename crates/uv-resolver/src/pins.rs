@@ -36,22 +36,24 @@ enum PinMetadata<'index> {
 pub(crate) struct FilePins<'index>(FxHashMap<(PackageName, Version), FilePin<'index>>);
 
 impl<'index> FilePins<'index> {
-    /// Include metadata for releases rejected during backtracking.
+    /// Iterate over metadata requests made in this fork, including those for
+    /// releases later rejected during backtracking.
     pub(crate) fn registered(
         &self,
     ) -> impl Iterator<Item = (&PackageName, &RegisteredMetadata<'index>)> {
         self.0.iter().filter_map(|((name, _), pin)| {
             let metadata = match pin {
                 FilePin::Registry {
-                    metadata: PinMetadata::Registered(m),
+                    metadata: PinMetadata::Registered(metadata),
                     ..
                 }
-                | FilePin::Url(m) => m,
+                | FilePin::Url(metadata) => metadata,
                 FilePin::Registry {
                     metadata: PinMetadata::Unrequested(_),
                     ..
                 } => return None,
             };
+
             Some((name, metadata))
         })
     }

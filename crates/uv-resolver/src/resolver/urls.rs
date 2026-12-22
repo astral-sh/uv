@@ -1,5 +1,7 @@
+use std::collections::BTreeSet;
+
 use either::Either;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use same_file::is_same_file;
 use tracing::debug;
 
@@ -38,10 +40,13 @@ pub(crate) struct Urls {
 }
 
 impl Urls {
+    /// Collect the names resolved separately in each fork before registry lookup.
+    /// We can classify a non-workspace name as local only when it has a single
+    /// Git source. An override or a choice of URLs could change that classification.
     pub(super) fn local_sources(
         &self,
-        members: &std::collections::BTreeSet<PackageName>,
-    ) -> Option<super::FxHashSet<PackageName>> {
+        members: &BTreeSet<PackageName>,
+    ) -> Option<FxHashSet<PackageName>> {
         if !self.overrides.is_empty()
             || self.workspace_members.len() != members.len()
             || members
@@ -50,19 +55,23 @@ impl Urls {
         {
             return None;
         }
-        let mut names = super::FxHashSet::from_iter(members.iter().cloned());
+
+        let mut names = FxHashSet::from_iter(members.iter().cloned());
         for (name, urls) in &self.regular {
             if members.contains(name) {
                 continue;
             }
+
             let [url] = urls.as_slice() else {
                 return None;
             };
             if !matches!(url.parsed_url, ParsedUrl::GitDirectory(_)) {
                 return None;
             }
+
             names.insert(name.clone());
         }
+
         Some(names)
     }
 
