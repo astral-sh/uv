@@ -24,6 +24,7 @@ permissions: {}
 
 env:
   UV_LOCKED: 1
+  UV_PYTHON_DOWNLOADS_JSON_URL: ${{ github.workspace }}/crates/uv-python-managed/download-metadata.json
   RUN_ID: ${{ inputs.run }}
   RUN_ATTEMPT: ${{ inputs.run_attempt }}
   HEAD_SHA: ${{ inputs.head_sha }}
@@ -45,7 +46,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
-          sparse-checkout: scripts
+          sparse-checkout: |
+            scripts
+            crates/uv-python-managed
           persist-credentials: false
 
       - uses: $/.github/actions/setup-uv-toolchain
@@ -54,7 +57,7 @@ jobs:
         id: report
         env:
           GH_TOKEN: ${{ github.token }}
-        run: uv run --python 3.12 --script scripts/publish_test_inventory.py prepare
+        run: uv run --script scripts/publish_test_inventory.py prepare
 
   publish:
     name: Publish the PR artifact
@@ -78,7 +81,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
-          sparse-checkout: scripts
+          sparse-checkout: |
+            scripts
+            crates/uv-python-managed
           persist-credentials: false
 
       - uses: $/.github/actions/setup-uv-toolchain
@@ -99,4 +104,4 @@ jobs:
           PUBLISH_TOKEN: ${{ steps.token.outputs.token }}
           PULL_REQUEST: ${{ needs.prepare.outputs.pull-request }}
           REPORT: ${{ needs.prepare.outputs.report }}
-        run: uv run --python 3.12 --script scripts/publish_test_inventory.py publish
+        run: uv run --script scripts/publish_test_inventory.py publish
