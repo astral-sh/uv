@@ -17255,12 +17255,97 @@ fn wheel_data_preserves_existing_directory() -> Result<()> {
     Ok(())
 }
 
+/// Reject unknown installation schemes before linking the wheel's packages.
+#[test]
+fn wheel_data_unknown_scheme() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let (filename, wheel) = WheelBuilder::new(&"foo".parse()?, &"0.1.0".parse()?)
+        .files(&[
+            ("foo-0.1.0.data/purelib/helper.py", ""),
+            ("foo-0.1.0.data/unknown/file", ""),
+        ])
+        .build();
+    let path = context.temp_dir.join(filename);
+    fs::write(&path, wheel)?;
+
+    uv_snapshot!(context.filters(), context.pip_install().arg(&path), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    error: Failed to install: foo-0.1.0-py3-none-any.whl (foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl))
+      cause: The wheel is invalid: Unknown wheel data type: unknown
+    ");
+
+    assert!(!context.site_packages().join("foo").exists());
+    assert!(!context.site_packages().join("helper.py").exists());
+    assert!(!context.site_packages().join("foo-0.1.0.dist-info").exists());
+
+    Ok(())
+}
+
+/// Each entry directly under `.data` must be a directory.
+#[test]
+fn wheel_data_scheme_is_file() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let (filename, wheel) = WheelBuilder::new(&"foo".parse()?, &"0.1.0".parse()?)
+        .files(&[("foo-0.1.0.data/purelib", "")])
+        .build();
+    let path = context.temp_dir.join(filename);
+    fs::write(&path, wheel)?;
+
+    uv_snapshot!(context.filters(), context.pip_install().arg(&path), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    error: Failed to install: foo-0.1.0-py3-none-any.whl (foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl))
+      cause: The wheel is invalid: Expected a directory at `foo-0.1.0.data/purelib`
+    ");
+
+    assert!(!context.site_packages().join("foo").exists());
+    assert!(!context.site_packages().join("foo-0.1.0.dist-info").exists());
+
+    Ok(())
+}
+
+/// On a case-sensitive filesystem, `record` is a separate file listed in `RECORD`.
+#[cfg(target_os = "linux")]
+#[test]
+fn wheel_data_lowercase_record() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let (filename, wheel) = WheelBuilder::new(&"foo".parse()?, &"0.1.0".parse()?)
+        .files(&[
+            ("foo-0.1.0.dist-info/record", "extra metadata"),
+            (
+                "foo-0.1.0.data/purelib/foo-0.1.0.dist-info/Record",
+                "relocated metadata",
+            ),
+        ])
+        .build();
+    let path = context.temp_dir.join(filename);
+    fs::write(&path, wheel)?;
+
+    context.pip_install().arg(&path).assert().success();
+    let dist_info = context.site_packages().join("foo-0.1.0.dist-info");
+    assert_eq!(context.read(dist_info.join("record")), "extra metadata");
+    assert_eq!(context.read(dist_info.join("Record")), "relocated metadata");
+    context.pip_uninstall().arg("foo").assert().success();
+    assert!(!dist_info.exists());
+
+    Ok(())
+}
+
 /// Both top-level and library hooks must be able to import the wheel's modules
 /// even if installing the wheel's metadata fails.
 #[cfg(unix)]
 #[test]
 fn wheel_data_before_startup_hooks() -> Result<()> {
     let context = uv_test::test_context!("3.12");
+    // uv creates this alias on 64-bit Linux.
+    if !context.venv.join("lib64").exists() {
+        symlink("lib", context.venv.join("lib64"))?;
+    }
     let (filename, wheel) = WheelBuilder::new(&"foo".parse()?, &"0.1.0".parse()?)
         .entry_points(&["foo".to_string()])
         .files(&[
@@ -17269,7 +17354,14 @@ fn wheel_data_before_startup_hooks() -> Result<()> {
                 "foo-0.1.0.data/data/lib/python3.12/site-packages/foo_data.py",
                 "print('data')\n",
             ),
-            ("foo-0.1.0.data/purelib/b.pth", "import foo_plat\n"),
+            (
+                "foo-0.1.0.data/data/lib64/python3.12/site-packages/foo_alias.py",
+                "print('alias')\n",
+            ),
+            (
+                "foo-0.1.0.data/purelib/b.pth",
+                "import foo_plat, foo_alias\n",
+            ),
             ("foo-0.1.0.data/purelib/foo_pure.py", "print('purelib')\n"),
             ("foo-0.1.0.data/platlib/foo_plat.py", "print('platlib')\n"),
         ])
@@ -17302,6 +17394,7 @@ fn wheel_data_before_startup_hooks() -> Result<()> {
     purelib
     data
     platlib
+    alias
     ");
 
     Ok(())
@@ -17540,6 +17633,55 @@ fn wheel_data_uninstall_after_data_failure() -> Result<()> {
     Ok(())
 }
 
+/// Installing a data file and dropping a transitive dependency's REQUESTED
+/// marker can change the paths in RECORD without changing the number of rows.
+#[cfg(unix)]
+#[test]
+fn wheel_data_uninstall_after_installer_failure() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let version = "0.1.0".parse()?;
+    let (filename, wheel) = WheelBuilder::new(&"foo".parse()?, &version)
+        .files(&[
+            ("foo-0.1.0.dist-info/REQUESTED", ""),
+            ("foo-0.1.0.data/data/notes", "notes"),
+            ("foo-0.1.0.dist-info/INSTALLER/keep.txt", ""),
+        ])
+        .build();
+    fs::write(context.temp_dir.join(filename), wheel)?;
+    let (filename, wheel) = WheelBuilder::new(&"bar".parse()?, &version)
+        .requires(&["foo".parse()?])
+        .build();
+    fs::write(context.temp_dir.join(filename), wheel)?;
+
+    // A local wheel would add a uv_cache.json row before writing INSTALLER.
+    let links = FindLinksServer::new(context.temp_dir.path());
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--no-index")
+        .arg("--find-links")
+        .arg(links.url())
+        .arg("bar"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Prepared 2 packages in [TIME]
+    error: Failed to install: foo-0.1.0-py3-none-any.whl (foo==0.1.0)
+      cause: failed to rename file from [SITE_PACKAGES]/foo-0.1.0.dist-info/[TMP] to [SITE_PACKAGES]/foo-0.1.0.dist-info/INSTALLER: Is a directory (os error 21)
+    ");
+
+    let dist_info = context.site_packages().join("foo-0.1.0.dist-info");
+    assert!(!dist_info.join("REQUESTED").exists());
+    assert!(
+        !context
+            .read(dist_info.join("RECORD"))
+            .contains("/REQUESTED,")
+    );
+    assert!(context.venv.join("notes").is_file());
+    context.pip_uninstall().arg("foo").assert().success();
+    assert!(!context.venv.join("notes").exists());
+
+    Ok(())
+}
+
 /// Both .pth files and native customization modules can depend on paths added
 /// by a top-level .pth file.
 #[cfg(unix)]
@@ -17583,54 +17725,29 @@ fn wheel_data_hook_after_top_level_hook() -> Result<()> {
     Ok(())
 }
 
-/// Wheel data can follow a symlink that remains within the scheme root.
+/// Follow a symlinked parent directory but replace a symlink at the file itself.
 #[cfg(unix)]
 #[test]
 fn install_in_prefix_symlinked_wheel_data_directory() -> Result<()> {
     let context = uv_test::test_context!("3.11");
-    let wheel = context.temp_dir.join("foo-0.1.0-py3-none-any.whl");
-    let data_path = "foo-0.1.0.data/data/man/man1/foo.1";
-    let record = formatdoc! {"
-        foo-0.1.0.dist-info/METADATA,,
-        foo-0.1.0.dist-info/WHEEL,,
-        foo-0.1.0.dist-info/RECORD,,
-        {data_path},,
-    "};
-
-    let mut writer = ZipFileWriter::new(Vec::new());
-    for (name, contents) in [
-        (
-            "foo-0.1.0.dist-info/METADATA",
-            indoc! {"
-                Metadata-Version: 2.1
-                Name: foo
-                Version: 0.1.0
-            "},
-        ),
-        (
-            "foo-0.1.0.dist-info/WHEEL",
-            indoc! {"
-                Wheel-Version: 1.0
-                Root-Is-Purelib: true
-                Tag: py3-none-any
-            "},
-        ),
-        ("foo-0.1.0.dist-info/RECORD", record.as_str()),
-        (data_path, "foo manual\n"),
-    ] {
-        let entry = ZipEntryBuilder::new(name.into(), Compression::Stored);
-        block_on(writer.write_entry_whole(entry, contents.as_bytes()))?;
-    }
-    fs_err::write(&wheel, block_on(writer.close())?)?;
-
-    fs_err::create_dir_all(context.venv.join("share/man"))?;
-    symlink("share/man", context.venv.join("man"))?;
+    let (filename, wheel) = WheelBuilder::new(&"foo".parse()?, &"0.1.0".parse()?)
+        .files(&[("foo-0.1.0.data/data/man/man1/foo.1", "foo manual\n")])
+        .build();
+    let path = context.temp_dir.join(filename);
+    fs::write(&path, wheel)?;
 
     // Official Python images use an in-prefix symlink for man pages. See astral-sh/uv#21692.
+    fs::create_dir_all(context.venv.join("share/man/man1"))?;
+    symlink("share/man", context.venv.join("man"))?;
+    let original = context.temp_dir.child("original");
+    original.write_str("original")?;
+    let manual = context.venv.child("share/man/man1/foo.1");
+    symlink(original.path(), manual.path())?;
+
     uv_snapshot!(context.filters(), context.pip_install()
         .arg("--link-mode")
         .arg("copy")
-        .arg(&wheel), @"
+        .arg(&path), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -17639,10 +17756,9 @@ fn install_in_prefix_symlinked_wheel_data_directory() -> Result<()> {
      + foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl)
     ");
 
-    context
-        .venv
-        .child("share/man/man1/foo.1")
-        .assert("foo manual\n");
+    original.assert("original");
+    assert!(!manual.is_symlink());
+    manual.assert("foo manual\n");
 
     Ok(())
 }
@@ -18907,6 +19023,48 @@ fn pip_install_build_dependencies_respect_locked_versions() -> Result<()> {
      + a==0.1.0
      ~ child==0.1.0 (from file://[TEMP_DIR]/child)
      ~ parent==0.1.0 (from file://[TEMP_DIR]/)
+    ");
+
+    Ok(())
+}
+
+/// A wheel can provide the same path in multiple roots. Count it once per conflict.
+#[test]
+fn wheel_data_module_conflicts() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let (filename, wheel) = WheelBuilder::new(&"foo".parse()?, &"0.1.0".parse()?)
+        .files(&[
+            ("single.py", ""),
+            ("foo-0.1.0.data/purelib/single.py", "x = 1"),
+            ("shared/internal.py", ""),
+            ("foo-0.1.0.data/purelib/shared/internal.py", "x = 1"),
+            ("shared/public.py", ""),
+            ("foo-0.1.0.data/purelib/shared/public.py", "x = 1"),
+        ])
+        .build();
+    let foo = context.temp_dir.join(filename);
+    fs::write(&foo, wheel)?;
+    let (filename, wheel) = WheelBuilder::new(&"bar".parse()?, &"0.1.0".parse()?)
+        .files(&[("shared/public.py", "x = 100")])
+        .build();
+    let bar = context.temp_dir.join(filename);
+    fs::write(&bar, wheel)?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--preview-features")
+        .arg("detect-module-conflicts")
+        .arg(&foo)
+        .arg(&bar), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Prepared 2 packages in [TIME]
+    warning: The file `shared/public.py` is provided by more than one package, which causes an install race condition and can result in a broken module. Packages containing the file:
+    - bar (bar-0.1.0-py3-none-any.whl)
+    - foo (foo-0.1.0-py3-none-any.whl)
+    Installed 2 packages in [TIME]
+     + bar==0.1.0 (from file://[TEMP_DIR]/bar-0.1.0-py3-none-any.whl)
+     + foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl)
     ");
 
     Ok(())

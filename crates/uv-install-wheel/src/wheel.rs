@@ -10,14 +10,13 @@ use std::sync::LazyLock;
 use astral_mail_headers::Message;
 use data_encoding::BASE64URL_NOPAD;
 use fs_err as fs;
-use fs_err::{DirEntry, File};
+use fs_err::File;
 use itertools::Itertools;
 use regex_automata::dfa::{Automaton, dense};
 use regex_automata::{Input, util::syntax};
 use rustc_hash::FxHashMap;
 use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
-use walkdir::WalkDir;
 
 use uv_fs::{PortablePath, Simplified, normalize_path_under, persist_with_retry_sync, relative_to};
 use uv_pypi_types::DirectUrl;
@@ -233,103 +232,28 @@ impl DistInfoName {
 
     /// Use the spelling from the archive when a case-insensitive filesystem
     /// resolves the expected name to an entry with different capitalization.
-    fn data_dir(&self, wheel: &Path) -> Result<Option<PathBuf>, Error> {
+    pub(crate) fn data_dir_name(&self, wheel: &Path) -> Result<Option<PathBuf>, Error> {
         let name = self.0.with_extension("data");
         let expected = wheel.join(&name);
-        if !expected.is_dir() {
-            return Ok(None);
+        match fs::symlink_metadata(&expected) {
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(FormatError::WheelDataNotDirectory(name).into());
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
         }
-        if !fs::symlink_metadata(&expected)?.is_dir() {
-            return Err(FormatError::WheelDataNotDirectory(name).into());
-        }
-        let mut directory = expected;
+        let mut directory = name.clone();
         for entry in fs::read_dir(wheel)? {
             let entry = entry?;
             if entry.file_name() == name {
-                return Ok(Some(entry.path()));
+                return Ok(Some(name));
             }
             if entry.file_name().eq_ignore_ascii_case(name.as_os_str()) {
-                directory = entry.path();
+                directory = entry.file_name().into();
             }
         }
         Ok(Some(directory))
-    }
-}
-
-/// An unpacked wheel whose data directories cannot overwrite a reserved script.
-pub(crate) struct ValidatedWheel<'wheel> {
-    path: &'wheel Path,
-    dist_info_name: &'wheel DistInfoName,
-    data_dir: Option<PathBuf>,
-    nested_libraries: Vec<(PathBuf, PathBuf)>,
-}
-
-impl<'wheel> ValidatedWheel<'wheel> {
-    pub(crate) fn new(
-        layout: &Layout,
-        wheel: &'wheel Path,
-        dist_info_name: &'wheel DistInfoName,
-    ) -> Result<Self, Error> {
-        let Some(data_dir) = dist_info_name.data_dir(wheel)? else {
-            return Ok(Self {
-                path: wheel,
-                dist_info_name,
-                data_dir: None,
-                nested_libraries: Vec::new(),
-            });
-        };
-        let mut nested_libraries = Vec::new();
-        for (source, destination) in [
-            (data_dir.join("scripts"), &layout.scheme.scripts),
-            (data_dir.join("data"), &layout.scheme.data),
-        ] {
-            if !source.is_dir() {
-                continue;
-            }
-
-            for entry in WalkDir::new(&source).follow_root_links(false).min_depth(1) {
-                let entry = entry?;
-                let relative = entry
-                    .path()
-                    .strip_prefix(&source)
-                    .expect("wheel data member");
-                let target = destination.join(relative);
-                if entry.file_type().is_dir() {
-                    // A wheel can explicitly include lib/pythonX.Y/site-packages
-                    // under .data/data. Link that subtree with the other libraries.
-                    if destination == &layout.scheme.data
-                        && (target == layout.scheme.purelib || target == layout.scheme.platlib)
-                    {
-                        nested_libraries.push((entry.into_path(), target));
-                    }
-                } else {
-                    validate_data_script_destination(&target, &layout.scheme.scripts)?;
-                }
-            }
-        }
-
-        Ok(Self {
-            path: wheel,
-            dist_info_name,
-            data_dir: Some(data_dir),
-            nested_libraries,
-        })
-    }
-
-    pub(crate) fn as_path(&self) -> &Path {
-        self.path
-    }
-
-    pub(crate) fn dist_info_name(&self) -> &DistInfoName {
-        self.dist_info_name
-    }
-
-    pub(crate) fn data_dir(&self) -> Option<&Path> {
-        self.data_dir.as_deref()
-    }
-
-    pub(crate) fn nested_libraries(&self) -> &[(PathBuf, PathBuf)] {
-        &self.nested_libraries
     }
 }
 
@@ -565,36 +489,12 @@ pub(crate) enum LibKind {
 pub(crate) fn install_script(
     layout: &Layout,
     relocatable: bool,
-    site_packages: &Path,
+    path: &Path,
+    script_absolute: &Path,
     entry: &mut RecordEntry,
-    file: &DirEntry,
     linker: &mut WheelLinker<'_>,
 ) -> Result<(), Error> {
-    if file.file_type()?.is_symlink() {
-        let Ok(target) = file.path().canonicalize() else {
-            return Err(FormatError::BrokenScriptSymlink(file.path()).into());
-        };
-        if target.is_dir() {
-            return Err(FormatError::ScriptDirectorySymlink {
-                path: file.path(),
-                target,
-            }
-            .into());
-        }
-    }
-
-    let script_absolute = layout.scheme.scripts.join(file.file_name());
-    validate_data_script_destination(&script_absolute, &layout.scheme.scripts)?;
-    let script_relative =
-        pathdiff::diff_paths(&script_absolute, site_packages).ok_or_else(|| {
-            Error::Io(io::Error::other(format!(
-                "Could not find relative path for: {}",
-                script_absolute.simplified_display()
-            )))
-        })?;
-
-    let path = file.path();
-    let mut script = BufReader::new(File::open(&path)?);
+    let mut script = BufReader::new(File::open(path)?);
 
     // https://sphinx-locales.github.io/peps/pep-0427/#recommended-installer-features
     // > In wheel, scripts are packaged in {distribution}-{version}.data/scripts/.
@@ -650,7 +550,7 @@ pub(crate) fn install_script(
 
         let mut target = uv_fs::tempfile_in(&layout.scheme.scripts)?;
         let size_and_encoded_hash = if let Some(encoding) = encoding {
-            let mut encoding_source = File::open(&path)?;
+            let mut encoding_source = File::open(path)?;
             encoding_source.seek(SeekFrom::Start(encoding.start))?;
             let executable = quote_executable_for_encoded_script(&executable);
             let shebang = format_shell_shebang(&executable, relocatable);
@@ -676,15 +576,15 @@ pub(crate) fn install_script(
             permissions.set_mode(permissions.mode() | 0o111);
             target.as_file().set_permissions(permissions)?;
         }
-        persist_with_retry_sync(target, &script_absolute)?;
+        persist_with_retry_sync(target, script_absolute)?;
         Some(size_and_encoded_hash)
     } else {
         drop(script);
         #[cfg(unix)]
         {
-            let mut permissions = fs::metadata(&path)?.permissions();
+            let mut permissions = fs::metadata(path)?.permissions();
             if permissions.mode() & 0o111 == 0o111 {
-                linker.link_file(&path, &script_absolute)?;
+                linker.link_file(path, script_absolute)?;
             } else {
                 // Changing permissions on a link could modify the cached script.
                 warn!(
@@ -694,19 +594,18 @@ pub(crate) fn install_script(
                     permissions.mode()
                 );
                 let mut target = uv_fs::tempfile_in(&layout.scheme.scripts)?;
-                io::copy(&mut File::open(&path)?, &mut target)?;
+                io::copy(&mut File::open(path)?, &mut target)?;
                 permissions.set_mode(permissions.mode() | 0o111);
                 target.as_file().set_permissions(permissions)?;
-                persist_with_retry_sync(target, &script_absolute)?;
+                persist_with_retry_sync(target, script_absolute)?;
             }
         }
         #[cfg(not(unix))]
-        linker.link_file(&path, &script_absolute)?;
+        linker.link_file(path, script_absolute)?;
         None
     };
 
     // Update the entry in the `RECORD`.
-    entry.path = script_relative.portable_display().to_string();
     if let Some((size, encoded_hash)) = size_and_encoded_hash {
         entry.size = Some(size);
         entry.hash = Some(encoded_hash);
@@ -1004,8 +903,6 @@ mod test {
         format_shebang, get_script_executable, parse_email_message_file, read_record,
         write_installer_metadata, write_record,
     };
-    #[cfg(unix)]
-    use uv_fs::link::{FileLinker, LinkMode, LinkOptions, OnExistingDirectory};
 
     #[test]
     fn test_write_record_replaces_hardlink() -> Result<()> {
@@ -1022,26 +919,6 @@ mod test {
 
         cached.assert("original");
         record.assert("foo.py,,4\n");
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_data_copy_replaces_symlink() -> Result<()> {
-        let dir = assert_fs::TempDir::new()?;
-        let cached = dir.child("cached");
-        cached.write_str("original")?;
-        let destination = dir.child("destination");
-        fs_err::os::unix::fs::symlink(&cached, &destination)?;
-        let source = dir.child("source");
-        source.write_str("new")?;
-
-        let options =
-            LinkOptions::new(LinkMode::Copy).with_on_existing_directory(OnExistingDirectory::Merge);
-        FileLinker::new(options).link(&source, &destination)?;
-
-        cached.assert("original");
-        destination.assert("new");
         Ok(())
     }
 

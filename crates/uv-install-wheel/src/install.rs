@@ -11,12 +11,12 @@ use uv_distribution_filename::WheelFilename;
 use uv_pep440::Version;
 use uv_pypi_types::{DirectUrl, Metadata10};
 
-use crate::data::WheelData;
-use crate::linker::{InstallState, LinkMode, LinkPhase, WheelLinker};
+use crate::data::InstallPlan;
+use crate::linker::{InstallState, LinkMode, WheelLinker};
 use crate::record::{read_record, write_record};
 use crate::script::EntryPoints;
 use crate::wheel::{
-    DistInfoName, LibKind, ValidatedWheel, WheelFile, find_dist_info, write_installer_metadata,
+    DistInfoName, LibKind, WheelFile, find_dist_info, write_installer_metadata,
     write_script_entrypoints,
 };
 use crate::{Error, FormatError, Layout};
@@ -97,42 +97,28 @@ pub fn install_wheel<Cache: serde::Serialize, Build: serde::Serialize>(
         }
     }
 
-    // We're going step by step though
-    // https://packaging.python.org/en/latest/specifications/binary-distribution-format/#installing-a-wheel-distribution-1-0-py32-none-any-whl
-    // > 1.a Parse distribution-1.0.dist-info/WHEEL.
-    // > 1.b Check that installer is compatible with Wheel-Version. Warn if minor version is greater, abort if major version is greater.
-    // > 1.c If Root-Is-Purelib == ‘true’, unpack archive into purelib (site-packages).
-    // > 1.d Else unpack archive into platlib (site-packages).
-    let validated_wheel = ValidatedWheel::new(layout, wheel, &dist_info_name)?;
     let entry_points = EntryPoints::read(
         dist_info_path.join("entry_points.txt"),
         layout.python_version.1,
     )?;
 
     let mut record = read_record(File::open(dist_info_path.join("RECORD"))?)?;
-    let mut linker = WheelLinker::new(&validated_wheel, filename, state, link_mode);
+    let mut plan = InstallPlan::new(
+        wheel,
+        layout,
+        site_packages,
+        &dist_info_name,
+        &name,
+        &entry_points,
+        &mut record,
+    )?;
+    let mut linker = WheelLinker::new(wheel, &dist_info_name, filename, state, link_mode);
+    let has_data = plan.has_data();
 
     trace!(?name, "Extracting wheel files");
-    let data = if let Some(data_dir) = validated_wheel.data_dir() {
-        // A startup hook can import modules from any directory mapped to site-packages.
-        linker.link_root(site_packages, LinkPhase::Ordinary)?;
-        let mut data = WheelData::new(
-            layout,
-            site_packages,
-            &validated_wheel,
-            data_dir,
-            &mut record,
-        );
-        data.link_libraries(data_dir, &name, &mut linker, &mut record)?;
-        data.link_metadata(&mut linker, &mut record)?;
-        Some(data)
-    } else {
-        linker.link_root(site_packages, LinkPhase::All)?;
-        None
-    };
+    plan.link(&mut linker, &mut record)?;
     trace!(?name, "Extracted wheel files");
 
-    let installed = record.len();
     let finish = || -> Result<(), Error> {
         if entry_points.is_empty() {
             trace!(?name, "No entrypoints");
@@ -149,9 +135,7 @@ pub fn install_wheel<Cache: serde::Serialize, Build: serde::Serialize>(
             )?;
         }
 
-        if let Some(data) = data {
-            data.install_remaining(&entry_points, relocatable, &mut linker, &mut record)?;
-        }
+        plan.install_remaining(relocatable, &mut linker, &mut record)?;
 
         match installer_metadata {
             InstallerMetadata::Disabled => {}
@@ -173,11 +157,9 @@ pub fn install_wheel<Cache: serde::Serialize, Build: serde::Serialize>(
         Ok(())
     };
     if let Err(err) = finish() {
-        // A later script or data file can fail after we installed other launchers.
-        // Include successful writes in the manifest without masking the install error.
-        if validated_wheel.data_dir().is_some()
-            && record.len() != installed
-            && let Err(recovery) = write_record(site_packages, &dist_info_name, &mut record)
+        // Removing REQUESTED can offset a new row, so even a manifest
+        // of the same length can describe a different set of files.
+        if has_data && let Err(recovery) = write_record(site_packages, &dist_info_name, &mut record)
         {
             debug!("Failed to update RECORD after an installation error: {recovery}");
         }

@@ -20,7 +20,7 @@ use uv_fs::link::{
 use uv_preview::{Preview, PreviewFeature};
 use uv_warnings::warn_user;
 
-use crate::wheel::ValidatedWheel;
+use crate::wheel::DistInfoName;
 use crate::{ArchiveFileMetadata, Error};
 
 pub use uv_fs::link::LinkMode;
@@ -146,18 +146,18 @@ impl InstallState {
         };
         let paths = paths.into_inner().unwrap();
         for (relative, wheels) in &paths {
-            // Fast path: Only one package is using this module name, no conflicts.
+            // A single wheel can provide the same path at its root and in a library directory.
             let mut wheel_iter = wheels.iter();
-            let Some(first_wheel) = wheel_iter.next() else {
+            let Some((first_wheel, first_path)) = wheel_iter.next() else {
                 debug_assert!(false, "at least one wheel");
                 continue;
             };
-            if wheel_iter.next().is_none() {
+            if wheel_iter.all(|(wheel, _)| wheel == first_wheel) {
                 continue;
             }
 
             // TODO(konsti): This assumes a path is either a file or a directory in all wheels.
-            let file_type = fs_err::metadata(&first_wheel.1)?.file_type();
+            let file_type = fs_err::metadata(first_path)?.file_type();
             if file_type.is_file() {
                 // Handle conflicts between files directly in site-packages without a module
                 // directory enclosing them.
@@ -229,13 +229,13 @@ impl InstallState {
             }
         }
 
-        for (subdirectory, subdirectory_wheels) in subdirectories {
-            if subdirectory_wheels.len() == 1 {
+        for (subdirectory, providers) in subdirectories {
+            if providers.iter().map(|(wheel, _)| wheel).all_equal() {
                 continue;
             }
             // If there are directories shared between multiple wheels, recurse to check them
             // for shared files.
-            if Self::warn_directory_conflict(&subdirectory, &subdirectory_wheels)? {
+            if Self::warn_directory_conflict(&subdirectory, &providers)? {
                 return Ok(true);
             }
         }
@@ -249,20 +249,17 @@ impl InstallState {
     /// the same length, so we use this heuristic in this performance critical path to avoid
     /// reading potentially large files.
     fn warn_file_conflict(file: &Path, file_wheels: &BTreeSet<(&WheelFilename, u64)>) -> bool {
-        let Some((_, file_len)) = file_wheels.first() else {
-            debug_assert!(false, "Always at least one element");
-            return false;
-        };
-        if !file_wheels
-            .iter()
-            .any(|(_, file_len_other)| file_len_other != file_len)
+        if file_wheels.iter().map(|(_, size)| size).all_equal()
+            || file_wheels.iter().map(|(wheel, _)| wheel).all_equal()
         {
             return false;
         }
 
         let packages = file_wheels
             .iter()
-            .map(|(wheel, _)| format!("- {} ({wheel})", wheel.name))
+            .map(|(wheel, _)| wheel)
+            .dedup()
+            .map(|wheel| format!("- {} ({wheel})", wheel.name))
             .join("\n");
         warn_user!(
             "The file `{}` is provided by more than one package, \
@@ -282,16 +279,15 @@ impl InstallState {
 /// Wheels with a .data directory require a pause between the ordinary files and
 /// the startup hooks so the installer can link additional importable modules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LinkPhase {
+pub(crate) enum LinkPhase<'a> {
     All,
-    Ordinary,
+    Ordinary(&'a Path),
     Hooks,
 }
 
 struct WheelLinkPolicy<'a> {
     dist_info_name: &'a Path,
-    data_dir_name: Option<&'a Path>,
-    phase: LinkPhase,
+    phase: LinkPhase<'a>,
 }
 
 /// Whether Python runs this entry when it appears directly in site-packages.
@@ -317,7 +313,7 @@ impl WheelLinkPolicy<'_> {
     fn link_order(&self, name: &Path, is_dir: bool) -> LinkOrder {
         if is_startup_hook(name, is_dir) {
             return match self.phase {
-                LinkPhase::Ordinary => LinkOrder::Skip,
+                LinkPhase::Ordinary(_) => LinkOrder::Skip,
                 LinkPhase::All => LinkOrder::Deferred,
                 LinkPhase::Hooks => LinkOrder::Serial,
             };
@@ -329,8 +325,8 @@ impl WheelLinkPolicy<'_> {
             return LinkOrder::Serial;
         }
         // For a split install the caller handles both trees directly from the cache.
-        if self.phase == LinkPhase::Ordinary
-            && (Some(name) == self.data_dir_name || name == self.dist_info_name)
+        if let LinkPhase::Ordinary(data_dir) = self.phase
+            && (name == data_dir || name == self.dist_info_name)
         {
             LinkOrder::Skip
         } else if name == self.dist_info_name {
@@ -367,7 +363,8 @@ impl LinkPolicy for WheelLinkPolicy<'_> {
 
 /// Link the wheel root and files whose destinations are selected by the install scheme.
 pub(crate) struct WheelLinker<'a> {
-    wheel: &'a ValidatedWheel<'a>,
+    wheel: &'a Path,
+    dist_info: &'a DistInfoName,
     filename: &'a WheelFilename,
     state: &'a InstallState,
     mode: LinkMode,
@@ -377,7 +374,8 @@ pub(crate) struct WheelLinker<'a> {
 
 impl<'a> WheelLinker<'a> {
     pub(crate) fn new(
-        wheel: &'a ValidatedWheel<'a>,
+        wheel: &'a Path,
+        dist_info: &'a DistInfoName,
         filename: &'a WheelFilename,
         state: &'a InstallState,
         link_mode: Option<LinkMode>,
@@ -391,7 +389,7 @@ impl<'a> WheelLinker<'a> {
         let binaries = if mode == LinkMode::Clone
             && link_mode.is_none()
             && state.hardlink_binaries
-            && let Some(metadata) = state.archive_file_metadata(wheel.as_path())
+            && let Some(metadata) = state.archive_file_metadata(wheel)
         {
             metadata.binary_paths().map(Path::to_path_buf).collect()
         } else {
@@ -399,6 +397,7 @@ impl<'a> WheelLinker<'a> {
         };
         Self {
             wheel,
+            dist_info,
             filename,
             state,
             mode,
@@ -408,20 +407,25 @@ impl<'a> WheelLinker<'a> {
     }
 
     #[instrument(skip_all)]
-    pub(crate) fn link_root(&self, site_packages: &Path, phase: LinkPhase) -> Result<(), Error> {
+    pub(crate) fn link_root(
+        &self,
+        site_packages: &Path,
+        phase: LinkPhase<'_>,
+    ) -> Result<(), Error> {
         let policy = WheelLinkPolicy {
-            dist_info_name: self.wheel.dist_info_name().as_path(),
-            data_dir_name: self
-                .wheel
-                .data_dir()
-                .and_then(Path::file_name)
-                .map(Path::new),
+            dist_info_name: self.dist_info.as_path(),
             phase,
         };
-        let wheel = self.wheel.as_path();
-        if phase != LinkPhase::Hooks {
-            self.state
-                .register_installed_paths(wheel, self.filename, policy.data_dir_name)?;
+        let wheel = self.wheel;
+        match phase {
+            LinkPhase::All => self
+                .state
+                .register_installed_paths(wheel, self.filename, None)?,
+            LinkPhase::Ordinary(data_dir) => {
+                self.state
+                    .register_installed_paths(wheel, self.filename, Some(data_dir))?;
+            }
+            LinkPhase::Hooks => {}
         }
         let options = LinkOptions::new(self.mode)
             .with_policy(&policy)
@@ -452,7 +456,7 @@ impl<'a> WheelLinker<'a> {
     pub(crate) fn link_file(&mut self, source: &Path, destination: &Path) -> Result<(), Error> {
         if self.files.link(source, destination)? == LinkMode::Clone
             && !self.binaries.is_empty()
-            && let Ok(relative) = source.strip_prefix(self.wheel.as_path())
+            && let Ok(relative) = source.strip_prefix(self.wheel)
             && self.binaries.contains(relative)
         {
             hardlink_binary(source, destination);
