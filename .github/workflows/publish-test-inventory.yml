@@ -7,11 +7,11 @@ on:
         description: Completed CI run ID
         type: string
         required: true
-      run_attempt:
+      run-attempt:
         description: Completed CI run attempt
         type: string
         required: true
-      head_sha:
+      head-sha:
         description: Pull request head SHA tested by CI
         type: string
         required: true
@@ -26,8 +26,8 @@ env:
   UV_LOCKED: 1
   UV_PYTHON_DOWNLOADS_JSON_URL: ${{ github.workspace }}/crates/uv-python-managed/download-metadata.json
   RUN_ID: ${{ inputs.run }}
-  RUN_ATTEMPT: ${{ inputs.run_attempt }}
-  HEAD_SHA: ${{ inputs.head_sha }}
+  RUN_ATTEMPT: ${{ inputs.run-attempt }}
+  HEAD_SHA: ${{ inputs.head-sha }}
 
 jobs:
   prepare:

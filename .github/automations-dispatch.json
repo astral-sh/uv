@@ -46,8 +46,8 @@
       "workflow": "publish-test-inventory.yml",
       "inputs": {
         "run": "/workflow_run/id",
-        "run_attempt": "/workflow_run/run_attempt",
-        "head_sha": "/workflow_run/head_sha"
+        "run-attempt": "/workflow_run/run_attempt",
+        "head-sha": "/workflow_run/head_sha"
       }
     },
     {
