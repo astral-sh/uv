@@ -31,17 +31,11 @@ use crate::resolver::{
 };
 use crate::universal_marker::UniversalMarker;
 
-/// Account for both the lookup keys and the saved graphs. A single fork can
-/// contain thousands of packages and edges, so counting entries alone would
-/// give a poor estimate of the memory retained by the cache.
-const MAX_GRAPH_ITEMS: usize = 131_072;
-
 /// Solved registry graphs shared by the forks of one resolution.
 pub(super) struct RegistryCache {
     /// Workspace members and Git packages have to be resolved in each fork.
     local_packages: FxHashSet<PackageName>,
     entries: FxHashMap<RegistryKey, RegistryFragment>,
-    remaining_items: usize,
 }
 
 /// The parts of the fork that determine which registry versions PubGrub will select.
@@ -203,7 +197,6 @@ impl RegistryCache {
         Some(Box::new(Self {
             local_packages,
             entries: FxHashMap::default(),
-            remaining_items: MAX_GRAPH_ITEMS,
         }))
     }
 
@@ -267,10 +260,7 @@ impl RegistryCache {
         let mut queue = vec![(state.priorities.get(&store[first]), first)];
         for (&id, &(priority, _)) in solution.undecided_packages() {
             let package = &store[id];
-            if !self.is_registry_package(package)
-                || priority != state.priorities.get(package)
-                || queue.len() == MAX_GRAPH_ITEMS
-            {
+            if !self.is_registry_package(package) || priority != state.priorities.get(package) {
                 return None;
             }
 
@@ -417,7 +407,7 @@ impl RegistryCache {
         pending: Option<PendingFragment>,
     ) {
         if preferences_changed {
-            self.clear();
+            self.entries.clear();
             return;
         }
 
@@ -425,37 +415,12 @@ impl RegistryCache {
             return;
         };
 
-        // Charge for the whole resolution before allocating the smaller registry graph.
-        let items = key.fixed_names.len()
-            + key.candidates.len()
-            + versions.len()
-            + resolution.nodes.len()
-            + resolution.edges.len();
-        if items > MAX_GRAPH_ITEMS {
-            return;
+        if self.has_only_registry_dependencies(resolver, resolution)
+            && let Some(fragment) =
+                RegistryFragment::from_resolution(&self.local_packages, resolution, versions)
+        {
+            self.entries.insert(key, fragment);
         }
-
-        if !self.has_only_registry_dependencies(resolver, resolution) {
-            return;
-        }
-
-        let Some(fragment) =
-            RegistryFragment::from_resolution(&self.local_packages, resolution, versions)
-        else {
-            return;
-        };
-
-        if items > self.remaining_items {
-            self.clear();
-        }
-
-        self.entries.insert(key, fragment);
-        self.remaining_items -= items;
-    }
-
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.remaining_items = MAX_GRAPH_ITEMS;
     }
 
     /// Check every registry release considered during the search. Even a
