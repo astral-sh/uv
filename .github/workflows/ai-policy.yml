@@ -22,28 +22,16 @@ on:
         options:
           - bot:ai-policy-comment
           - bot:ai-policy-close
-      # Remove these aliases once all dispatchers send kebab-case inputs.
-      pull_request:
-        description: "Legacy alias for pull-request"
-        required: false
-        type: number
-      head_sha:
-        description: "Legacy alias for head-sha"
-        required: false
-        type: string
 
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ inputs.issue || inputs.pull-request || inputs.pull_request }}
+  group: ${{ github.workflow }}-${{ inputs.issue || inputs.pull-request }}
   cancel-in-progress: false
 
 jobs:
   apply:
-    if: >-
-      github.repository == 'astral-sh/uv' && github.ref == 'refs/heads/main' &&
-      !(inputs.pull-request && inputs.pull_request) &&
-      !(inputs.head-sha && inputs.head_sha)
+    if: github.repository == 'astral-sh/uv' && github.ref == 'refs/heads/main'
     runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-2' || 'ubuntu-slim' }}
     environment:
       name: automations
@@ -67,5 +55,5 @@ jobs:
         uses: astral-sh/github-actions/ai-policy@a1219d234dc374e5d5724f1295a66c59dd51e6d2 # 2026.12.19.0
         with:
           token: ${{ steps.token.outputs.token }}
-          number: ${{ inputs.issue || inputs.pull-request || inputs.pull_request }}
+          number: ${{ inputs.issue || inputs.pull-request }}
           label: ${{ inputs.label }}
