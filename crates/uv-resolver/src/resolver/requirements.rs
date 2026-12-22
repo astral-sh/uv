@@ -1,10 +1,12 @@
 //! Expand requirements before lowering them into PubGrub dependencies.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::{iter, slice};
 
 use either::Either;
+use indexmap::IndexSet;
 use rustc_hash::FxHashSet;
 use tracing::trace;
 
@@ -13,14 +15,10 @@ use uv_distribution_types::Requirement;
 use uv_normalize::{ExtraName, PackageName};
 use uv_pep440::Version;
 use uv_pep508::MarkerTree;
-use uv_pypi_types::ConflictItemRef;
+use uv_pypi_types::{ConflictItem, ConflictItemRef};
 
-use crate::resolver::expansion::Applicability;
-
-/// Run the filters on every visit when their trace messages are visible.
-pub(super) fn is_tracing_skipped_requirements() -> bool {
-    tracing::enabled!(tracing::Level::TRACE)
-}
+use crate::python_requirement::PythonRequirement;
+use crate::resolver::environment::ResolverEnvironment;
 
 /// The dependency scope whose requirements are being expanded.
 #[derive(Clone, Copy)]
@@ -63,24 +61,124 @@ impl<'a> RequirementContext<'a> {
     }
 }
 
+/// A question whose answer can change when we expand the same requirement in
+/// another fork. A skipped requirement matters just as much as an included one.
+#[derive(Eq, Hash, PartialEq)]
+pub(super) enum RequirementCheck {
+    RequiresPython { marker: MarkerTree, excluded: bool },
+    Marker { marker: MarkerTree, included: bool },
+    Group { group: ConflictItem, included: bool },
+}
+
+/// The distinct checks made while expanding a single dependency list.
+///
+/// Several lazy iterators borrow the expander at the same time. They record
+/// checks as they yield requirements, so we only borrow the set for each insert.
+#[derive(Default)]
+pub(super) struct CheckRecorder {
+    checks: RefCell<IndexSet<RequirementCheck>>,
+}
+
+impl CheckRecorder {
+    fn record(&self, check: RequirementCheck) {
+        self.checks.borrow_mut().insert(check);
+    }
+
+    /// Keep the order of the first occurrence of each check. We only need
+    /// sequential access when replaying them, so we can drop the hash table.
+    pub(super) fn finish(self) -> Box<[RequirementCheck]> {
+        self.checks.into_inner().into_iter().collect()
+    }
+}
+
 /// Applies overrides, exclusions, extra activation, and constraints within a resolver fork.
 pub(super) struct RequirementExpander<'a> {
     constraints: &'a Constraints,
     modifiers: &'a DependencyModifiers,
-    env: Applicability<'a>,
+    env: &'a ResolverEnvironment,
+    python_requirement: &'a PythonRequirement,
+    recorder: Option<&'a CheckRecorder>,
 }
 
 impl<'a> RequirementExpander<'a> {
     pub(super) fn new(
         constraints: &'a Constraints,
         modifiers: &'a DependencyModifiers,
-        env: Applicability<'a>,
+        env: &'a ResolverEnvironment,
+        python_requirement: &'a PythonRequirement,
     ) -> Self {
         Self {
             constraints,
             modifiers,
             env,
+            python_requirement,
+            recorder: None,
         }
+    }
+
+    pub(super) fn with_recorder(self, recorder: &'a CheckRecorder) -> Self {
+        Self {
+            recorder: Some(recorder),
+            ..self
+        }
+    }
+
+    /// In a platform-specific resolution we evaluate markers against a concrete
+    /// environment. Those evaluations aren't among the checks we record.
+    pub(super) fn is_universal(&self) -> bool {
+        self.env.marker_environment().is_none()
+    }
+
+    /// Does this fork make the same decisions as the fork that recorded these checks?
+    ///
+    /// Stop at the first disagreement. Subsequent checks may depend on an extra
+    /// that this fork would never activate.
+    pub(super) fn agrees_with(&self, checks: &[RequirementCheck]) -> bool {
+        checks.iter().all(|check| match *check {
+            RequirementCheck::RequiresPython { marker, excluded } => {
+                self.excluded_by_python(marker) == excluded
+            }
+            RequirementCheck::Marker { marker, included } => {
+                self.included_by_marker(marker) == included
+            }
+            RequirementCheck::Group {
+                ref group,
+                included,
+            } => self.included_by_group(group.as_ref()) == included,
+        })
+    }
+
+    fn excluded_by_python(&self, marker: MarkerTree) -> bool {
+        let excluded = self.python_requirement.to_marker_tree().is_disjoint(marker);
+
+        if let Some(recorder) = self.recorder {
+            recorder.record(RequirementCheck::RequiresPython { marker, excluded });
+        }
+
+        excluded
+    }
+
+    fn included_by_marker(&self, marker: MarkerTree) -> bool {
+        let included = self.env.included_by_marker(marker);
+
+        if let Some(recorder) = self.recorder {
+            recorder.record(RequirementCheck::Marker { marker, included });
+        }
+
+        included
+    }
+
+    fn included_by_group(&self, group: ConflictItemRef<'_>) -> bool {
+        let included = self.env.included_by_group(group);
+
+        if let Some(recorder) = self.recorder {
+            recorder.record(RequirementCheck::Group {
+                group: group.to_owned(),
+                included,
+            });
+        }
+
+        included
     }
 
     /// Expand applicable dependencies, including recursively activated extras and constraints.
@@ -108,7 +206,6 @@ impl<'a> RequirementExpander<'a> {
             return Either::Left(requirements);
         }
 
-        let env = &self.env;
         let mut requirements = requirements.collect::<Vec<_>>();
 
         // Transitively process all extras that are recursively included, starting with the current
@@ -156,8 +253,8 @@ impl<'a> RequirementExpander<'a> {
                     .marker
                     .simplify_extras(slice::from_ref(&extra))
                     .simplify_not_extras_with(|candidate| candidate != &extra);
-                if env.excluded_by_python(applicable_marker)
-                    || !env.included_by_marker(applicable_marker)
+                if self.excluded_by_python(applicable_marker)
+                    || !self.included_by_marker(applicable_marker)
                 {
                     continue;
                 }
@@ -238,31 +335,33 @@ impl<'a> RequirementExpander<'a> {
         requirement: &Requirement,
         extra: Option<&ExtraName>,
     ) -> bool {
-        let env = &self.env;
+        let env = self.env;
+        let python_requirement = self.python_requirement;
+
         // If the requirement isn't relevant for the current platform, skip it.
         let extras = extra.map_or(&[][..], slice::from_ref);
         if !requirement.evaluate_markers(env.marker_environment(), extras) {
             return false;
         }
         if let Some(source_extra) = extra
-            && !env.included_by_group(ConflictItemRef::from((&requirement.name, source_extra)))
+            && !self.included_by_group(ConflictItemRef::from((&requirement.name, source_extra)))
         {
             return false;
         }
 
         // If the requirement would not be selected with any Python version
         // supported by the root, skip it.
-        if env.excluded_by_python(requirement.marker) {
+        if self.excluded_by_python(requirement.marker) {
             trace!(
                 "Skipping {requirement} because of Requires-Python: {requires_python}",
-                requires_python = env.python_requirement.target(),
+                requires_python = python_requirement.target(),
             );
             return false;
         }
 
         // If we're in a fork in universal mode, ignore any dependency that isn't part of
         // this fork (but will be part of another fork).
-        if !env.included_by_marker(requirement.marker) {
+        if !self.included_by_marker(requirement.marker) {
             trace!("Skipping {requirement} because of {env}");
             return false;
         }

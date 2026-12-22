@@ -76,6 +76,7 @@ use crate::resolver::batch_prefetch::BatchPrefetcher;
 use crate::resolver::derivation::DerivationChainBuilder;
 pub use crate::resolver::environment::ResolverEnvironment;
 use crate::resolver::environment::{fork_by_marker, fork_version_by_python_requirement};
+use crate::resolver::expansion::ExpansionCache;
 pub(crate) use crate::resolver::fork_map::{ForkMap, ForkSet};
 pub use crate::resolver::index::InMemoryIndex;
 use crate::resolver::index::ParsedVariantsJsonResponse;
@@ -445,13 +446,13 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             &self.git,
         );
 
-        let mut cache = expansion::ExpansionCache::default();
+        let mut expansions = ExpansionCache::default();
         'FORK: while let Some(fork) = forked_states.pop() {
-            let mut directories = SelectedDirectories::default();
             if !forked_states.is_empty() {
-                cache.enable();
+                expansions.enable();
             }
 
+            let mut directories = SelectedDirectories::default();
             let mut state = self.materialize_fork(fork, incompatibility_arena, requests)?;
             if let Some(split) = state.env.end_user_fork_display() {
                 let requires_python = state.python_requirement.target();
@@ -750,7 +751,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
 
                 // Retrieve that package dependencies.
                 let forked_deps = self.get_dependencies_forking(
-                    &mut cache,
+                    &mut expansions,
                     next_id,
                     next_package,
                     &version,
@@ -2034,7 +2035,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
     /// Given a candidate package and version, return its dependencies.
     fn get_dependencies_forking(
         &self,
-        cache: &mut expansion::ExpansionCache,
+        expansions: &mut ExpansionCache,
         id: Id<PubGrubPackage>,
         package: &PubGrubPackage,
         version: &Version,
@@ -2044,7 +2045,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         pubgrub: &State<UvDependencyProvider>,
     ) -> Result<ForkedDependencies, ResolveError> {
         let dependencies = self.get_dependencies(
-            cache,
+            expansions,
             id,
             package,
             version,
@@ -2071,7 +2072,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
     #[instrument(skip_all, fields(%package, %version))]
     fn get_dependencies(
         &self,
-        cache: &mut expansion::ExpansionCache,
+        expansions: &mut ExpansionCache,
         id: Id<PubGrubPackage>,
         package: &PubGrubPackage,
         version: &Version,
@@ -2085,7 +2086,8 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                 let expander = RequirementExpander::new(
                     &self.constraints,
                     &self.modifiers,
-                    expansion::Applicability::new(env, python_requirement),
+                    env,
+                    python_requirement,
                 );
                 let requirements = expander.expand(&self.requirements, RequirementContext::Root);
 
@@ -2157,7 +2159,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                 };
 
                 return Ok(self.dependencies_from_metadata(
-                    cache,
+                    expansions,
                     &response,
                     package,
                     name,
@@ -2253,7 +2255,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
     /// Expand the selected distribution's metadata for the requested package, extra, or group.
     fn dependencies_from_metadata(
         &self,
-        cache: &mut expansion::ExpansionCache,
+        expansions: &mut ExpansionCache,
         response: &Arc<MetadataResponse>,
         package: &PubGrubPackage,
         name: &PackageName,
@@ -2312,23 +2314,25 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                 RequirementContext::Package { name, version },
             ),
         };
-        let applicability = expansion::Applicability::new(env, python_requirement);
-        let dependencies = cache
-            .expand(package, version, response, applicability, |env| {
-                let expander = RequirementExpander::new(&self.constraints, &self.modifiers, env);
-                let requirements = expander.expand(requirements, context);
 
-                PubGrubDependency::from_requirements(
-                    &self.conflicts,
-                    requirements,
-                    kind.group(),
-                    Some(package),
-                )
-            })
-            .map(|mut dependencies| {
-                dependencies.extend(system_dependencies);
-                dependencies
-            });
+        let expander =
+            RequirementExpander::new(&self.constraints, &self.modifiers, env, python_requirement);
+        let dependencies = expansions.expand(package, version, response, expander, |expander| {
+            let requirements = expander.expand(requirements, context);
+            PubGrubDependency::from_requirements(
+                &self.conflicts,
+                requirements,
+                kind.group(),
+                Some(package),
+            )
+        });
+
+        // System dependencies depend on the selected index, which can vary across forks.
+        let dependencies = dependencies.map(|mut dependencies| {
+            dependencies.extend(system_dependencies);
+            dependencies
+        });
+
         Dependencies::from_requirements(dependencies)
     }
 
