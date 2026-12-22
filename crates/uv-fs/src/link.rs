@@ -217,6 +217,7 @@ impl LinkPolicy for DefaultLinkPolicy {
 }
 
 /// Options for directory link operations.
+#[derive(Clone, Copy)]
 pub struct LinkOptions<'a> {
     /// The linking strategy to use.
     mode: LinkMode,

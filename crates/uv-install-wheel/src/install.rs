@@ -5,20 +5,17 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use fs_err::File;
-use tracing::{debug, instrument, trace};
+use tracing::instrument;
 
 use uv_distribution_filename::WheelFilename;
 use uv_pep440::Version;
 use uv_pypi_types::{DirectUrl, Metadata10};
 
-use crate::data::InstallPlan;
 use crate::linker::{InstallState, LinkMode, WheelLinker};
-use crate::record::{read_record, write_record};
+use crate::plan::InstallPlan;
+use crate::record::{InstalledRecord, read_record};
 use crate::script::EntryPoints;
-use crate::wheel::{
-    DistInfoName, LibKind, WheelFile, find_dist_info, write_installer_metadata,
-    write_script_entrypoints,
-};
+use crate::wheel::{DistInfoName, LibKind, WheelFile, find_dist_info, write_installer_metadata};
 use crate::{Error, FormatError, Layout};
 
 /// The installer metadata to write for a wheel.
@@ -102,8 +99,11 @@ pub fn install_wheel<Cache: serde::Serialize, Build: serde::Serialize>(
         layout.python_version.1,
     )?;
 
-    let mut record = read_record(File::open(dist_info_path.join("RECORD"))?)?;
-    let mut plan = InstallPlan::new(
+    let mut record = InstalledRecord::new(
+        site_packages.join(dist_info_name.as_path()),
+        read_record(File::open(dist_info_path.join("RECORD"))?)?,
+    );
+    let plan = InstallPlan::new(
         wheel,
         layout,
         site_packages,
@@ -112,62 +112,22 @@ pub fn install_wheel<Cache: serde::Serialize, Build: serde::Serialize>(
         &entry_points,
         &mut record,
     )?;
-    let mut linker = WheelLinker::new(wheel, &dist_info_name, filename, state, link_mode);
-    let has_data = plan.has_data();
-
-    trace!(?name, "Extracting wheel files");
-    plan.link(&mut linker, &mut record)?;
-    trace!(?name, "Extracted wheel files");
-
-    let finish = || -> Result<(), Error> {
-        if entry_points.is_empty() {
-            trace!(?name, "No entrypoints");
-        } else {
-            trace!(?name, "Writing entrypoints");
-
-            fs_err::create_dir_all(&layout.scheme.scripts)?;
-            write_script_entrypoints(
-                layout,
-                relocatable,
+    plan.register(state, filename)?;
+    let mut linker = WheelLinker::new(wheel, state, link_mode);
+    let result = plan
+        .install(&mut linker, relocatable, &mut record)
+        .and_then(|()| match installer_metadata {
+            InstallerMetadata::Disabled => Ok(()),
+            InstallerMetadata::Direct | InstallerMetadata::Transitive => write_installer_metadata(
                 site_packages,
-                &entry_points,
-                &mut record,
-            )?;
-        }
-
-        plan.install_remaining(relocatable, &mut linker, &mut record)?;
-
-        match installer_metadata {
-            InstallerMetadata::Disabled => {}
-            InstallerMetadata::Direct | InstallerMetadata::Transitive => {
-                trace!(?name, "Writing installer metadata");
-                write_installer_metadata(
-                    site_packages,
-                    &dist_info_name,
-                    installer_metadata == InstallerMetadata::Direct,
-                    direct_url,
-                    cache_info,
-                    build_info,
-                    installer,
-                    &mut record,
-                )?;
-            }
-        }
-
-        Ok(())
-    };
-    if let Err(err) = finish() {
-        // Removing REQUESTED can offset a new row, so even a manifest
-        // of the same length can describe a different set of files.
-        if has_data && let Err(recovery) = write_record(site_packages, &dist_info_name, &mut record)
-        {
-            debug!("Failed to update RECORD after an installation error: {recovery}");
-        }
-        return Err(err);
-    }
-
-    trace!(?name, "Writing record");
-    write_record(site_packages, &dist_info_name, &mut record)?;
-
-    Ok(())
+                &dist_info_name,
+                installer_metadata == InstallerMetadata::Direct,
+                direct_url,
+                cache_info,
+                build_info,
+                installer,
+                &mut record.entries,
+            ),
+        });
+    record.finish(result)
 }

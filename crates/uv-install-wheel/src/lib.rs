@@ -23,9 +23,9 @@ pub use uninstall::{Uninstall, uninstall_egg, uninstall_legacy_editable, uninsta
 pub use wheel::{WheelFile, reserved_script_name, validate_and_heal_record};
 
 mod archive;
-mod data;
 mod install;
 mod linker;
+mod plan;
 mod record;
 mod requested;
 mod script;

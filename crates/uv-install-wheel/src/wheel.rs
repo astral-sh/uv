@@ -229,32 +229,6 @@ impl DistInfoName {
     pub(crate) fn as_path(&self) -> &Path {
         &self.0
     }
-
-    /// Use the spelling from the archive when a case-insensitive filesystem
-    /// resolves the expected name to an entry with different capitalization.
-    pub(crate) fn data_dir_name(&self, wheel: &Path) -> Result<Option<PathBuf>, Error> {
-        let name = self.0.with_extension("data");
-        let expected = wheel.join(&name);
-        match fs::symlink_metadata(&expected) {
-            Ok(metadata) if !metadata.is_dir() => {
-                return Err(FormatError::WheelDataNotDirectory(name).into());
-            }
-            Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err.into()),
-        }
-        let mut directory = name.clone();
-        for entry in fs::read_dir(wheel)? {
-            let entry = entry?;
-            if entry.file_name() == name {
-                return Ok(Some(name));
-            }
-            if entry.file_name().eq_ignore_ascii_case(name.as_os_str()) {
-                directory = entry.file_name().into();
-            }
-        }
-        Ok(Some(directory))
-    }
 }
 
 pub(crate) fn validate_data_script_destination(

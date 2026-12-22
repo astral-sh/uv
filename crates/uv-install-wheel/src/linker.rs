@@ -1,6 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
-use std::fs::FileType;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -14,13 +12,12 @@ use tracing::{debug, instrument};
 use uv_distribution_filename::WheelFilename;
 use uv_fs::Simplified;
 use uv_fs::link::{
-    CopyLocks, FileLinker, LinkAction, LinkOptions, LinkOrder, LinkPolicy, OnExistingDirectory,
-    link_dir, try_hardlink_atomic,
+    CopyLocks, FileLinker, LinkOptions, OnExistingDirectory, link_dir, try_hardlink_atomic,
 };
 use uv_preview::{Preview, PreviewFeature};
 use uv_warnings::warn_user;
 
-use crate::wheel::DistInfoName;
+use crate::plan::WheelRoot;
 use crate::{ArchiveFileMetadata, Error};
 
 pub use uv_fs::link::LinkMode;
@@ -83,7 +80,7 @@ impl InstallState {
 
     /// Register top-level paths before linking, as macOS can clone a whole
     /// directory without visiting its contents.
-    fn register_installed_paths(
+    pub(crate) fn register_installed_paths(
         &self,
         wheel: &Path,
         filename: &WheelFilename,
@@ -276,98 +273,10 @@ impl InstallState {
     }
 }
 
-/// Wheels with a .data directory require a pause between the ordinary files and
-/// the startup hooks so the installer can link additional importable modules.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LinkPhase<'a> {
-    All,
-    Ordinary(&'a Path),
-    Hooks,
-}
-
-struct WheelLinkPolicy<'a> {
-    dist_info_name: &'a Path,
-    phase: LinkPhase<'a>,
-}
-
-/// Whether Python runs this entry when it appears directly in site-packages.
-pub(crate) fn is_startup_hook(name: &Path, is_dir: bool) -> bool {
-    let is_customization = |module: &OsStr| module == "sitecustomize" || module == "usercustomize";
-    if is_dir {
-        return is_customization(name.as_os_str());
-    }
-    match name.extension().and_then(OsStr::to_str) {
-        Some("pth" | "start") => true,
-        Some(ext) if ext.eq_ignore_ascii_case("py") || ext.eq_ignore_ascii_case("pyc") => {
-            name.file_stem().is_some_and(is_customization)
-        }
-        // Extension modules can carry an ABI tag, e.g. sitecustomize.abi3.so.
-        Some(ext) if ext.eq_ignore_ascii_case("so") || ext.eq_ignore_ascii_case("pyd") => {
-            name.file_prefix().is_some_and(is_customization)
-        }
-        _ => false,
-    }
-}
-
-impl WheelLinkPolicy<'_> {
-    fn link_order(&self, name: &Path, is_dir: bool) -> LinkOrder {
-        if is_startup_hook(name, is_dir) {
-            return match self.phase {
-                LinkPhase::Ordinary(_) => LinkOrder::Skip,
-                LinkPhase::All => LinkOrder::Deferred,
-                LinkPhase::Hooks => LinkOrder::Serial,
-            };
-        }
-        if self.phase == LinkPhase::Hooks {
-            return LinkOrder::Skip;
-        }
-        if !is_dir {
-            return LinkOrder::Serial;
-        }
-        // For a split install the caller handles both trees directly from the cache.
-        if let LinkPhase::Ordinary(data_dir) = self.phase
-            && (name == data_dir || name == self.dist_info_name)
-        {
-            LinkOrder::Skip
-        } else if name == self.dist_info_name {
-            LinkOrder::Last
-        } else if name
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("egg-info"))
-        {
-            LinkOrder::Serial
-        } else {
-            LinkOrder::Parallel
-        }
-    }
-}
-
-impl LinkPolicy for WheelLinkPolicy<'_> {
-    fn can_clone_root(&self) -> bool {
-        self.phase == LinkPhase::All
-    }
-
-    fn order(&self, name: &Path, file_type: FileType) -> LinkOrder {
-        self.link_order(name, file_type.is_dir())
-    }
-
-    fn action(&self, path: &Path) -> LinkAction {
-        // We rewrite RECORD during installation, so it must be independent of the cache.
-        if path.ends_with("RECORD") {
-            LinkAction::Copy
-        } else {
-            LinkAction::Default
-        }
-    }
-}
-
 /// Link the wheel root and files whose destinations are selected by the install scheme.
 pub(crate) struct WheelLinker<'a> {
     wheel: &'a Path,
-    dist_info: &'a DistInfoName,
-    filename: &'a WheelFilename,
-    state: &'a InstallState,
-    mode: LinkMode,
+    options: LinkOptions<'a>,
     files: FileLinker<'a>,
     binaries: FxHashSet<PathBuf>,
 }
@@ -375,8 +284,6 @@ pub(crate) struct WheelLinker<'a> {
 impl<'a> WheelLinker<'a> {
     pub(crate) fn new(
         wheel: &'a Path,
-        dist_info: &'a DistInfoName,
-        filename: &'a WheelFilename,
         state: &'a InstallState,
         link_mode: Option<LinkMode>,
     ) -> Self {
@@ -397,10 +304,7 @@ impl<'a> WheelLinker<'a> {
         };
         Self {
             wheel,
-            dist_info,
-            filename,
-            state,
-            mode,
+            options,
             files: FileLinker::new(options),
             binaries,
         }
@@ -410,47 +314,19 @@ impl<'a> WheelLinker<'a> {
     pub(crate) fn link_root(
         &self,
         site_packages: &Path,
-        phase: LinkPhase<'_>,
+        root: &WheelRoot<'_>,
     ) -> Result<(), Error> {
-        let policy = WheelLinkPolicy {
-            dist_info_name: self.dist_info.as_path(),
-            phase,
-        };
-        let wheel = self.wheel;
-        match phase {
-            LinkPhase::All => self
-                .state
-                .register_installed_paths(wheel, self.filename, None)?,
-            LinkPhase::Ordinary(data_dir) => {
-                self.state
-                    .register_installed_paths(wheel, self.filename, Some(data_dir))?;
-            }
-            LinkPhase::Hooks => {}
-        }
-        let options = LinkOptions::new(self.mode)
-            .with_policy(&policy)
-            .with_copy_locks(self.state.copy_locks())
-            .with_on_existing_directory(OnExistingDirectory::Merge);
-        if link_dir(wheel, site_packages, &options)? == LinkMode::Clone {
+        let options = self.options.with_policy(root);
+        if link_dir(self.wheel, site_packages, &options)? == LinkMode::Clone {
             for relative in &self.binaries {
-                // A hardlink can create the target even if this pass skipped it.
-                let mut components = relative.iter();
-                if let Some(name) = components.next()
-                    && policy.link_order(Path::new(name), components.next().is_some())
-                        != LinkOrder::Skip
-                {
-                    hardlink_binary(&wheel.join(relative), &site_packages.join(relative));
+                if root.includes(relative) {
+                    hardlink_binary(&self.wheel.join(relative), &site_packages.join(relative));
                 }
             }
             // CPython uses directory mtimes to invalidate its import caches.
             update_site_packages_mtime(site_packages);
         }
         Ok(())
-    }
-
-    pub(crate) fn register_library(&self, source: &Path) -> Result<(), Error> {
-        self.state
-            .register_installed_paths(source, self.filename, None)
     }
 
     pub(crate) fn link_file(&mut self, source: &Path, destination: &Path) -> Result<(), Error> {

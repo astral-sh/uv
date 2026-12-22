@@ -17395,7 +17395,8 @@ fn wheel_data_lowercase_record() -> Result<()> {
 }
 
 /// Both top-level and library hooks must be able to import the wheel's modules
-/// even if installing the wheel's metadata fails.
+/// even if installing the wheel's metadata fails. Only the initializer from
+/// purelib imports the helper that the wheel ships at its root.
 #[cfg(unix)]
 #[test]
 fn wheel_data_before_startup_hooks() -> Result<()> {
@@ -17408,6 +17409,12 @@ fn wheel_data_before_startup_hooks() -> Result<()> {
         .entry_points(&["foo".to_string()])
         .files(&[
             ("a.pth", "import foo_pure, foo_data\n"),
+            ("sitecustomize/__init__.py", ""),
+            ("sitecustomize/helper.py", "print('customize')\n"),
+            (
+                "foo-0.1.0.data/purelib/sitecustomize/__init__.py",
+                "from . import helper\n",
+            ),
             (
                 "foo-0.1.0.data/data/lib/python3.12/site-packages/foo_data.py",
                 "print('data')\n",
@@ -17453,6 +17460,7 @@ fn wheel_data_before_startup_hooks() -> Result<()> {
     data
     platlib
     alias
+    customize
     ");
 
     Ok(())
@@ -19162,6 +19170,11 @@ fn wheel_data_module_conflicts() -> Result<()> {
      + bar==0.1.0 (from file://[TEMP_DIR]/bar-0.1.0-py3-none-any.whl)
      + foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl)
     ");
+
+    assert_eq!(
+        context.read(context.site_packages().join("single.py")),
+        "x = 1"
+    );
 
     Ok(())
 }
