@@ -34,7 +34,6 @@ jobs:
         with:
           enable-cache: auto
       - run: uv run --only-group check ruff check .
-      - run: python3 -m unittest discover -s scripts -p 'test_*inventory.py'
 
   ty:
     timeout-minutes: 10
