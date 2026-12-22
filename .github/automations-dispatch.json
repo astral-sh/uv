@@ -1,6 +1,5 @@
 {
   "version": 2,
-  "pull_request_input_case": "kebab-case",
   "repositories": {
     "uv": {
       "name": "astral-sh/uv",

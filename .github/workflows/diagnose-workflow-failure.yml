@@ -10,7 +10,12 @@ on:
         type: string
       head-sha:
         description: "The failed workflow run head SHA"
-        required: true
+        required: false
+        type: string
+      # Keep the old name until cached dispatch policies expire.
+      head_sha:
+        description: "Legacy alias for head-sha"
+        required: false
         type: string
 
 permissions: {}
@@ -21,7 +26,10 @@ env:
 
 jobs:
   diagnose:
-    if: github.repository == 'astral-sh/uv' || github.repository == 'astral-sh/uv-dev'
+    if: >-
+      (github.repository == 'astral-sh/uv' || github.repository == 'astral-sh/uv-dev') &&
+      (inputs.head-sha || inputs.head_sha) &&
+      !(inputs.head-sha && inputs.head_sha)
     permissions:
       actions: read
       contents: read
@@ -34,7 +42,7 @@ jobs:
       OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
     with:
       run: ${{ inputs.run }}
-      head-sha: ${{ inputs.head-sha }}
+      head-sha: ${{ inputs.head-sha || inputs.head_sha }}
 
   retry:
     needs: diagnose
@@ -71,7 +79,7 @@ jobs:
         env:
           DIAGNOSED_ATTEMPT: ${{ needs.diagnose.outputs.attempt }}
           GH_TOKEN: ${{ steps.token.outputs.token }}
-          HEAD_SHA: ${{ inputs.head-sha }}
+          HEAD_SHA: ${{ inputs.head-sha || inputs.head_sha }}
           RUN_ID: ${{ inputs.run }}
         run: |
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" \

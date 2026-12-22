@@ -19,11 +19,28 @@ on:
         description: "The previous base SHA from the signed base-change event"
         required: false
         type: string
+      # Remove these aliases once all dispatchers send kebab-case inputs.
+      pull_request:
+        description: "Legacy alias for pull-request"
+        required: false
+        type: string
+      head_sha:
+        description: "Legacy alias for head-sha"
+        required: false
+        type: string
+      base_previous_ref:
+        description: "Legacy alias for base-previous-ref"
+        required: false
+        type: string
+      base_previous_sha:
+        description: "Legacy alias for base-previous-sha"
+        required: false
+        type: string
 
 permissions: {}
 
 concurrency:
-  group: pull-request-conflicts-${{ inputs.pull-request || 'main' }}
+  group: pull-request-conflicts-${{ inputs.pull-request || inputs.pull_request || 'main' }}
   cancel-in-progress: false
 
 env:
@@ -32,7 +49,12 @@ env:
 jobs:
   identify:
     name: Identify conflicted pull requests
-    if: github.repository == 'astral-sh/uv' || github.repository == 'astral-sh/uv-dev'
+    if: >-
+      (github.repository == 'astral-sh/uv' || github.repository == 'astral-sh/uv-dev') &&
+      !(inputs.pull-request && inputs.pull_request) &&
+      !(inputs.head-sha && inputs.head_sha) &&
+      !(inputs.base-previous-ref && inputs.base_previous_ref) &&
+      !(inputs.base-previous-sha && inputs.base_previous_sha)
     runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-2' || 'ubuntu-slim' }}
     timeout-minutes: 5
     permissions:
@@ -55,10 +77,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          EXPECTED_HEAD_SHA: ${{ inputs.head-sha }}
-          BASE_PREVIOUS_REF: ${{ inputs.base-previous-ref }}
-          BASE_PREVIOUS_SHA: ${{ inputs.base-previous-sha }}
-          PULL_REQUEST_NUMBER: ${{ inputs.pull-request }}
+          EXPECTED_HEAD_SHA: ${{ inputs.head-sha || inputs.head_sha }}
+          BASE_PREVIOUS_REF: ${{ inputs.base-previous-ref || inputs.base_previous_ref }}
+          BASE_PREVIOUS_SHA: ${{ inputs.base-previous-sha || inputs.base_previous_sha }}
+          PULL_REQUEST_NUMBER: ${{ inputs.pull-request || inputs.pull_request }}
         run: |
           if [ -n "$PULL_REQUEST_NUMBER" ]; then
             if ! [[ "$PULL_REQUEST_NUMBER" =~ ^[1-9][0-9]*$ ]] || ! [[ "$EXPECTED_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
@@ -168,9 +190,9 @@ jobs:
       head-repository: ${{ matrix.head_repository }}
 
   remove-rebase-label:
-    name: "Remove rebase label from pull request #${{ inputs.pull-request }}"
+    name: "Remove rebase label from pull request #${{ inputs.pull-request || inputs.pull_request }}"
     needs: rebase-and-push
-    if: inputs.pull-request != ''
+    if: (inputs.pull-request || inputs.pull_request) != ''
     runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-2' || 'ubuntu-slim' }}
     timeout-minutes: 5
     permissions:
@@ -179,7 +201,7 @@ jobs:
       - name: Remove rebase label
         env:
           GH_TOKEN: ${{ github.token }}
-          PULL_REQUEST_NUMBER: ${{ inputs.pull-request }}
+          PULL_REQUEST_NUMBER: ${{ inputs.pull-request || inputs.pull_request }}
         run: |
           rebase_requested=$(
             gh api "repos/$GITHUB_REPOSITORY/issues/$PULL_REQUEST_NUMBER" \
