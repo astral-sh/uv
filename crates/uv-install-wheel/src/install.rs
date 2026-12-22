@@ -5,19 +5,19 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use fs_err::File;
-use tracing::{instrument, trace};
+use tracing::{debug, instrument, trace};
 
 use uv_distribution_filename::WheelFilename;
-use uv_fs::link::LinkPhase;
 use uv_pep440::Version;
 use uv_pypi_types::{DirectUrl, Metadata10};
 
-use crate::linker::{InstallState, LinkMode, link_wheel_files};
+use crate::data::WheelData;
+use crate::linker::{InstallState, LinkMode, LinkPhase, WheelLinker};
 use crate::record::{read_record, write_record};
 use crate::script::EntryPoints;
 use crate::wheel::{
-    DistInfoName, LibKind, ValidatedWheel, WheelFile, find_dist_info, install_data,
-    install_libraries, write_installer_metadata, write_script_entrypoints,
+    DistInfoName, LibKind, ValidatedWheel, WheelFile, find_dist_info, write_installer_metadata,
+    write_script_entrypoints,
 };
 use crate::{Error, FormatError, Layout};
 
@@ -109,93 +109,79 @@ pub fn install_wheel<Cache: serde::Serialize, Build: serde::Serialize>(
         layout.python_version.1,
     )?;
 
-    // Startup hooks can import modules from .data/purelib or .data/platlib. Those modules
-    // are only importable once install_libraries has moved them into site-packages.
-    let link = |phase| {
-        link_wheel_files(
-            link_mode,
+    let mut record = read_record(File::open(dist_info_path.join("RECORD"))?)?;
+    let mut linker = WheelLinker::new(&validated_wheel, filename, state, link_mode);
+
+    trace!(?name, "Extracting wheel files");
+    let data = if let Some(data_dir) = validated_wheel.data_dir() {
+        // A startup hook can import modules from any directory mapped to site-packages.
+        linker.link_root(site_packages, LinkPhase::Ordinary)?;
+        let mut data = WheelData::new(
+            layout,
             site_packages,
             &validated_wheel,
-            state,
-            filename,
-            phase,
-        )
-    };
-    trace!(?name, "Extracting wheel files");
-    if validated_wheel.has_library_data() {
-        link(LinkPhase::Ordinary)?;
+            data_dir,
+            &mut record,
+        );
+        data.link_libraries(data_dir, &name, &mut linker, &mut record)?;
+        data.link_metadata(&mut linker, &mut record)?;
+        Some(data)
     } else {
-        link(LinkPhase::All)?;
-    }
-
-    // Read the RECORD file.
-    let mut record_file = File::open(dist_info_path.join("RECORD"))?;
-    let mut record = read_record(&mut record_file)?;
-
-    let data_dir = site_packages.join(dist_info_name.data_dir_name());
-    if validated_wheel.has_library_data() {
-        install_libraries(layout, site_packages, &data_dir, &mut record, || {
-            link(LinkPhase::Deferred)
-        })
-        .and_then(|()| link(LinkPhase::Last))
-        .inspect_err(|_| validated_wheel.remove_staged_data(&data_dir))?;
-
-        // The wheel's RECORD still points into .data. Uninstall needs the relocated
-        // paths even if creating a launcher or installing the remaining data fails.
-        write_record(site_packages, &dist_info_name, &mut record)?;
-    }
+        linker.link_root(site_packages, LinkPhase::All)?;
+        None
+    };
     trace!(?name, "Extracted wheel files");
 
-    if entry_points.is_empty() {
-        trace!(?name, "No entrypoints");
-    } else {
-        trace!(?name, "Writing entrypoints");
+    let installed = record.len();
+    let finish = || -> Result<(), Error> {
+        if entry_points.is_empty() {
+            trace!(?name, "No entrypoints");
+        } else {
+            trace!(?name, "Writing entrypoints");
 
-        fs_err::create_dir_all(&layout.scheme.scripts)?;
-        write_script_entrypoints(
-            layout,
-            relocatable,
-            site_packages,
-            &entry_points,
-            &mut record,
-        )?;
-    }
-
-    // 2.a Unpacked archive includes distribution-1.0.dist-info/ and (if there is data) distribution-1.0.data/.
-    // 2.b Move each subtree of distribution-1.0.data/ onto its destination path. Each subdirectory of distribution-1.0.data/ is a key into a dict of destination directories, such as distribution-1.0.data/(purelib|platlib|headers|scripts|data). The initially supported paths are taken from distutils.command.install.
-    if data_dir.is_dir() {
-        install_data(
-            layout,
-            relocatable,
-            site_packages,
-            &data_dir,
-            &name,
-            &entry_points,
-            &mut record,
-        )?;
-        // 2.c If applicable, update scripts starting with #!python to point to the correct interpreter.
-        // Script are unsupported through data
-        // 2.e Remove empty distribution-1.0.data directory.
-        fs_err::remove_dir_all(data_dir)?;
-    } else {
-        trace!(?name, "No data");
-    }
-
-    match installer_metadata {
-        InstallerMetadata::Disabled => {}
-        InstallerMetadata::Direct | InstallerMetadata::Transitive => {
-            trace!(?name, "Writing installer metadata");
-            write_installer_metadata(
+            fs_err::create_dir_all(&layout.scheme.scripts)?;
+            write_script_entrypoints(
+                layout,
+                relocatable,
                 site_packages,
-                &dist_info_name,
-                installer_metadata == InstallerMetadata::Direct,
-                direct_url,
-                cache_info,
-                build_info,
-                installer,
+                &entry_points,
                 &mut record,
             )?;
         }
+
+        if let Some(data) = data {
+            data.install_remaining(&entry_points, relocatable, &mut linker, &mut record)?;
+        }
+
+        match installer_metadata {
+            InstallerMetadata::Disabled => {}
+            InstallerMetadata::Direct | InstallerMetadata::Transitive => {
+                trace!(?name, "Writing installer metadata");
+                write_installer_metadata(
+                    site_packages,
+                    &dist_info_name,
+                    installer_metadata == InstallerMetadata::Direct,
+                    direct_url,
+                    cache_info,
+                    build_info,
+                    installer,
+                    &mut record,
+                )?;
+            }
+        }
+
+        Ok(())
+    };
+    if let Err(err) = finish() {
+        // A later script or data file can fail after we installed other launchers.
+        // Include successful writes in the manifest without masking the install error.
+        if validated_wheel.data_dir().is_some()
+            && record.len() != installed
+            && let Err(recovery) = write_record(site_packages, &dist_info_name, &mut record)
+        {
+            debug!("Failed to update RECORD after an installation error: {recovery}");
+        }
+        return Err(err);
     }
 
     trace!(?name, "Writing record");

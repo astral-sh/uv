@@ -23,6 +23,7 @@ pub use uninstall::{Uninstall, uninstall_egg, uninstall_legacy_editable, uninsta
 pub use wheel::{WheelFile, reserved_script_name, validate_and_heal_record};
 
 mod archive;
+mod data;
 mod install;
 mod linker;
 mod record;
@@ -51,8 +52,7 @@ pub enum Error {
     Format(#[from] FormatError),
     #[error(transparent)]
     Io(#[from] io::Error),
-    /// Doesn't follow file name schema
-    #[error("Failed to move data files")]
+    #[error("Failed to install wheel files")]
     WalkDir(#[from] walkdir::Error),
     #[error("`RECORD` file is invalid")]
     RecordCsv(#[from] csv::Error),

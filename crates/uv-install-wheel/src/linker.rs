@@ -8,13 +8,13 @@ use std::time::SystemTime;
 
 use fs_err as fs;
 use itertools::Itertools;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::{debug, instrument};
 
 use uv_distribution_filename::WheelFilename;
 use uv_fs::Simplified;
 use uv_fs::link::{
-    CopyLocks, LinkAction, LinkOptions, LinkOrder, LinkPhase, LinkPolicy, OnExistingDirectory,
+    CopyLocks, FileLinker, LinkAction, LinkOptions, LinkOrder, LinkPolicy, OnExistingDirectory,
     link_dir, try_hardlink_atomic,
 };
 use uv_preview::{Preview, PreviewFeature};
@@ -87,6 +87,7 @@ impl InstallState {
         &self,
         wheel: &Path,
         filename: &WheelFilename,
+        exclude: Option<&Path>,
     ) -> Result<(), Error> {
         let Some(paths) = &self.site_packages_paths else {
             return Ok(());
@@ -94,6 +95,9 @@ impl InstallState {
         debug_assert!(wheel.is_absolute());
         for entry in fs::read_dir(wheel)? {
             let entry = entry?;
+            if exclude.is_some_and(|name| name == Path::new(&entry.file_name())) {
+                continue;
+            }
             paths
                 .lock()
                 .unwrap()
@@ -275,43 +279,66 @@ impl InstallState {
     }
 }
 
-/// Link order and mutable files for an unpacked wheel.
+/// Wheels with a .data directory require a pause between the ordinary files and
+/// the startup hooks so the installer can link additional importable modules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinkPhase {
+    All,
+    Ordinary,
+    Hooks,
+}
+
 struct WheelLinkPolicy<'a> {
     dist_info_name: &'a Path,
-    data_dir_name: PathBuf,
+    data_dir_name: Option<&'a Path>,
+    phase: LinkPhase,
 }
 
 /// Whether Python runs this entry when it appears directly in site-packages.
 pub(crate) fn is_startup_hook(name: &Path, is_dir: bool) -> bool {
-    // Startup hooks can import modules from paths added by .pth files, so defer them together.
     let is_customization = |module: &OsStr| module == "sitecustomize" || module == "usercustomize";
     if is_dir {
-        is_customization(name.as_os_str())
-    } else {
-        match name.extension().and_then(OsStr::to_str) {
-            Some("pth" | "start") => true,
-            Some("py" | "pyc") => name.file_stem().is_some_and(is_customization),
-            _ => false,
+        return is_customization(name.as_os_str());
+    }
+    match name.extension().and_then(OsStr::to_str) {
+        Some("pth" | "start") => true,
+        Some(ext) if ext.eq_ignore_ascii_case("py") || ext.eq_ignore_ascii_case("pyc") => {
+            name.file_stem().is_some_and(is_customization)
         }
+        // Extension modules can carry an ABI tag, e.g. sitecustomize.abi3.so.
+        Some(ext) if ext.eq_ignore_ascii_case("so") || ext.eq_ignore_ascii_case("pyd") => {
+            name.file_prefix().is_some_and(is_customization)
+        }
+        _ => false,
     }
 }
 
 impl WheelLinkPolicy<'_> {
     fn link_order(&self, name: &Path, is_dir: bool) -> LinkOrder {
         if is_startup_hook(name, is_dir) {
-            LinkOrder::Deferred
-        } else if !is_dir {
-            LinkOrder::Serial
+            return match self.phase {
+                LinkPhase::Ordinary => LinkOrder::Skip,
+                LinkPhase::All => LinkOrder::Deferred,
+                LinkPhase::Hooks => LinkOrder::Serial,
+            };
+        }
+        if self.phase == LinkPhase::Hooks {
+            return LinkOrder::Skip;
+        }
+        if !is_dir {
+            return LinkOrder::Serial;
+        }
+        // For a split install the caller handles both trees directly from the cache.
+        if self.phase == LinkPhase::Ordinary
+            && (Some(name) == self.data_dir_name || name == self.dist_info_name)
+        {
+            LinkOrder::Skip
         } else if name == self.dist_info_name {
             LinkOrder::Last
         } else if name
-            .as_os_str()
-            .eq_ignore_ascii_case(self.data_dir_name.as_os_str())
-            || name
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("egg-info"))
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("egg-info"))
         {
-            // A failed install can leave metadata or staged files that affect a retry.
             LinkOrder::Serial
         } else {
             LinkOrder::Parallel
@@ -320,6 +347,10 @@ impl WheelLinkPolicy<'_> {
 }
 
 impl LinkPolicy for WheelLinkPolicy<'_> {
+    fn can_clone_root(&self) -> bool {
+        self.phase == LinkPhase::All
+    }
+
     fn order(&self, name: &Path, file_type: FileType) -> LinkOrder {
         self.link_order(name, file_type.is_dir())
     }
@@ -334,87 +365,113 @@ impl LinkPolicy for WheelLinkPolicy<'_> {
     }
 }
 
-/// Link the selected top-level entries of a wheel into site-packages.
-#[instrument(skip_all)]
-pub(crate) fn link_wheel_files(
-    link_mode: Option<LinkMode>,
-    site_packages: impl AsRef<Path>,
-    wheel: &ValidatedWheel<'_>,
-    state: &InstallState,
-    filename: &WheelFilename,
-    phase: LinkPhase,
-) -> Result<(), Error> {
-    let policy = WheelLinkPolicy {
-        dist_info_name: wheel.dist_info_name().as_path(),
-        data_dir_name: wheel.dist_info_name().data_dir_name(),
-    };
-    let wheel = wheel.as_path();
-    let site_packages = site_packages.as_ref();
-    if matches!(phase, LinkPhase::All | LinkPhase::Ordinary) {
-        state.register_installed_paths(wheel, filename)?;
-    }
-
-    let options = LinkOptions::new(link_mode.unwrap_or_default())
-        .with_policy(&policy)
-        .with_phase(phase)
-        .with_copy_locks(state.copy_locks())
-        .with_on_existing_directory(OnExistingDirectory::Merge);
-    let used_link_mode = link_dir(wheel, site_packages, &options)?;
-
-    if used_link_mode == LinkMode::Clone {
-        // On macOS, clonefile can clone a whole directory in one call. Use the paths
-        // recorded at extraction time so we don't have to walk the cloned tree.
-        if phase != LinkPhase::Last
-            && state.hardlink_binaries
-            && link_mode.is_none()
-            && let Some(metadata) = state.archive_file_metadata(wheel)
-        {
-            hardlink_binary_files(wheel, site_packages, &metadata, &policy, phase);
-        }
-
-        // The directory mtime is not updated when cloning and the mtime is
-        // used by CPython's import mechanisms to determine if it should look
-        // for new packages in a directory. Force an update so packages are
-        // importable without manual cache invalidation.
-        //
-        // <https://github.com/python/cpython/blob/8336cb2b6f428246803b02a4e97fce49d0bb1e09/Lib/importlib/_bootstrap_external.py#L1601>
-        update_site_packages_mtime(site_packages);
-    }
-
-    Ok(())
+/// Link the wheel root and files whose destinations are selected by the install scheme.
+pub(crate) struct WheelLinker<'a> {
+    wheel: &'a ValidatedWheel<'a>,
+    filename: &'a WheelFilename,
+    state: &'a InstallState,
+    mode: LinkMode,
+    files: FileLinker<'a>,
+    binaries: FxHashSet<PathBuf>,
 }
 
-/// Share executable and native-library inodes while leaving ordinary files cloned.
-fn hardlink_binary_files(
-    wheel: &Path,
-    site_packages: &Path,
-    metadata: &ArchiveFileMetadata,
-    policy: &WheelLinkPolicy<'_>,
-    phase: LinkPhase,
-) {
-    for relative in metadata.binary_paths() {
-        // An executable startup hook must not be hardlinked before its dependencies.
-        if phase != LinkPhase::All {
-            let mut components = relative.iter();
-            let Some(name) = components.next() else {
-                continue;
-            };
-            if !phase.includes(policy.link_order(Path::new(name), components.next().is_some())) {
-                continue;
+impl<'a> WheelLinker<'a> {
+    pub(crate) fn new(
+        wheel: &'a ValidatedWheel<'a>,
+        filename: &'a WheelFilename,
+        state: &'a InstallState,
+        link_mode: Option<LinkMode>,
+    ) -> Self {
+        let mode = link_mode.unwrap_or_default();
+        let options = LinkOptions::new(mode)
+            .with_copy_locks(state.copy_locks())
+            .with_on_existing_directory(OnExistingDirectory::Merge);
+        // The binary preview is opt-in and only applies to implicit clones. Keep
+        // archive paths so files under .data can use their actual destinations.
+        let binaries = if mode == LinkMode::Clone
+            && link_mode.is_none()
+            && state.hardlink_binaries
+            && let Some(metadata) = state.archive_file_metadata(wheel.as_path())
+        {
+            metadata.binary_paths().map(Path::to_path_buf).collect()
+        } else {
+            FxHashSet::default()
+        };
+        Self {
+            wheel,
+            filename,
+            state,
+            mode,
+            files: FileLinker::new(options),
+            binaries,
+        }
+    }
+
+    #[instrument(skip_all)]
+    pub(crate) fn link_root(&self, site_packages: &Path, phase: LinkPhase) -> Result<(), Error> {
+        let policy = WheelLinkPolicy {
+            dist_info_name: self.wheel.dist_info_name().as_path(),
+            data_dir_name: self
+                .wheel
+                .data_dir()
+                .and_then(Path::file_name)
+                .map(Path::new),
+            phase,
+        };
+        let wheel = self.wheel.as_path();
+        if phase != LinkPhase::Hooks {
+            self.state
+                .register_installed_paths(wheel, self.filename, policy.data_dir_name)?;
+        }
+        let options = LinkOptions::new(self.mode)
+            .with_policy(&policy)
+            .with_copy_locks(self.state.copy_locks())
+            .with_on_existing_directory(OnExistingDirectory::Merge);
+        if link_dir(wheel, site_packages, &options)? == LinkMode::Clone {
+            for relative in &self.binaries {
+                // A hardlink can create the target even if this pass skipped it.
+                let mut components = relative.iter();
+                if let Some(name) = components.next()
+                    && policy.link_order(Path::new(name), components.next().is_some())
+                        != LinkOrder::Skip
+                {
+                    hardlink_binary(&wheel.join(relative), &site_packages.join(relative));
+                }
             }
+            // CPython uses directory mtimes to invalidate its import caches.
+            update_site_packages_mtime(site_packages);
         }
-        let source = wheel.join(relative);
-        match try_hardlink_atomic(&source, &site_packages.join(relative)) {
-            Ok(true) => {}
-            Ok(false) => debug!(
-                "Could not hardlink `{}`, keeping the clone",
-                source.display()
-            ),
-            Err(err) => debug!(
-                "Could not replace the clone of `{}` with a hardlink: {err}",
-                source.display()
-            ),
+        Ok(())
+    }
+
+    pub(crate) fn register_library(&self, source: &Path) -> Result<(), Error> {
+        self.state
+            .register_installed_paths(source, self.filename, None)
+    }
+
+    pub(crate) fn link_file(&mut self, source: &Path, destination: &Path) -> Result<(), Error> {
+        if self.files.link(source, destination)? == LinkMode::Clone
+            && !self.binaries.is_empty()
+            && let Ok(relative) = source.strip_prefix(self.wheel.as_path())
+            && self.binaries.contains(relative)
+        {
+            hardlink_binary(source, destination);
         }
+        Ok(())
+    }
+}
+
+fn hardlink_binary(source: &Path, destination: &Path) {
+    match try_hardlink_atomic(source, destination) {
+        Ok(true) => {}
+        Ok(false) => debug!(
+            "Could not hardlink `{}`, keeping the clone",
+            source.display()
+        ),
+        Err(err) => debug!(
+            "Could not replace the clone of `{}` with a hardlink: {err}",
+            source.display()
+        ),
     }
 }
 

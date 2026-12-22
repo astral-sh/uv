@@ -71,7 +71,7 @@ pub(crate) fn write_record(
     dist_info_name: &DistInfoName,
     record: &mut [RecordEntry],
 ) -> Result<(), Error> {
-    // A file relocated from `.data` can link the installed RECORD back to the wheel cache.
+    // An existing RECORD may be hardlinked to another installation or the cache.
     // Write a new file in the same directory so we can replace the link atomically.
     let dist_info = site_packages.join(dist_info_name.as_path());
     let mut temp_file = uv_fs::tempfile_in(&dist_info)?;

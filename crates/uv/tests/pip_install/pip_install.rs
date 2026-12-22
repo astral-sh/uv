@@ -17236,7 +17236,26 @@ fn reserved_script_name() -> Result<()> {
     Ok(())
 }
 
-/// A startup hook must be able to import modules from both wheel library directories
+/// A wheel without data must leave a matching directory in site-packages untouched.
+#[test]
+fn wheel_data_preserves_existing_directory() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let (filename, wheel) = WheelBuilder::new(&"foo".parse()?, &"0.1.0".parse()?).build();
+    let path = context.temp_dir.join(filename);
+    fs::write(&path, wheel)?;
+
+    let library = context.site_packages().join("foo-0.1.0.data/purelib");
+    fs::create_dir_all(&library)?;
+    fs::write(library.join("keep.txt"), "keep")?;
+
+    context.pip_install().arg(&path).assert().success();
+    assert_eq!(context.read(library.join("keep.txt")), "keep");
+    assert!(!context.site_packages().join("keep.txt").exists());
+
+    Ok(())
+}
+
+/// Both top-level and library hooks must be able to import the wheel's modules
 /// even if installing the wheel's metadata fails.
 #[cfg(unix)]
 #[test]
@@ -17245,7 +17264,12 @@ fn wheel_data_before_startup_hooks() -> Result<()> {
     let (filename, wheel) = WheelBuilder::new(&"foo".parse()?, &"0.1.0".parse()?)
         .entry_points(&["foo".to_string()])
         .files(&[
-            ("foo.pth", "import foo_pure, foo_plat\n"),
+            ("a.pth", "import foo_pure, foo_data\n"),
+            (
+                "foo-0.1.0.data/data/lib/python3.12/site-packages/foo_data.py",
+                "print('data')\n",
+            ),
+            ("foo-0.1.0.data/purelib/b.pth", "import foo_plat\n"),
             ("foo-0.1.0.data/purelib/foo_pure.py", "print('purelib')\n"),
             ("foo-0.1.0.data/platlib/foo_plat.py", "print('platlib')\n"),
         ])
@@ -17255,7 +17279,7 @@ fn wheel_data_before_startup_hooks() -> Result<()> {
     let script = context.venv.child("bin/foo");
     script.write_str("original command")?;
 
-    // A regular file blocks creation of the metadata directory after the hook is linked.
+    // A regular file blocks creation of the metadata directory after the hooks are linked.
     fs::write(context.site_packages().join("foo-0.1.0.dist-info"), "")?;
     uv_snapshot!(context.filters(), context.pip_install()
         .arg("--link-mode")
@@ -17266,8 +17290,7 @@ fn wheel_data_before_startup_hooks() -> Result<()> {
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
     error: Failed to install: foo-0.1.0-py3-none-any.whl (foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl))
-      cause: Failed to create directory `[SITE_PACKAGES]/foo-0.1.0.dist-info/`
-      cause: failed to create directory `[SITE_PACKAGES]/foo-0.1.0.dist-info/`: File exists (os error 17)
+      cause: failed to create directory `[SITE_PACKAGES]/foo-0.1.0.dist-info`: File exists (os error 17)
     ");
 
     script.assert("original command");
@@ -17277,13 +17300,56 @@ fn wheel_data_before_startup_hooks() -> Result<()> {
     exit_code: 0 (success)
     ----- stdout -----
     purelib
+    data
     platlib
     ");
 
     Ok(())
 }
 
-/// A failed relocation must leave startup hooks inactive and allow a rebuilt wheel
+/// With `--target`, the data directory also serves as an import root.
+#[cfg(unix)]
+#[test]
+fn wheel_data_before_target_startup_hooks() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_python_names()
+        .with_filtered_virtualenv_bin()
+        .with_filtered_exe_suffix();
+    let (filename, wheel) = WheelBuilder::new(&"foo".parse()?, &"0.1.0".parse()?)
+        .files(&[
+            ("foo-0.1.0.data/purelib/foo.pth", "import foo_helper\n"),
+            ("foo-0.1.0.data/data/foo_helper.py", "print('helper')\n"),
+        ])
+        .build();
+    let path = context.temp_dir.join(filename);
+    fs::write(&path, wheel)?;
+
+    fs::write(context.site_packages().join("foo-0.1.0.dist-info"), "")?;
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--target")
+        .arg(context.site_packages())
+        .arg("--link-mode")
+        .arg("copy")
+        .arg(&path), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: .venv/[BIN]/[PYTHON]
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    error: Failed to install: foo-0.1.0-py3-none-any.whl (foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl))
+      cause: failed to create directory `[SITE_PACKAGES]/foo-0.1.0.dist-info`: File exists (os error 17)
+    ");
+
+    uv_snapshot!(context.python_command().arg("-c").arg("pass"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    helper
+    ");
+
+    Ok(())
+}
+
+/// A failed library install must leave startup hooks inactive and allow a rebuilt wheel
 /// of the same version to install with a different set of library files.
 #[cfg(unix)]
 #[test]
@@ -17300,7 +17366,7 @@ fn wheel_data_relocation_failure() -> Result<()> {
     let path = context.temp_dir.join(filename);
     fs::write(&path, wheel)?;
 
-    // The file blocks the package's final destination but allows staging in .data.
+    // A regular file blocks creation of the package directory.
     fs::write(context.site_packages().join("foo_plat"), "")?;
     uv_snapshot!(context.filters(), context.pip_install().arg(&path), @"
     exit_code: 2 (failure)
@@ -17338,14 +17404,69 @@ fn wheel_data_relocation_failure() -> Result<()> {
     Ok(())
 }
 
-/// Uninstall needs the relocated hook's path in RECORD even if writing a launcher fails.
+/// Uninstall after a partial metadata copy must remove the library hook but leave
+/// the directory that blocked the copy intact.
+#[cfg(unix)]
+#[test]
+fn wheel_data_uninstall_after_metadata_failure() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let (filename, wheel) = WheelBuilder::new(&"foo".parse()?, &"0.1.0".parse()?)
+        .files(&[
+            ("foo-0.1.0.data/purelib/foo.pth", "import foo\n"),
+            // A bundled RECORD must never be used as the installed manifest.
+            (
+                "foo-0.1.0.data/purelib/foo-0.1.0.dist-info/RECORD",
+                "keep.txt,,\n",
+            ),
+            ("foo-0.1.0.dist-info/extra.txt", "metadata"),
+        ])
+        .build();
+    let path = context.temp_dir.join(filename);
+    fs::write(&path, wheel)?;
+
+    let site_packages = context.site_packages();
+    let blocker = site_packages.join("foo-0.1.0.dist-info/extra.txt");
+    fs::create_dir_all(&blocker)?;
+    fs::write(blocker.join("keep.txt"), "keep")?;
+    fs::write(site_packages.join("keep.txt"), "keep")?;
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--link-mode")
+        .arg("copy")
+        .arg(&path), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    warning: Failed to uninstall package at `[SITE_PACKAGES]/foo-0.1.0.dist-info` due to missing `RECORD` file. Installation may result in an incomplete environment.
+    Uninstalled 1 package in [TIME]
+    error: Failed to install: foo-0.1.0-py3-none-any.whl (foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl))
+      cause: Failed to copy to `[SITE_PACKAGES]/foo-0.1.0.dist-info/extra.txt`
+      cause: failed to rename file from [SITE_PACKAGES]/foo-0.1.0.dist-info/[TMP] to [SITE_PACKAGES]/foo-0.1.0.dist-info/extra.txt: Is a directory (os error 21)
+    ");
+
+    assert!(site_packages.join("foo.pth").is_file());
+    context.pip_uninstall().arg("foo").assert().success();
+    assert!(!site_packages.join("foo").exists());
+    assert!(!site_packages.join("foo.pth").exists());
+    assert_eq!(context.read(blocker.join("keep.txt")), "keep");
+    assert_eq!(context.read(site_packages.join("keep.txt")), "keep");
+
+    Ok(())
+}
+
+/// When launcher creation fails, uninstall must remove the library hook and a
+/// rebuilt wheel must be able to replace the assets directory with a file.
 #[cfg(unix)]
 #[test]
 fn wheel_data_uninstall_after_launcher_failure() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let (filename, wheel) = WheelBuilder::new(&"foo".parse()?, &"0.1.0".parse()?)
         .entry_points(&["foo".to_string()])
-        .files(&[("foo-0.1.0.data/purelib/foo.pth", "import foo\n")])
+        .files(&[
+            ("foo-0.1.0.data/purelib/foo.pth", "import foo\n"),
+            ("foo-0.1.0.data/purelib/assets/config.json", "{}"),
+            ("foo-0.1.0.data/data/notes", "notes"),
+        ])
         .build();
     let path = context.temp_dir.join(filename);
     fs::write(&path, wheel)?;
@@ -17362,14 +17483,65 @@ fn wheel_data_uninstall_after_launcher_failure() -> Result<()> {
 
     let site_packages = context.site_packages();
     assert!(site_packages.join("foo.pth").is_file());
+    assert!(site_packages.join("assets/config.json").is_file());
     context.pip_uninstall().arg("foo").assert().success();
     assert!(!site_packages.join("foo").exists());
     assert!(!site_packages.join("foo.pth").exists());
+    assert!(!site_packages.join("foo-0.1.0.data").exists());
+
+    fs::remove_dir(context.venv.join("bin/foo"))?;
+    let (_, wheel) = WheelBuilder::new(&"foo".parse()?, &"0.1.0".parse()?)
+        .files(&[("foo-0.1.0.data/purelib/assets", "new")])
+        .build();
+    fs::write(&path, wheel)?;
+    context
+        .pip_install()
+        .arg("--reinstall")
+        .arg(&path)
+        .assert()
+        .success();
+    assert_eq!(context.read(site_packages.join("assets")), "new");
 
     Ok(())
 }
 
-/// A hook from purelib can depend on a path added by a top-level .pth file.
+/// A later data file can fail after the installer has generated a console script.
+#[cfg(unix)]
+#[test]
+fn wheel_data_uninstall_after_data_failure() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let (filename, wheel) = WheelBuilder::new(&"foo".parse()?, &"0.1.0".parse()?)
+        .entry_points(&["foo".to_string()])
+        .files(&[("foo-0.1.0.data/data/notes", "notes")])
+        .build();
+    let path = context.temp_dir.join(filename);
+    fs::write(&path, wheel)?;
+
+    let blocker = context.venv.child("notes/keep.txt");
+    blocker.write_str("keep")?;
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--link-mode")
+        .arg("copy")
+        .arg(&path), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    error: Failed to install: foo-0.1.0-py3-none-any.whl (foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl))
+      cause: Failed to copy to `[VENV]/notes`
+      cause: failed to rename file from [VENV]/[TMP] to [VENV]/notes: Is a directory (os error 21)
+    ");
+
+    assert!(context.venv.join("bin/foo").is_file());
+    context.pip_uninstall().arg("foo").assert().success();
+    assert!(!context.venv.join("bin/foo").exists());
+    blocker.assert("keep");
+
+    Ok(())
+}
+
+/// Both .pth files and native customization modules can depend on paths added
+/// by a top-level .pth file.
 #[cfg(unix)]
 #[test]
 fn wheel_data_hook_after_top_level_hook() -> Result<()> {
@@ -17379,16 +17551,17 @@ fn wheel_data_hook_after_top_level_hook() -> Result<()> {
             ("a.pth", "extras\n"),
             ("extras/foo_helper.py", ""),
             ("foo-0.1.0.data/purelib/b.pth", "import foo_helper\n"),
+            ("foo-0.1.0.data/platlib/sitecustomize.abi3.so", ""),
         ])
         .build();
     let path = context.temp_dir.join(filename);
     fs::write(&path, wheel)?;
 
-    // Cleanup must leave files that predate the merge into .data alone.
-    let data_dir = context.site_packages().join("foo-0.1.0.data");
-    fs::create_dir(&data_dir)?;
-    fs::write(data_dir.join("unrelated"), "keep")?;
-    fs::create_dir(context.site_packages().join("a.pth"))?;
+    let site_packages = context.site_packages();
+    let library = site_packages.join("foo-0.1.0.data/purelib");
+    fs::create_dir_all(&library)?;
+    fs::write(library.join("b.pth"), "keep")?;
+    fs::create_dir(site_packages.join("a.pth"))?;
     uv_snapshot!(context.filters(), context.pip_install()
         .arg("--link-mode")
         .arg("copy")
@@ -17402,10 +17575,10 @@ fn wheel_data_hook_after_top_level_hook() -> Result<()> {
       cause: failed to rename file from [SITE_PACKAGES]/[TMP] to [SITE_PACKAGES]/a.pth: Is a directory (os error 21)
     ");
 
-    assert!(!context.site_packages().join("b.pth").exists());
-    assert!(!context.site_packages().join("foo-0.1.0.dist-info").exists());
-    assert!(!data_dir.join("purelib").exists());
-    assert_eq!(context.read(data_dir.join("unrelated")), "keep");
+    assert_eq!(context.read(library.join("b.pth")), "keep");
+    assert!(!site_packages.join("b.pth").exists());
+    assert!(!site_packages.join("sitecustomize.abi3.so").exists());
+    assert!(!site_packages.join("foo-0.1.0.dist-info").exists());
 
     Ok(())
 }

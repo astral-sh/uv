@@ -2,6 +2,8 @@ use std::fmt::Display;
 use std::io;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -14,17 +16,16 @@ use regex_automata::dfa::{Automaton, dense};
 use regex_automata::{Input, util::syntax};
 use rustc_hash::FxHashMap;
 use sha2::{Digest, Sha256};
-use tracing::{debug, instrument, trace, warn};
+use tracing::{debug, warn};
 use walkdir::WalkDir;
 
 use uv_fs::{PortablePath, Simplified, normalize_path_under, persist_with_retry_sync, relative_to};
-use uv_normalize::PackageName;
 use uv_pypi_types::DirectUrl;
 use uv_shell::escape_posix_for_single_quotes;
 use uv_trampoline_builder::windows_script_launcher;
 use uv_warnings::warn_user_once;
 
-use crate::linker::is_startup_hook;
+use crate::linker::WheelLinker;
 use crate::record::{RecordEntry, read_record, write_record};
 use crate::requested::remove_requested_entries;
 use crate::script::{EntryPoints, Script};
@@ -230,8 +231,28 @@ impl DistInfoName {
         &self.0
     }
 
-    pub(crate) fn data_dir_name(&self) -> PathBuf {
-        self.0.with_extension("data")
+    /// Use the spelling from the archive when a case-insensitive filesystem
+    /// resolves the expected name to an entry with different capitalization.
+    fn data_dir(&self, wheel: &Path) -> Result<Option<PathBuf>, Error> {
+        let name = self.0.with_extension("data");
+        let expected = wheel.join(&name);
+        if !expected.is_dir() {
+            return Ok(None);
+        }
+        if !fs::symlink_metadata(&expected)?.is_dir() {
+            return Err(FormatError::WheelDataNotDirectory(name).into());
+        }
+        let mut directory = expected;
+        for entry in fs::read_dir(wheel)? {
+            let entry = entry?;
+            if entry.file_name() == name {
+                return Ok(Some(entry.path()));
+            }
+            if entry.file_name().eq_ignore_ascii_case(name.as_os_str()) {
+                directory = entry.path();
+            }
+        }
+        Ok(Some(directory))
     }
 }
 
@@ -239,7 +260,8 @@ impl DistInfoName {
 pub(crate) struct ValidatedWheel<'wheel> {
     path: &'wheel Path,
     dist_info_name: &'wheel DistInfoName,
-    has_library_data: bool,
+    data_dir: Option<PathBuf>,
+    nested_libraries: Vec<(PathBuf, PathBuf)>,
 }
 
 impl<'wheel> ValidatedWheel<'wheel> {
@@ -248,14 +270,15 @@ impl<'wheel> ValidatedWheel<'wheel> {
         wheel: &'wheel Path,
         dist_info_name: &'wheel DistInfoName,
     ) -> Result<Self, Error> {
-        let data_dir = wheel.join(dist_info_name.data_dir_name());
-        if !data_dir.is_dir() {
+        let Some(data_dir) = dist_info_name.data_dir(wheel)? else {
             return Ok(Self {
                 path: wheel,
                 dist_info_name,
-                has_library_data: false,
+                data_dir: None,
+                nested_libraries: Vec::new(),
             });
-        }
+        };
+        let mut nested_libraries = Vec::new();
         for (source, destination) in [
             (data_dir.join("scripts"), &layout.scheme.scripts),
             (data_dir.join("data"), &layout.scheme.data),
@@ -264,25 +287,32 @@ impl<'wheel> ValidatedWheel<'wheel> {
                 continue;
             }
 
-            for entry in WalkDir::new(&source).min_depth(1) {
+            for entry in WalkDir::new(&source).follow_root_links(false).min_depth(1) {
                 let entry = entry?;
+                let relative = entry
+                    .path()
+                    .strip_prefix(&source)
+                    .expect("wheel data member");
+                let target = destination.join(relative);
                 if entry.file_type().is_dir() {
-                    continue;
+                    // A wheel can explicitly include lib/pythonX.Y/site-packages
+                    // under .data/data. Link that subtree with the other libraries.
+                    if destination == &layout.scheme.data
+                        && (target == layout.scheme.purelib || target == layout.scheme.platlib)
+                    {
+                        nested_libraries.push((entry.into_path(), target));
+                    }
+                } else {
+                    validate_data_script_destination(&target, &layout.scheme.scripts)?;
                 }
-
-                let relative = relative_to(entry.path(), &source)?;
-                validate_data_script_destination(
-                    &destination.join(relative),
-                    &layout.scheme.scripts,
-                )?;
             }
         }
 
         Ok(Self {
             path: wheel,
             dist_info_name,
-            has_library_data: data_dir.join("purelib").try_exists()?
-                || data_dir.join("platlib").try_exists()?,
+            data_dir: Some(data_dir),
+            nested_libraries,
         })
     }
 
@@ -294,44 +324,19 @@ impl<'wheel> ValidatedWheel<'wheel> {
         self.dist_info_name
     }
 
-    pub(crate) fn has_library_data(&self) -> bool {
-        self.has_library_data
+    pub(crate) fn data_dir(&self) -> Option<&Path> {
+        self.data_dir.as_deref()
     }
 
-    /// Before .dist-info is installed, a retry cannot uninstall files left in .data.
-    /// Linking merges into existing directories, so remove only this wheel's files
-    /// and empty directories, without following symlinks in the destination.
-    pub(crate) fn remove_staged_data(&self, data_dir: &Path) {
-        let source = self.path.join(self.dist_info_name.data_dir_name());
-        for entry in WalkDir::new(data_dir)
-            .follow_root_links(false)
-            .contents_first(true)
-            .into_iter()
-            .flatten()
-        {
-            let path = entry.path();
-            let relative = path
-                .strip_prefix(data_dir)
-                .expect("walkdir starts with root");
-            let Ok(original) = fs::symlink_metadata(source.join(relative)) else {
-                continue;
-            };
-            if original.is_dir() != entry.file_type().is_dir() {
-                continue;
-            }
-            let result = if original.is_dir() {
-                fs::remove_dir(path)
-            } else {
-                fs::remove_file(path)
-            };
-            if let Err(err) = result {
-                debug!("Failed to remove staged path `{}`: {err}", path.display());
-            }
-        }
+    pub(crate) fn nested_libraries(&self) -> &[(PathBuf, PathBuf)] {
+        &self.nested_libraries
     }
 }
 
-fn validate_data_script_destination(target: &Path, scripts: &Path) -> Result<(), FormatError> {
+pub(crate) fn validate_data_script_destination(
+    target: &Path,
+    scripts: &Path,
+) -> Result<(), FormatError> {
     let Some(name) = target
         .strip_prefix(scripts)
         .ok()
@@ -470,7 +475,6 @@ pub(crate) fn write_script_entrypoints(
             #[cfg(unix)]
             {
                 use std::fs::Permissions;
-                use std::os::unix::fs::PermissionsExt;
 
                 let path = script.as_path();
                 let permissions = fs::metadata(path)?.permissions();
@@ -557,141 +561,16 @@ pub(crate) enum LibKind {
     Plat,
 }
 
-/// Move the library payloads before publishing any startup hooks. A hook in a library
-/// directory can depend on a path added by a top-level `.pth` file, so move those hooks last.
-pub(crate) fn install_libraries(
-    layout: &Layout,
-    site_packages: &Path,
-    data_dir: &Path,
-    record: &mut [RecordEntry],
-    link_hooks: impl FnOnce() -> Result<(), Error>,
-) -> Result<(), Error> {
-    let mut has_other_data = false;
-    let mut hooks = Vec::new();
-    for entry in fs::read_dir(data_dir)? {
-        let entry = entry?;
-        let destination = match entry.file_name().to_str() {
-            Some("purelib") => &layout.scheme.purelib,
-            Some("platlib") => &layout.scheme.platlib,
-            _ => {
-                has_other_data = true;
-                continue;
-            }
-        };
-        let path = entry.path();
-        trace!(
-            "Installing `{}` to `{}`",
-            path.user_display(),
-            destination.user_display()
-        );
-        move_folder_recorded(
-            &path,
-            destination,
-            &layout.scheme.scripts,
-            site_packages,
-            record,
-            Some(&mut hooks),
-        )?;
-    }
-
-    link_hooks()?;
-    let mut rename_or_copy = RenameOrCopy::default();
-    for (entry, target) in hooks {
-        if entry.file_type().is_dir() {
-            fs::create_dir_all(target)?;
-        } else {
-            rename_or_copy.rename_or_copy(entry.path(), target)?;
-        }
-    }
-    if !has_other_data {
-        fs::remove_dir_all(data_dir)?;
-    }
-    Ok(())
-}
-
-/// Moves the files and folders in src to dest, updating the RECORD in the process
-fn move_folder_recorded(
-    src_dir: &Path,
-    dest_dir: &Path,
-    scripts: &Path,
-    site_packages: &Path,
-    record: &mut [RecordEntry],
-    mut hooks: Option<&mut Vec<(walkdir::DirEntry, PathBuf)>>,
-) -> Result<(), Error> {
-    // Index only the subtree we relocate. Scanning the entire RECORD for every file
-    // is quadratic for wheels that ship many files in .data.
-    let prefix = src_dir
-        .strip_prefix(site_packages)
-        .expect("prefix must not change");
-    let mut entries = FxHashMap::default();
-    for entry in record {
-        if let Ok(relative) = Path::new(&entry.path).strip_prefix(prefix) {
-            entries.entry(relative.to_path_buf()).or_insert(entry);
-        }
-    }
-    let mut rename_or_copy = RenameOrCopy::default();
-    let mut defer = false;
-    for entry in WalkDir::new(src_dir) {
-        let entry = entry?;
-        // A customization package is deferred as a whole, including its subdirectories.
-        if entry.depth() == 1 {
-            defer = hooks.is_some()
-                && is_startup_hook(Path::new(entry.file_name()), entry.file_type().is_dir());
-        }
-        let src = entry.path();
-        // This is the base path for moving to the actual target for the data
-        // e.g. for data it's without <..>.data/data/
-        let relative_to_data = src
-            .strip_prefix(src_dir)
-            .expect("walkdir prefix must not change");
-        let target = dest_dir.join(relative_to_data);
-        if !entry.file_type().is_dir() {
-            if entry.depth() == 0 {
-                // The root maps to the destination directory itself. Copying a file there would
-                // stage it in the destination's parent, potentially outside the environment.
-                return Err(FormatError::WheelDataNotDirectory(prefix.to_path_buf()).into());
-            }
-            validate_data_script_destination(&target, scripts)?;
-            let entry =
-                entries
-                    .remove(relative_to_data)
-                    .ok_or_else(|| FormatError::RecordFile {
-                        relative: prefix.join(relative_to_data),
-                        absolute: src.to_path_buf(),
-                    })?;
-            entry.path = relative_to(&target, site_packages)?
-                .portable_display()
-                .to_string();
-        }
-        if defer && let Some(hooks) = &mut hooks {
-            hooks.push((entry, target));
-        } else if entry.file_type().is_dir() {
-            fs::create_dir_all(&target)?;
-        } else {
-            rename_or_copy.rename_or_copy(src, &target)?;
-        }
-    }
-    Ok(())
-}
-
-/// Installs a single script (not an entrypoint).
-///
-/// Binary files are moved with a copy fallback, while we rewrite scripts' shebangs if applicable.
-fn install_script(
+/// Install a bundled script from the cache, rewriting its shebang if necessary.
+pub(crate) fn install_script(
     layout: &Layout,
     relocatable: bool,
     site_packages: &Path,
-    record: &mut [RecordEntry],
+    entry: &mut RecordEntry,
     file: &DirEntry,
-    #[allow(unused)] rename_or_copy: &mut RenameOrCopy,
+    linker: &mut WheelLinker<'_>,
 ) -> Result<(), Error> {
-    let file_type = file.file_type()?;
-
-    if file_type.is_dir() {
-        return Err(FormatError::ScriptDirectory(file.path()).into());
-    }
-
-    if file_type.is_symlink() {
+    if file.file_type()?.is_symlink() {
         let Ok(target) = file.path().canonicalize() else {
             return Err(FormatError::BrokenScriptSymlink(file.path()).into());
         };
@@ -791,202 +670,46 @@ fn install_script(
             copy_and_hash(&mut shebang.as_bytes().chain(script), &mut target)?
         };
 
-        persist_with_retry_sync(target, &script_absolute)?;
-        fs::remove_file(&path)?;
-
-        // Make the script executable. We just created the file, so we can set permissions directly.
         #[cfg(unix)]
         {
-            use std::fs::Permissions;
-            use std::os::unix::fs::PermissionsExt;
-
-            let permissions = fs::metadata(&script_absolute)?.permissions();
-            if permissions.mode() & 0o111 != 0o111 {
-                fs::set_permissions(
-                    script_absolute,
-                    Permissions::from_mode(permissions.mode() | 0o111),
-                )?;
-            }
+            let mut permissions = target.as_file().metadata()?.permissions();
+            permissions.set_mode(permissions.mode() | 0o111);
+            target.as_file().set_permissions(permissions)?;
         }
-
+        persist_with_retry_sync(target, &script_absolute)?;
         Some(size_and_encoded_hash)
     } else {
-        // Reading and writing is slow (especially for large binaries), so we move them instead, if
-        // we can. This also retains the file permissions. We _can't_ move (and must copy) if the
-        // file permissions need to be changed, since we might not own the file.
         drop(script);
-
         #[cfg(unix)]
         {
-            use std::fs::Permissions;
-            use std::os::unix::fs::PermissionsExt;
-
-            let permissions = fs::metadata(&path)?.permissions();
+            let mut permissions = fs::metadata(&path)?.permissions();
             if permissions.mode() & 0o111 == 0o111 {
-                // If the permissions are already executable, we don't need to change them.
-                // We fall back to copy when the file is on another drive.
-                rename_or_copy.rename_or_copy(&path, &script_absolute)?;
+                linker.link_file(&path, &script_absolute)?;
             } else {
-                // If we have to modify the permissions, copy the file, since we might not own it,
-                // and we may not be allowed to change permissions on an unowned moved file.
+                // Changing permissions on a link could modify the cached script.
                 warn!(
                     "Copying script from `{}` to `{}` (permissions: {:o})",
                     path.simplified_display(),
                     script_absolute.simplified_display(),
                     permissions.mode()
                 );
-
-                uv_fs::copy_atomic_sync(&path, &script_absolute)?;
-
-                fs::set_permissions(
-                    script_absolute,
-                    Permissions::from_mode(permissions.mode() | 0o111),
-                )?;
+                let mut target = uv_fs::tempfile_in(&layout.scheme.scripts)?;
+                io::copy(&mut File::open(&path)?, &mut target)?;
+                permissions.set_mode(permissions.mode() | 0o111);
+                target.as_file().set_permissions(permissions)?;
+                persist_with_retry_sync(target, &script_absolute)?;
             }
         }
-
         #[cfg(not(unix))]
-        {
-            // Retry when security software temporarily blocks the file.
-            match uv_fs::with_retry_sync(&path, &script_absolute, "renaming", || {
-                fs_err::rename(&path, &script_absolute)
-            }) {
-                Ok(()) => (),
-                Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
-                    // Fall back to copy only when the rename crosses devices.
-                    debug!("Failed to rename, falling back to copy: {err}");
-                    uv_fs::with_retry_sync(&path, &script_absolute, "copying", || {
-                        fs_err::copy(&path, &script_absolute)?;
-                        Ok(())
-                    })?;
-                }
-                Err(err) => return Err(Error::Io(err)),
-            }
-        }
-
+        linker.link_file(&path, &script_absolute)?;
         None
     };
-
-    // Find the existing entry in the `RECORD`.
-    let relative_to_site_packages = path
-        .strip_prefix(site_packages)
-        .expect("Prefix must no change");
-    let entry = record
-        .iter_mut()
-        .find(|entry| Path::new(&entry.path) == relative_to_site_packages)
-        .ok_or_else(|| {
-            // It should not be possible to error at this point, but filesystems and such.
-            FormatError::RecordFile {
-                relative: relative_to_site_packages.to_path_buf(),
-                absolute: path.clone(),
-            }
-        })?;
 
     // Update the entry in the `RECORD`.
     entry.path = script_relative.portable_display().to_string();
     if let Some((size, encoded_hash)) = size_and_encoded_hash {
         entry.size = Some(size);
         entry.hash = Some(encoded_hash);
-    }
-    Ok(())
-}
-
-/// Move the files from the .data directory to the right location in the venv
-#[instrument(skip_all)]
-pub(crate) fn install_data(
-    layout: &Layout,
-    relocatable: bool,
-    site_packages: &Path,
-    data_dir: &Path,
-    dist_name: &PackageName,
-    entry_points: &EntryPoints,
-    record: &mut [RecordEntry],
-) -> Result<(), Error> {
-    for entry in fs::read_dir(data_dir)? {
-        let entry = entry?;
-        let path = entry.path();
-
-        match path.file_name().and_then(|name| name.to_str()) {
-            // The libraries were installed before the startup hooks.
-            Some("purelib" | "platlib") => {}
-            Some("data") => {
-                trace!(
-                    ?dist_name,
-                    "Installing data/data to `{}`",
-                    layout.scheme.data.user_display()
-                );
-                // Move the content of the folder to the root of the venv
-                move_folder_recorded(
-                    &path,
-                    &layout.scheme.data,
-                    &layout.scheme.scripts,
-                    site_packages,
-                    record,
-                    None,
-                )?;
-            }
-            Some("scripts") => {
-                trace!(
-                    ?dist_name,
-                    "Installing data/scripts to `{}`",
-                    layout.scheme.scripts.user_display()
-                );
-                let mut rename_or_copy = RenameOrCopy::default();
-                let mut initialized = false;
-                for file in fs::read_dir(path)? {
-                    let file = file?;
-
-                    // Couldn't find any docs for this, took it directly from
-                    // https://github.com/pypa/pip/blob/b5457dfee47dd9e9f6ec45159d9d410ba44e5ea1/src/pip/_internal/operations/install/wheel.py#L565-L583
-                    let name = file.file_name().to_string_lossy().to_string();
-                    let match_name = name
-                        .strip_suffix(".exe")
-                        .or_else(|| name.strip_suffix("-script.py"))
-                        .or_else(|| name.strip_suffix(".pya"))
-                        .unwrap_or(&name);
-                    if entry_points
-                        .iter()
-                        .any(|(script, _)| script.name == match_name)
-                    {
-                        continue;
-                    }
-
-                    // Create the scripts directory, if it doesn't exist.
-                    if !initialized {
-                        fs::create_dir_all(&layout.scheme.scripts)?;
-                        initialized = true;
-                    }
-
-                    install_script(
-                        layout,
-                        relocatable,
-                        site_packages,
-                        record,
-                        &file,
-                        &mut rename_or_copy,
-                    )?;
-                }
-            }
-            Some("headers") => {
-                let target_path = layout.scheme.include.join(dist_name.as_str());
-                trace!(
-                    ?dist_name,
-                    "Installing data/headers to `{}`",
-                    target_path.user_display()
-                );
-                move_folder_recorded(
-                    &path,
-                    &target_path,
-                    &layout.scheme.scripts,
-                    site_packages,
-                    record,
-                    None,
-                )?;
-            }
-            _ => {
-                return Err(FormatError::UnknownWheelDataType(entry.file_name()).into());
-            }
-        }
     }
     Ok(())
 }
@@ -1266,34 +989,6 @@ pub(crate) fn find_dist_info(path: impl AsRef<Path>) -> Result<DistInfoName, Err
     }
 }
 
-/// Rename a file with a fallback to copy that switches over on the first failure.
-#[derive(Default, Copy, Clone)]
-enum RenameOrCopy {
-    #[default]
-    Rename,
-    Copy,
-}
-
-impl RenameOrCopy {
-    /// Try to rename, and on failure, copy.
-    ///
-    /// Usually, source and target are on the same device, so we can rename, but if that fails, we
-    /// have to copy. If renaming failed once, we switch to copy permanently.
-    fn rename_or_copy(&mut self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
-        if let Self::Rename = self {
-            match fs_err::rename(from.as_ref(), to.as_ref()) {
-                Ok(()) => return Ok(()),
-                Err(err) => {
-                    *self = Self::Copy;
-                    debug!("Failed to rename, falling back to copy: {err}");
-                }
-            }
-        }
-        // Like rename, replace the destination even if it links to a cached file.
-        uv_fs::copy_atomic_sync(from, to)
-    }
-}
-
 #[cfg(test)]
 mod test {
     use std::assert_matches;
@@ -1304,13 +999,13 @@ mod test {
     use assert_fs::prelude::*;
     use indoc::{formatdoc, indoc};
 
-    #[cfg(unix)]
-    use super::RenameOrCopy;
     use super::{
         EntryPoints, Error, RecordEntry, Script, WheelFile, find_dist_info, find_script_encoding,
         format_shebang, get_script_executable, parse_email_message_file, read_record,
         write_installer_metadata, write_record,
     };
+    #[cfg(unix)]
+    use uv_fs::link::{FileLinker, LinkMode, LinkOptions, OnExistingDirectory};
 
     #[test]
     fn test_write_record_replaces_hardlink() -> Result<()> {
@@ -1341,8 +1036,9 @@ mod test {
         let source = dir.child("source");
         source.write_str("new")?;
 
-        // Start in copy mode to exercise the fallback without a second filesystem.
-        RenameOrCopy::Copy.rename_or_copy(&source, &destination)?;
+        let options =
+            LinkOptions::new(LinkMode::Copy).with_on_existing_directory(OnExistingDirectory::Merge);
+        FileLinker::new(options).link(&source, &destination)?;
 
         cached.assert("original");
         destination.assert("new");
