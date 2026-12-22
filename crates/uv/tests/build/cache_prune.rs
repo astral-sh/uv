@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use assert_cmd::prelude::*;
 use assert_fs::prelude::*;
 use indoc::indoc;
@@ -342,7 +342,7 @@ fn prune_ci_empty_cache() -> Result<()> {
     Ok(())
 }
 
-/// `cache prune --ci` should remove unpacked wheels even when the environment hardlinks them.
+/// `cache prune --ci` should remove all unzipped archives.
 #[test]
 fn prune_unzipped() -> Result<()> {
     let context = uv_test::test_context!("3.12")
@@ -350,10 +350,14 @@ fn prune_unzipped() -> Result<()> {
         .with_filtered_file_counts()
         .with_filtered_sizes_and_units();
 
-    uv_snapshot!(context.filters(), context.pip_install()
-        .args(["--link-mode", "hardlink"])
-        .arg("source-distribution==0.0.1")
-        .arg("iniconfig"), @"
+    let requirements_txt = context.temp_dir.child("requirements.txt");
+    requirements_txt.write_str(indoc! { r"
+        source-distribution==0.0.1
+        iniconfig
+    " })?;
+
+    // Install a requirement, to populate the cache.
+    uv_snapshot!(context.filters(), context.pip_install().arg("-r").arg("requirements.txt").arg("--reinstall"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 2 packages in [TIME]
@@ -363,13 +367,6 @@ fn prune_unzipped() -> Result<()> {
      + source-distribution==0.0.1
     ");
 
-    let installed = context.site_packages().join("iniconfig/__init__.py");
-    let cached = context
-        .cache_files(CacheBucket::Files)?
-        .into_iter()
-        .find(|file| uv_fs::is_same_file_allow_missing(file, &installed) == Some(true))
-        .context("expected a hardlink to the cached iniconfig module")?;
-
     uv_snapshot!(context.filters(), context.prune().arg("--ci"), @"
     exit_code: 0 (success)
     ----- stderr -----
@@ -377,15 +374,14 @@ fn prune_unzipped() -> Result<()> {
     Removed [N] files ([SIZE])
     ");
 
-    assert_path_missing(cached);
-    context
-        .assert_command("from iniconfig import IniConfig")
-        .success();
+    context.venv().arg("--clear").assert().success();
 
-    context.reset_venv();
-
-    // We can reuse the wheel built from source offline.
-    uv_snapshot!(context.filters(), context.pip_install().arg("--offline").arg("source-distribution==0.0.1"), @"
+    // Reinstalling the source distribution should not require re-downloading the source
+    // distribution.
+    requirements_txt.write_str(indoc! { r"
+        source-distribution==0.0.1
+    " })?;
+    uv_snapshot!(context.filters(), context.pip_install().arg("-r").arg("requirements.txt").arg("--offline"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -394,8 +390,11 @@ fn prune_unzipped() -> Result<()> {
      + source-distribution==0.0.1
     ");
 
-    // Reinstalling the pre-built wheel requires a download.
-    uv_snapshot!(context.filters(), context.pip_install().arg("--offline").arg("iniconfig"), @"
+    // But reinstalling the other package should require a download, since we pruned the wheel.
+    requirements_txt.write_str(indoc! { r"
+        iniconfig
+    " })?;
+    uv_snapshot!(context.filters(), context.pip_install().arg("-r").arg("requirements.txt").arg("--offline"), @"
     exit_code: 1 (failure)
     ----- stderr -----
     error: No solution found when resolving dependencies
