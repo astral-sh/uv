@@ -3,15 +3,15 @@ name: Promote pull request
 on:
   workflow_dispatch:
     inputs:
-      pull_request:
+      pull-request:
         description: "The source pull request number"
         required: true
         type: string
-      head_sha:
+      head-sha:
         description: "The source pull request head SHA approved for promotion"
         required: true
         type: string
-      promotion_label:
+      promotion-label:
         description: "The label approving promotion"
         required: false
         default: "bot:promote"
@@ -25,16 +25,16 @@ permissions: {}
 env:
   UV_REPOSITORY_ID: "699532645"
   AUTOMATIONS_BOT_ID: "305554984"
-  PROMOTION_LABEL: ${{ inputs.promotion_label || 'bot:promote' }}
+  PROMOTION_LABEL: ${{ inputs.promotion-label || 'bot:promote' }}
   UV_LOCKED: 1
 
 concurrency:
-  group: promote-pull-request-${{ inputs.pull_request }}
+  group: promote-pull-request-${{ inputs.pull-request }}
   cancel-in-progress: false
 
 jobs:
   prepare:
-    name: "Prepare promotion of pull request #${{ inputs.pull_request }}"
+    name: "Prepare promotion of pull request #${{ inputs.pull-request }}"
     if: github.repository == 'astral-sh/uv-dev' || github.repository == 'astral-sh/uv-security'
     runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-2' || 'ubuntu-slim' }}
     environment:
@@ -67,9 +67,9 @@ jobs:
       - name: Verify pull request
         id: verify
         env:
-          EXPECTED_HEAD_SHA: ${{ inputs.head_sha }}
+          EXPECTED_HEAD_SHA: ${{ inputs.head-sha }}
           GH_TOKEN: ${{ github.token }}
-          PULL_REQUEST_NUMBER: ${{ inputs.pull_request }}
+          PULL_REQUEST_NUMBER: ${{ inputs.pull-request }}
         run: |
           if [[ ! "$EXPECTED_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo "An approved pull request head SHA is required; refusing to promote it." >&2
@@ -126,10 +126,10 @@ jobs:
         id: plan
         env:
           BASE_REF: ${{ steps.verify.outputs.base_ref }}
-          EXPECTED_HEAD_SHA: ${{ inputs.head_sha }}
+          EXPECTED_HEAD_SHA: ${{ inputs.head-sha }}
           GH_TOKEN: ${{ steps.token.outputs.token }}
           HEAD_REF: ${{ steps.verify.outputs.head_ref }}
-          PULL_REQUEST_NUMBER: ${{ inputs.pull_request }}
+          PULL_REQUEST_NUMBER: ${{ inputs.pull-request }}
         run: |
           reject() {
             echo "rejection_reason=$1" >> "$GITHUB_OUTPUT"
@@ -390,16 +390,16 @@ jobs:
       contents: read
     uses: $/.github/workflows/update-pull-request-parent.yml
     with:
-      number: ${{ inputs.pull_request }}
+      number: ${{ inputs.pull-request }}
       base-ref: ${{ needs.prepare.outputs.base_ref }}
       base-sha: ${{ needs.prepare.outputs.base_sha }}
       base-previous-sha: ${{ needs.prepare.outputs.base_previous_sha }}
       parent-merge-sha: ${{ needs.prepare.outputs.parent_merge_sha }}
       head-ref: ${{ needs.prepare.outputs.head_ref }}
-      head-sha: ${{ inputs.head_sha }}
+      head-sha: ${{ inputs.head-sha }}
 
   promote:
-    name: "Promote pull request #${{ inputs.pull_request }}"
+    name: "Promote pull request #${{ inputs.pull-request }}"
     needs: [prepare, update-pull-request-parent]
     if: always() && needs.prepare.result == 'success' && (needs.prepare.outputs.action == 'promote' || needs.update-pull-request-parent.outputs.outcome == 'clean')
     runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-2' || 'ubuntu-slim' }}
@@ -425,7 +425,7 @@ jobs:
         if: needs.prepare.outputs.action == 'update-parent'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: updated-pull-request-parent-${{ inputs.pull_request }}-${{ inputs.head_sha }}
+          name: updated-pull-request-parent-${{ inputs.pull-request }}-${{ inputs.head-sha }}
           path: ${{ runner.temp }}/updated-parent
 
       - name: Verify promotion revision
@@ -434,7 +434,7 @@ jobs:
           ACTION: ${{ needs.prepare.outputs.action }}
           BASE_REF: ${{ needs.prepare.outputs.base_ref }}
           BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
-          EXPECTED_HEAD_SHA: ${{ inputs.head_sha }}
+          EXPECTED_HEAD_SHA: ${{ inputs.head-sha }}
           UPDATED_HEAD: ${{ needs.update-pull-request-parent.outputs.head_sha }}
           PARENT_MERGE_SHA: ${{ needs.prepare.outputs.parent_merge_sha }}
           GIT_CONFIG_GLOBAL: /dev/null
@@ -490,12 +490,12 @@ jobs:
           APPROVAL_EVENT: ${{ needs.prepare.outputs.approval_event }}
           BASE_REF: ${{ needs.prepare.outputs.base_ref }}
           BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
-          EXPECTED_HEAD_SHA: ${{ inputs.head_sha }}
+          EXPECTED_HEAD_SHA: ${{ inputs.head-sha }}
           GH_TOKEN: ${{ steps.token.outputs.token }}
           HEAD_REF: ${{ needs.prepare.outputs.head_ref }}
           PROMOTED_HEAD: ${{ steps.verify.outputs.head_sha }}
           PROMOTER: ${{ needs.prepare.outputs.promoter }}
-          PULL_REQUEST_NUMBER: ${{ inputs.pull_request }}
+          PULL_REQUEST_NUMBER: ${{ inputs.pull-request }}
           SOURCE_BASE_REF: ${{ needs.prepare.outputs.source_base_ref }}
           SOURCE_BASE_SHA: ${{ needs.prepare.outputs.source_base_sha }}
           GIT_CONFIG_GLOBAL: /dev/null
@@ -706,10 +706,10 @@ jobs:
           APPROVAL_ID: ${{ needs.prepare.outputs.approval_id }}
           APPROVAL_EVENT: ${{ needs.prepare.outputs.approval_event }}
           PROMOTER: ${{ needs.prepare.outputs.promoter }}
-          EXPECTED_HEAD_SHA: ${{ inputs.head_sha }}
+          EXPECTED_HEAD_SHA: ${{ inputs.head-sha }}
           GH_TOKEN: ${{ steps.token.outputs.token }}
           PROMOTED_HEAD: ${{ steps.verify.outputs.head_sha }}
-          PULL_REQUEST_NUMBER: ${{ inputs.pull_request }}
+          PULL_REQUEST_NUMBER: ${{ inputs.pull-request }}
           UPSTREAM_NUMBER: ${{ steps.promote.outputs.number }}
         run: |
           pull_request=$(gh pr view "$PULL_REQUEST_NUMBER" --repo "$GITHUB_REPOSITORY" --json state,isDraft,labels,headRefOid)
@@ -765,7 +765,7 @@ jobs:
           echo "Promoted $GITHUB_REPOSITORY#$PULL_REQUEST_NUMBER to [#$UPSTREAM_NUMBER]($upstream_url)." >> "$GITHUB_STEP_SUMMARY"
 
   recover:
-    name: "Recover rejected promotion #${{ inputs.pull_request }}"
+    name: "Recover rejected promotion #${{ inputs.pull-request }}"
     needs: [prepare, update-pull-request-parent, promote]
     if: always() && needs.prepare.outputs.approval_id != '' && (needs.prepare.outputs.rejection_reason != '' || needs.prepare.outputs.changed_head != '' || needs.promote.outputs.rejection_reason != '' || needs.promote.outputs.changed_head != '' || needs.update-pull-request-parent.outputs.rejection_reason != '' || needs.update-pull-request-parent.outputs.outcome == 'conflicts' || needs.update-pull-request-parent.outputs.outcome == 'empty')
     runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-2' || 'ubuntu-slim' }}
@@ -804,11 +804,11 @@ jobs:
           BASE_REF: ${{ needs.prepare.outputs.source_base_ref }}
           BASE_PREVIOUS_SHA: ${{ needs.prepare.outputs.base_previous_sha }}
           CHANGED_HEAD: ${{ needs.prepare.outputs.changed_head || needs.promote.outputs.changed_head }}
-          EXPECTED_HEAD_SHA: ${{ inputs.head_sha }}
+          EXPECTED_HEAD_SHA: ${{ inputs.head-sha }}
           GH_TOKEN: ${{ steps.token.outputs.token }}
           HEAD_REF: ${{ needs.prepare.outputs.head_ref }}
           PROMOTER: ${{ needs.prepare.outputs.promoter }}
-          PULL_REQUEST_NUMBER: ${{ inputs.pull_request }}
+          PULL_REQUEST_NUMBER: ${{ inputs.pull-request }}
           REBASE_REF: ${{ needs.update-pull-request-parent.outputs.outcome == 'conflicts' && needs.prepare.outputs.base_ref || '' }}
           REJECTION_REASON: ${{ needs.prepare.outputs.rejection_reason || needs.promote.outputs.rejection_reason || needs.update-pull-request-parent.outputs.rejection_reason || (needs.update-pull-request-parent.outputs.outcome == 'conflicts' && 'Updating the merged parent requires conflict resolution.') || (needs.update-pull-request-parent.outputs.outcome == 'empty' && 'No child commits remain after updating the merged parent.') || '' }}
           UPSTREAM_NUMBER: ${{ needs.promote.outputs.number }}

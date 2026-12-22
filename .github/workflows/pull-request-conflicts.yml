@@ -3,19 +3,19 @@ name: Rebase conflicted pull requests
 on:
   workflow_dispatch:
     inputs:
-      pull_request:
+      pull-request:
         description: "The pull request number to rebase"
         required: false
         type: string
-      head_sha:
+      head-sha:
         description: "The expected pull request head SHA"
         required: false
         type: string
-      base_previous_ref:
+      base-previous-ref:
         description: "The previous base branch of a retargeted pull request"
         required: false
         type: string
-      base_previous_sha:
+      base-previous-sha:
         description: "The previous base SHA from the signed base-change event"
         required: false
         type: string
@@ -23,7 +23,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: pull-request-conflicts-${{ inputs.pull_request || 'main' }}
+  group: pull-request-conflicts-${{ inputs.pull-request || 'main' }}
   cancel-in-progress: false
 
 env:
@@ -55,10 +55,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          EXPECTED_HEAD_SHA: ${{ inputs.head_sha }}
-          BASE_PREVIOUS_REF: ${{ inputs.base_previous_ref }}
-          BASE_PREVIOUS_SHA: ${{ inputs.base_previous_sha }}
-          PULL_REQUEST_NUMBER: ${{ inputs.pull_request }}
+          EXPECTED_HEAD_SHA: ${{ inputs.head-sha }}
+          BASE_PREVIOUS_REF: ${{ inputs.base-previous-ref }}
+          BASE_PREVIOUS_SHA: ${{ inputs.base-previous-sha }}
+          PULL_REQUEST_NUMBER: ${{ inputs.pull-request }}
         run: |
           if [ -n "$PULL_REQUEST_NUMBER" ]; then
             if ! [[ "$PULL_REQUEST_NUMBER" =~ ^[1-9][0-9]*$ ]] || ! [[ "$EXPECTED_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
@@ -168,9 +168,9 @@ jobs:
       head-repository: ${{ matrix.head_repository }}
 
   remove-rebase-label:
-    name: "Remove rebase label from pull request #${{ inputs.pull_request }}"
+    name: "Remove rebase label from pull request #${{ inputs.pull-request }}"
     needs: rebase-and-push
-    if: inputs.pull_request != ''
+    if: inputs.pull-request != ''
     runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-2' || 'ubuntu-slim' }}
     timeout-minutes: 5
     permissions:
@@ -179,7 +179,7 @@ jobs:
       - name: Remove rebase label
         env:
           GH_TOKEN: ${{ github.token }}
-          PULL_REQUEST_NUMBER: ${{ inputs.pull_request }}
+          PULL_REQUEST_NUMBER: ${{ inputs.pull-request }}
         run: |
           rebase_requested=$(
             gh api "repos/$GITHUB_REPOSITORY/issues/$PULL_REQUEST_NUMBER" \

@@ -1,5 +1,6 @@
 {
   "version": 2,
+  "pull_request_input_case": "kebab-case",
   "repositories": {
     "uv": {
       "name": "astral-sh/uv",
@@ -131,7 +132,7 @@
       "allow_draft": true,
       "workflow": "promote-pull-request.yml",
       "inputs": {
-        "promotion_label": "/label/name"
+        "promotion-label": "/label/name"
       }
     },
     {
@@ -157,8 +158,8 @@
       "allow_draft": true,
       "workflow": "pull-request-conflicts.yml",
       "inputs": {
-        "base_previous_ref": "/changes/base/ref/from",
-        "base_previous_sha": "/changes/base/sha/from"
+        "base-previous-ref": "/changes/base/ref/from",
+        "base-previous-sha": "/changes/base/sha/from"
       }
     },
     {
@@ -181,7 +182,7 @@
       "workflow": "diagnose-workflow-failure.yml",
       "inputs": {
         "run": "/workflow_run/id",
-        "head_sha": "/workflow_run/head_sha"
+        "head-sha": "/workflow_run/head_sha"
       }
     },
     {
@@ -204,7 +205,7 @@
       "workflow": "diagnose-workflow-failure.yml",
       "inputs": {
         "run": "/workflow_run/id",
-        "head_sha": "/workflow_run/head_sha"
+        "head-sha": "/workflow_run/head_sha"
       }
     }
   ]

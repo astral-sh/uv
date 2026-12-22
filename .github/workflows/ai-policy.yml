@@ -7,11 +7,11 @@ on:
         description: "An issue number"
         required: false
         type: number
-      pull_request:
+      pull-request:
         description: "A pull request number"
         required: false
         type: number
-      head_sha:
+      head-sha:
         description: "The pull request head SHA supplied by the dispatcher"
         required: false
         type: string
@@ -26,7 +26,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ inputs.issue || inputs.pull_request }}
+  group: ${{ github.workflow }}-${{ inputs.issue || inputs.pull-request }}
   cancel-in-progress: false
 
 jobs:
@@ -55,5 +55,5 @@ jobs:
         uses: astral-sh/github-actions/ai-policy@a1219d234dc374e5d5724f1295a66c59dd51e6d2 # 2026.12.19.0
         with:
           token: ${{ steps.token.outputs.token }}
-          number: ${{ inputs.issue || inputs.pull_request }}
+          number: ${{ inputs.issue || inputs.pull-request }}
           label: ${{ inputs.label }}

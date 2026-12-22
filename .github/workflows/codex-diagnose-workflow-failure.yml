@@ -10,7 +10,7 @@ on:
       run:
         type: string
         required: true
-      head_sha:
+      head-sha:
         type: string
         required: true
     outputs:
@@ -53,7 +53,7 @@ jobs:
         id: context
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          HEAD_SHA: ${{ inputs.head_sha }}
+          HEAD_SHA: ${{ inputs.head-sha }}
           RUN_ID: ${{ inputs.run }}
           UV_PYTHON_DOWNLOADS_JSON_URL: ${{ github.workspace }}/crates/uv-python-managed/download-metadata.json
         run: |

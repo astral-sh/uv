@@ -4,11 +4,11 @@ name: "Pull request labels"
 on:
   workflow_dispatch:
     inputs:
-      pull_request:
+      pull-request:
         description: "A pull request number"
         required: true
         type: number
-      head_sha:
+      head-sha:
         description: "The pull request head SHA at dispatch time"
         required: false
         type: string
@@ -16,7 +16,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ inputs.pull_request }}
+  group: ${{ github.workflow }}-${{ inputs.pull-request }}
   cancel-in-progress: true
 
 env:
@@ -35,8 +35,8 @@ jobs:
       OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
       OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
     with:
-      head_sha: ${{ inputs.head_sha }}
-      pull_request: ${{ fromJSON(inputs.pull_request) }}
+      head-sha: ${{ inputs.head-sha }}
+      pull-request: ${{ fromJSON(inputs.pull-request) }}
 
   report:
     needs: labels
@@ -123,4 +123,4 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           LABELS: ${{ needs.validate.outputs.labels }}
-          PULL_REQUEST_NUMBER: ${{ inputs.pull_request }}
+          PULL_REQUEST_NUMBER: ${{ inputs.pull-request }}

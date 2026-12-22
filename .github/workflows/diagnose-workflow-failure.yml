@@ -8,7 +8,7 @@ on:
         description: "The failed workflow run ID"
         required: true
         type: string
-      head_sha:
+      head-sha:
         description: "The failed workflow run head SHA"
         required: true
         type: string
@@ -34,7 +34,7 @@ jobs:
       OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
     with:
       run: ${{ inputs.run }}
-      head_sha: ${{ inputs.head_sha }}
+      head-sha: ${{ inputs.head-sha }}
 
   retry:
     needs: diagnose
@@ -71,7 +71,7 @@ jobs:
         env:
           DIAGNOSED_ATTEMPT: ${{ needs.diagnose.outputs.attempt }}
           GH_TOKEN: ${{ steps.token.outputs.token }}
-          HEAD_SHA: ${{ inputs.head_sha }}
+          HEAD_SHA: ${{ inputs.head-sha }}
           RUN_ID: ${{ inputs.run }}
         run: |
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" \
