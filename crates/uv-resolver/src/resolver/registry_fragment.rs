@@ -49,7 +49,7 @@ impl RegistryCut {
     /// its cause can't move that satisfier later. So if the final jump
     /// lands in the suffix, no step could have used an earlier local
     /// assignment as its latest or decisive secondary satisfier.
-    pub(super) fn preserved(&self, state: &ForkState<'_>) -> bool {
+    fn preserved(&self, state: &ForkState<'_>) -> bool {
         state
             .pubgrub
             .partial_solution
@@ -362,7 +362,9 @@ impl Cache {
         if !r.incomplete_packages.pin().is_empty() || !r.unavailable_packages.pin().is_empty() {
             return None;
         }
-        if state.env.has_external_filters(&r.workspace_members) {
+        // A dependency can pin an index in this fork even if the manifest
+        // didn't pin one. The cache key doesn't include these index choices.
+        if !state.fork_indexes.is_empty() || state.env.has_external_filters(&r.workspace_members) {
             return None;
         }
         let cut = self.capture(state, id)?;
@@ -378,6 +380,9 @@ impl Cache {
         let Phase::Registry(cut) = phase else {
             return None;
         };
+        if !state.fork_indexes.is_empty() {
+            return None;
+        }
         if state
             .env
             .try_universal_markers()

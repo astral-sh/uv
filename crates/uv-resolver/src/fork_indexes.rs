@@ -10,6 +10,10 @@ use crate::resolver::ResolverEnvironment;
 pub(crate) struct ForkIndexes(FxHashMap<PackageName, IndexMetadata>);
 
 impl ForkIndexes {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Get the [`Index`] previously used for a package in this fork.
     pub(crate) fn get(&self, package_name: &PackageName) -> Option<&IndexMetadata> {
         self.0.get(package_name)
