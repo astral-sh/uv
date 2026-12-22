@@ -1,7 +1,7 @@
 use std::str::FromStr;
 
 use either::Either;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::trace;
 
 use uv_distribution_types::{IndexUrl, InstalledDist, InstalledDistKind};
@@ -201,7 +201,7 @@ impl Preferences {
         env: &ResolverEnvironment,
     ) -> Self {
         let mut map = FxHashMap::<PackageName, Vec<_>>::default();
-        for preference in preferences {
+        for mut preference in preferences {
             // Filter non-matching preferences when resolving for an environment.
             if let Some(markers) = env.marker_environment() {
                 if !preference.marker.evaluate(markers, &[]) {
@@ -235,6 +235,16 @@ impl Preferences {
                     source: preference.source,
                 });
             } else {
+                // Once we've filtered by environment, only the PEP 508 marker affects
+                // how we rank this pin. Keep the first occurrence of each marker, even
+                // if it appears in several forks with different conflicting extras.
+                if preference.fork_markers.len() > 1 {
+                    let mut seen = FxHashSet::default();
+                    preference
+                        .fork_markers
+                        .retain(|marker| seen.insert(marker.pep508()));
+                }
+
                 for fork_marker in preference.fork_markers {
                     map.entry(preference.name.clone()).or_default().push(Entry {
                         marker: fork_marker,
