@@ -34,6 +34,19 @@ enum PrereleasePolicy {
 }
 
 impl PrereleaseStrategy {
+    /// An explicit prerelease request can be conditional on a workspace extra.
+    /// In that case two forks with the same registry ranges can select different versions.
+    pub(crate) fn independent_of_extras(&self) -> bool {
+        std::iter::once(&self.default)
+            .chain(self.package.values())
+            .all(|policy| match policy {
+                PrereleasePolicy::Explicit(_) => false,
+                PrereleasePolicy::Allow
+                | PrereleasePolicy::Disallow
+                | PrereleasePolicy::IfNecessary => true,
+            })
+    }
+
     #[allow(deprecated)]
     pub(crate) fn from_prerelease(
         prerelease: &Prerelease,

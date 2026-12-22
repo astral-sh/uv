@@ -28,6 +28,10 @@ pub(crate) struct Indexes {
 }
 
 impl Indexes {
+    pub(super) fn is_empty(&self) -> bool {
+        self.pins.is_empty()
+    }
+
     /// Determine the set of explicit, pinned indexes in the [`Manifest`].
     pub(crate) fn from_manifest(
         manifest: &Manifest,
