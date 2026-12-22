@@ -63,7 +63,7 @@ jobs:
 
       - name: "Get uv token"
         id: token
-        uses: astral-sh/github-actions/simple-token-service@a1219d234dc374e5d5724f1295a66c59dd51e6d2 # 2026.12.19.0
+        uses: astral-sh/github-actions/simple-token-service@7bbc49eb2b2fb43532bb65b0bc4d74bb073ba10c # 2026.12.21
         with:
           exchange-url: ${{ secrets.STS_API_URL }}/exchange
           audience: ${{ secrets.STS_API_URL }}
@@ -73,7 +73,7 @@ jobs:
             pull_requests: write
 
       - name: "Sync Python release pull request"
-        uses: astral-sh/github-actions/sync-pr@6868287cb01d715da5c2d7b023b625022922e6aa # astral-sh/github-actions#106
+        uses: astral-sh/github-actions/sync-pr@7bbc49eb2b2fb43532bb65b0bc4d74bb073ba10c # 2026.12.21
         with:
           token: ${{ steps.token.outputs.token }}
           bot-name: "astral-automations-bot[bot]"
