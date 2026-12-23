@@ -1126,12 +1126,32 @@ fn try_hardlink_atomic_with(
     Ok(true)
 }
 
+/// Replacing the file that a source symlink resolves to can leave a cycle.
+/// A separate destination symlink to the source is safe to replace. Compare
+/// canonical paths so distinct hard links to the same file are also allowed.
+fn check_link_replacement(src: &Path, dst: &Path) -> io::Result<()> {
+    if dst.is_symlink() && !src.is_symlink() {
+        return Ok(());
+    }
+    if src == dst || fs_err::canonicalize(src)? == fs_err::canonicalize(dst)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Cannot replace `{}` with a link to itself", dst.display()),
+        ));
+    }
+    Ok(())
+}
+
 /// Atomically overwrite an existing file with a hard link.
 fn atomic_hardlink_overwrite(
     src: &Path,
     dst: &Path,
     state: LinkState,
 ) -> Result<LinkState, LinkError> {
+    // On Unix, hard linking a symlink links the symlink itself.
+    if src.is_symlink() {
+        check_link_replacement(src, dst)?;
+    }
     if try_hardlink_atomic_with(dst, |path| try_hardlink_file(src, path))? {
         Ok(state.mode_working())
     } else {
@@ -1160,25 +1180,10 @@ fn atomic_symlink_overwrite(
     dst: &Path,
     state: LinkState,
 ) -> Result<LinkState, LinkError> {
-    let absolute = std::path::absolute(dst)?;
-    let parent = absolute
+    check_link_replacement(src, dst)?;
+    let parent = dst
         .parent()
         .ok_or_else(|| io::Error::other("Missing link parent"))?;
-    // Compare directory entries. A distinct symlink or hard link to the source
-    // can be replaced safely, even though it resolves to the same file.
-    if src.file_name() == dst.file_name()
-        && let Some(source_parent) = src.parent()
-        && crate::is_same_file_allow_missing(source_parent, parent) == Some(true)
-    {
-        return Err(LinkError::Symlink {
-            from: src.to_path_buf(),
-            to: dst.to_path_buf(),
-            err: io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "cannot replace a file with a symlink to itself",
-            ),
-        });
-    }
     if let Ok(temp_file) =
         tempfile::Builder::new().make_in(parent, |temp_path| create_symlink(src, temp_path))
     {
@@ -1296,11 +1301,30 @@ mod tests {
         assert!(linker.link(&source, &alias.join("source")).is_err());
         assert_eq!(fs_err::read_to_string(&source)?, "original");
 
-        // Replacing an existing link to the source is still valid.
+        // Both a hard link and a symlink to the source can be replaced.
         let target = root.path().join("target");
-        fs_err::os::unix::fs::symlink(&source, &target)?;
+        fs_err::hard_link(&source, &target)?;
+        assert_eq!(linker.link(&source, &target)?, LinkMode::Symlink);
+        assert!(target.is_symlink());
         assert_eq!(linker.link(&source, &target)?, LinkMode::Symlink);
         assert_eq!(fs_err::read_to_string(&target)?, "original");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test_case(LinkMode::Symlink; "symlink")]
+    #[test_case(LinkMode::Hardlink; "hardlink")]
+    fn file_linker_preserves_source_symlink_target(mode: LinkMode) -> Result<(), LinkError> {
+        let root = test_tempdir();
+        let payload = root.path().join("payload");
+        let alias = root.path().join("alias");
+        fs_err::write(&payload, "original")?;
+        fs_err::os::unix::fs::symlink(&payload, &alias)?;
+
+        let mut linker = FileLinker::new(mode);
+        assert!(linker.link(&alias, &payload).is_err());
+        assert_eq!(fs_err::read_to_string(&payload)?, "original");
+        assert_eq!(fs_err::read_to_string(&alias)?, "original");
         Ok(())
     }
 
