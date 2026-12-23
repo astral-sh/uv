@@ -1160,11 +1160,28 @@ fn atomic_symlink_overwrite(
     dst: &Path,
     state: LinkState,
 ) -> Result<LinkState, LinkError> {
-    // TODO(zanieb): Consider propagating an error instead of panicking if `dst` has no parent.
-    if let Ok(temp_file) = tempfile::Builder::new().make_in(
-        dst.parent().expect("Link path must have a parent"),
-        |temp_path| create_symlink(src, temp_path),
-    ) {
+    let absolute = std::path::absolute(dst)?;
+    let parent = absolute
+        .parent()
+        .ok_or_else(|| io::Error::other("Missing link parent"))?;
+    // Compare directory entries. A distinct symlink or hard link to the source
+    // can be replaced safely, even though it resolves to the same file.
+    if src.file_name() == dst.file_name()
+        && let Some(source_parent) = src.parent()
+        && crate::is_same_file_allow_missing(source_parent, parent) == Some(true)
+    {
+        return Err(LinkError::Symlink {
+            from: src.to_path_buf(),
+            to: dst.to_path_buf(),
+            err: io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot replace a file with a symlink to itself",
+            ),
+        });
+    }
+    if let Ok(temp_file) =
+        tempfile::Builder::new().make_in(parent, |temp_path| create_symlink(src, temp_path))
+    {
         let result = fs_err::rename(temp_file.path(), dst);
         // TempPath uses `remove_file`, which cannot remove a directory symlink on Windows.
         #[cfg(windows)]
@@ -1261,6 +1278,29 @@ mod tests {
         assert_eq!(linker.link(&source, &local)?, LinkMode::Copy);
         fs_err::write(&source, "changed")?;
         assert_eq!(fs_err::read_to_string(&local)?, "original");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_linker_rejects_symlink_to_itself() -> Result<(), LinkError> {
+        let root = test_tempdir();
+        let source = root.path().join("source");
+        fs_err::write(&source, "original")?;
+
+        let mut linker = FileLinker::new(LinkMode::Symlink);
+        assert!(linker.link(&source, &source).is_err());
+
+        let alias = root.path().join("alias");
+        fs_err::os::unix::fs::symlink(root.path(), &alias)?;
+        assert!(linker.link(&source, &alias.join("source")).is_err());
+        assert_eq!(fs_err::read_to_string(&source)?, "original");
+
+        // Replacing an existing link to the source is still valid.
+        let target = root.path().join("target");
+        fs_err::os::unix::fs::symlink(&source, &target)?;
+        assert_eq!(linker.link(&source, &target)?, LinkMode::Symlink);
+        assert_eq!(fs_err::read_to_string(&target)?, "original");
         Ok(())
     }
 
