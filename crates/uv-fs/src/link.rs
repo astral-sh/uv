@@ -1007,7 +1007,7 @@ fn try_hardlink_file(src: &Path, dst: &Path) -> io::Result<()> {
             fs_err::hard_link(temp.path(), dst)?;
             // The destination already links to the copy, even if Windows denies the rename.
             if let Err(err) = fs_err::rename(temp.path(), src) {
-                debug!("Failed to reset the hardlink count: {err}");
+                debug!("Failed to replace the source after reaching the hardlink limit: {err}");
             }
             Ok(())
         }
