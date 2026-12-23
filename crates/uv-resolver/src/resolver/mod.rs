@@ -2719,8 +2719,10 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                 }
                 if self.index.distributions().register(dist.distribution_id()) {
                     let dist = dist.to_owned();
+
                     // Release the snapshot so later forks can update their pins in place.
                     drop(preferences);
+
                     if &package_name != dist.name() {
                         return Err(ResolveError::MismatchedPackageName {
                             request: "distribution",
