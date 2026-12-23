@@ -45,6 +45,7 @@ uv-static = { workspace = true }
 uv-threads = { workspace = true }
 uv-torch = { workspace = true }
 uv-types = { workspace = true }
+uv-warnings = { workspace = true }
 uv-workspace = { workspace = true }
 
 anyhow = { workspace = true }

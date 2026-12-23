@@ -6462,6 +6462,7 @@ dependencies = [
  "uv-threads",
  "uv-torch",
  "uv-types",
+ "uv-warnings",
  "uv-workspace",
  "walkdir",
 ]
