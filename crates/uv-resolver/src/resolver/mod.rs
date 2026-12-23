@@ -450,7 +450,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
 
         let mut expansions = ExpansionCache::default();
         'FORK: while let Some(fork) = forked_states.pop() {
-            requests.start_fork()?;
+            requests.fork()?;
             if !forked_states.is_empty() {
                 expansions.enable();
             }
@@ -2383,7 +2383,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                 // Process fork boundaries and prefetches in channel order before
                 // `buffer_unordered` polls the requests.
                 let prefetch = match &request {
-                    Request::StartFork => {
+                    Request::Fork => {
                         prefetches.clear();
                         None
                     }
@@ -2464,7 +2464,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
     ) -> Result<Option<Response>, ResolveError> {
         match request {
             // The fetcher already handled the fork boundary when it received the request.
-            Request::StartFork => Ok(None),
+            Request::Fork => Ok(None),
             // TODO(konsti): This read stands in for a request to evaluate arbitrary providers
             // off the resolver thread.
             Request::WheelVariant { wheel, response } => {
@@ -3773,7 +3773,7 @@ fn widen_to_gap(version: &Version, known_versions: Option<&[Version]>) -> Range<
 #[derive(Debug)]
 pub(crate) enum Request {
     /// Start a new resolver fork with an independent set of prefetches.
-    StartFork,
+    Fork,
     /// A request to fetch the metadata for a package.
     Package(PackageName, Option<IndexMetadata>),
     /// A request to fetch the metadata for a built or source distribution.
@@ -3837,7 +3837,7 @@ impl<'a> From<ResolvedDistRef<'a>> for Request {
 impl Display for Request {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::StartFork => f.write_str("Start fork"),
+            Self::Fork => f.write_str("Fork"),
             Self::Package(package_name, _) => {
                 write!(f, "Versions {package_name}")
             }

@@ -116,8 +116,8 @@ impl MetadataRequests {
     }
 
     /// Tell the fetcher that subsequent requests belong to a new resolver fork.
-    pub(crate) fn start_fork(&self) -> Result<(), ResolveError> {
-        self.sender.blocking_send(Request::StartFork)?;
+    pub(crate) fn fork(&self) -> Result<(), ResolveError> {
+        self.sender.blocking_send(Request::Fork)?;
         Ok(())
     }
 
