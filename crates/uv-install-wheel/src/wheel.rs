@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, instrument, trace, warn};
 use walkdir::WalkDir;
 
+use uv_fs::link::{FileLinker, LinkMode};
 use uv_fs::{PortablePath, Simplified, normalize_path_under, persist_with_retry_sync, relative_to};
 use uv_normalize::PackageName;
 use uv_pypi_types::DirectUrl;
@@ -1192,9 +1193,9 @@ impl RenameOrCopy {
     ///
     /// Usually, source and target are on the same device, so we can rename, but if that fails, we
     /// have to copy. If renaming failed once, we switch to copy permanently.
-    fn rename_or_copy(&mut self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
+    fn rename_or_copy(&mut self, from: &Path, to: &Path) -> Result<(), Error> {
         if let Self::Rename = self {
-            match fs_err::rename(from.as_ref(), to.as_ref()) {
+            match fs_err::rename(from, to) {
                 Ok(()) => return Ok(()),
                 Err(err) => {
                     *self = Self::Copy;
@@ -1203,7 +1204,8 @@ impl RenameOrCopy {
             }
         }
         // Like rename, replace the destination even if it links to a cached file.
-        uv_fs::copy_atomic_sync(from, to)
+        FileLinker::new(LinkMode::Copy).link(from, to)?;
+        Ok(())
     }
 }
 
