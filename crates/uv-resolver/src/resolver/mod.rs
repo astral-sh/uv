@@ -450,6 +450,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
 
         let mut expansions = ExpansionCache::default();
         'FORK: while let Some(fork) = forked_states.pop() {
+            requests.start_fork()?;
             if !forked_states.is_empty() {
                 expansions.enable();
             }
@@ -2379,11 +2380,19 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         let mut prefetches = Prefetches::default();
         let mut response_stream = ReceiverStream::new(request_stream)
             .map(|request| {
-                // Schedule in channel order before `buffer_unordered` polls the requests.
-                let prefetch = if let Request::Prefetch(name, ..) = &request {
-                    Some(prefetches.schedule(name))
-                } else {
-                    None
+                // Process fork boundaries and prefetches in channel order before
+                // `buffer_unordered` polls the requests.
+                let prefetch = match &request {
+                    Request::StartFork => {
+                        prefetches.clear();
+                        None
+                    }
+                    Request::Prefetch(name, ..) => Some(prefetches.schedule(name)),
+                    Request::Package(..)
+                    | Request::Dist(_)
+                    | Request::Installed(_)
+                    | Request::VariantsJson(_)
+                    | Request::WheelVariant { .. } => None,
                 };
                 self.process_request(request, &*provider, prefetch)
                     .boxed_local()
@@ -2454,6 +2463,8 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         prefetch: Option<Prefetch>,
     ) -> Result<Option<Response>, ResolveError> {
         match request {
+            // The fetcher already handled the fork boundary when it received the request.
+            Request::StartFork => Ok(None),
             // TODO(konsti): This read stands in for a request to evaluate arbitrary providers
             // off the resolver thread.
             Request::WheelVariant { wheel, response } => {
@@ -2738,7 +2749,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
 
                 // Emit a request to fetch the metadata for this version.
                 let dist = dist.for_resolution();
-                // A later range can supersede a guess while the index request is pending.
+                // A later range in this fork can supersede a guess while the index request is pending.
                 // Leave the archive unregistered so a solver decision can still fetch it.
                 if matches!(dist, ResolvedDistRef::InstallableRegistrySourceDist { .. })
                     && prefetch.is_some_and(|prefetch| prefetch.is_superseded())
@@ -3758,9 +3769,11 @@ fn widen_to_gap(version: &Version, known_versions: Option<&[Version]>) -> Range<
     }
 }
 
-/// Fetch the metadata for an item
+/// A message from the solver to the metadata fetcher.
 #[derive(Debug)]
 pub(crate) enum Request {
+    /// Start a new resolver fork with an independent set of prefetches.
+    StartFork,
     /// A request to fetch the metadata for a package.
     Package(PackageName, Option<IndexMetadata>),
     /// A request to fetch the metadata for a built or source distribution.
@@ -3824,6 +3837,7 @@ impl<'a> From<ResolvedDistRef<'a>> for Request {
 impl Display for Request {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::StartFork => f.write_str("Start fork"),
             Self::Package(package_name, _) => {
                 write!(f, "Versions {package_name}")
             }

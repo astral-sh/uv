@@ -4,7 +4,7 @@ use std::rc::Rc;
 use rustc_hash::FxHashMap;
 use uv_normalize::PackageName;
 
-/// Tracks the latest prefetch for each package across resolver forks.
+/// Tracks the latest prefetch for each package in the current resolver fork.
 #[derive(Default)]
 pub(super) struct Prefetches(FxHashMap<PackageName, Rc<Cell<usize>>>);
 
@@ -15,6 +15,14 @@ pub(super) struct Prefetch {
 }
 
 impl Prefetches {
+    /// Start a new fork without superseding pending prefetches from the previous fork.
+    ///
+    /// A sibling fork may still need a version chosen before the split. Pending
+    /// prefetches keep their own references to the previous fork's counters.
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
+
     /// Supersede earlier prefetches for `name` as soon as the fetcher receives this request.
     ///
     /// Waiting until the fetcher first polls the new request would let an older
@@ -31,7 +39,7 @@ impl Prefetches {
 }
 
 impl Prefetch {
-    /// Return whether the fetcher has received a newer prefetch for the same package.
+    /// Return whether the fetcher has received a newer prefetch for this package in the same fork.
     ///
     /// Only source downloads use this check. For example, if the solver narrows
     /// `leaf>=1` to `leaf==1` before the index responds, the first prefetch can
