@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 #[cfg(feature = "test-universal")]
 use wiremock::{
-    Mock, MockServer, Request, ResponseTemplate,
+    Mock, MockServer, ResponseTemplate,
     matchers::{method, path},
 };
 
@@ -9645,84 +9645,63 @@ fn lock_disjoint_dependency_after_python_fork() -> Result<()> {
     Ok(())
 }
 
-/// The first fork narrows `leaf>=1` to `leaf==1` while its index request is pending.
-/// The next fork allows version 2 again, but reuses the pin from the first fork.
+/// The Python 3.12 fork narrows `leaf>=1` to `leaf==1` while the index request is pending.
+/// The Python 3.11 fork can use either version but prefers the pin from the first fork.
 /// Neither fork should download the source archive for version 2.
 #[cfg(feature = "test-universal")]
-#[tokio::test]
-async fn lock_prefetch_superseded_source() -> Result<()> {
-    let context = uv_test::test_context!("3.12");
-    let index = MockServer::start().await;
-    let mut files = Vec::new();
-    for (version, requests) in [("1", 1_u64), ("2", 0)] {
-        let filename = format!("leaf-{version}.tar.gz");
-        let archive = generate_source_archive(&"leaf".parse()?, &version.parse()?, "", None)?;
-        files.push(json!({
-            "filename": filename,
-            "url": format!("{}/{filename}", index.uri()),
-            "hashes": { "sha256": hex::encode(Sha256::digest(&archive)) },
-            "upload-time": "2024-01-01T00:00:00Z",
-        }));
-        Mock::given(method("GET"))
-            .and(path(format!("/{filename}")))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(archive))
-            .expect(requests)
-            .mount(&index)
-            .await;
-    }
+#[test]
+fn lock_prefetch_superseded_source() -> Result<()> {
+    let (record, responses) = mpsc::channel();
 
-    // A direct URL would be fetched during lookahead. Use a separate registry
-    // so the solver has to reach the group after the pin to release the response.
+    // The solver reaches the trailer group after the pin. Serve it from a separate
+    // index so its request can release the pending response for `leaf`.
     let (release, wait) = mpsc::channel();
-    let wait = Mutex::new(wait);
-    let simple = ResponseTemplate::new(200).set_body_raw(
-        json!({ "name": "leaf", "files": files }).to_string(),
-        "application/vnd.pypi.simple.v1+json",
-    );
-    Mock::given(method("GET"))
-        .and(path("/simple/leaf/"))
-        .respond_with(move |_: &Request| {
-            wait.lock()
-                .expect("poisoned receiver")
-                .recv_timeout(Duration::from_secs(10))
-                .expect("uv never requested the trailer");
-            simple.clone()
-        })
-        .expect(1)
-        .mount(&index)
-        .await;
-    let trailer = MockServer::start().await;
-    let archive = generate_source_archive(&"trailer".parse()?, &"1".parse()?, "", None)?;
-    let files = json!([{
-        "filename": "trailer-1.tar.gz",
-        "url": format!("{}/trailer-1.tar.gz", trailer.uri()),
-        "hashes": { "sha256": hex::encode(Sha256::digest(&archive)) },
-        "upload-time": "2024-01-01T00:00:00Z",
-    }]);
-    let simple = ResponseTemplate::new(200).set_body_raw(
-        json!({ "name": "trailer", "files": files }).to_string(),
-        "application/vnd.pypi.simple.v1+json",
-    );
-    Mock::given(method("GET"))
-        .and(path("/simple/trailer/"))
-        .respond_with(move |_: &Request| {
-            release.send(()).expect("index server stopped");
-            simple.clone()
-        })
-        .expect(1)
-        .mount(&trailer)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/trailer-1.tar.gz"))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(archive))
-        .mount(&trailer)
-        .await;
+    let record_trailer = record.clone();
+    let trailer = PackseServer::from_inline_toml_with_request_hook(
+        indoc! {r#"
+            [packages.trailer.versions."1"]
+            requires_python = ">=3.11"
+        "#},
+        move |path| {
+            if path == "/simple/trailer/" {
+                record_trailer
+                    .send(path.to_owned())
+                    .expect("receiver dropped");
+                release.send(()).expect("leaf index stopped");
+            }
+        },
+    )?;
 
-    let pyproject = context.temp_dir.child("pyproject.toml");
-    pyproject.write_str(&formatdoc! {r#"
+    let wait = Mutex::new(wait);
+    let server = PackseServer::from_inline_toml_with_request_hook(
+        indoc! {r#"
+            [packages.leaf.versions."1"]
+            requires_python = ">=3.11"
+            wheel = false
+
+            [packages.leaf.versions."2"]
+            requires_python = ">=3.11"
+            wheel = false
+        "#},
+        move |path| {
+            if path == "/simple/leaf/" {
+                wait.lock()
+                    .expect("poisoned receiver")
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("uv never requested the trailer");
+            }
+            record.send(path.to_owned()).expect("receiver dropped");
+        },
+    )?;
+    let context = uv_test::test_context!("3.12")
+        .with_env(EnvVars::UV_DEFAULT_INDEX, server.index_url())
+        .with_env(EnvVars::UV_CONCURRENT_DOWNLOADS, "2");
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(&formatdoc! {r#"
         [project]
-        name = "example"
-        version = "1"
+        name = "project"
+        version = "0.1.0"
         requires-python = ">=3.11,<3.13"
 
         [project.optional-dependencies]
@@ -9740,16 +9719,19 @@ async fn lock_prefetch_superseded_source() -> Result<()> {
 
         [[tool.uv.index]]
         name = "trailer"
-        url = "{url}/simple"
+        url = "{}"
         explicit = true
-    "#, url = trailer.uri()})?;
-    context
-        .lock()
-        .env(EnvVars::UV_CONCURRENT_DOWNLOADS, "2")
-        .arg("--default-index")
-        .arg(format!("{}/simple", index.uri()))
-        .assert()
-        .success();
+    "#, trailer.index_url()})?;
+
+    uv_snapshot!(context.filters(), context.lock(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+    assert_eq!(
+        responses.try_iter().collect::<Vec<_>>(),
+        ["/simple/trailer/", "/simple/leaf/", "/files/leaf-1.tar.gz"]
+    );
 
     uv_snapshot!(context.filters(), context.tree()
         .args(["--frozen", "--universal", "--package", "leaf"]), @"
