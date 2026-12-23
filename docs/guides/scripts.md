@@ -161,9 +161,10 @@ This will add a `script` section at the top of the script declaring the dependen
 
 ```python title="example.py"
 # /// script
+# requires-python = ">=3.12"
 # dependencies = [
-#   "requests<3",
-#   "rich",
+#     "requests<3",
+#     "rich>=15.0.0",
 # ]
 # ///
 
