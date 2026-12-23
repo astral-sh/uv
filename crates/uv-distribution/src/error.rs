@@ -289,6 +289,11 @@ impl From<reqwest_middleware::Error> for Error {
 impl uv_errors::Hinted for Error {
     fn hints(&self) -> uv_errors::Hints<'_> {
         match self {
+            Self::Extract(_, uv_extract::Error::CachedFileMismatch { .. }) => {
+                uv_errors::Hints::from(
+                    "Retry with `--cache-dir` pointing to a new, persistent directory. Keep the old cache if any environments symlink to it.",
+                )
+            }
             Self::Build(err) => err.hints(),
             Self::Client(err) => uv_errors::Hinted::hints(err),
             Self::MetadataLowering(err) => err.hints(),
@@ -349,7 +354,9 @@ impl Error {
             | Self::MissingExpectedHashes { .. }
             | Self::HashesNotSupportedSourceTree(_)
             | Self::HashesNotSupportedGit(_) => true,
-            Self::Extract(_, error) => !uv_extract::is_transport_error(error),
+            Self::Extract(_, error) => {
+                !error.is_cached_file_error() && !uv_extract::is_transport_error(error)
+            }
             Self::Build(error) => error.is_user_failure(),
             Self::InstallWheelError(error) => error.is_user_failure(),
             Self::Git(error) => error.is_user_failure(),

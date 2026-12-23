@@ -765,6 +765,8 @@ async fn only_payload_files_use_archive_file_store_streaming_serial() -> Result<
     let server = PackageServer::new(&"binary-payload".parse()?).await;
     let filename = "binary_payload-0.1.0-py3-none-any.whl";
     let context = uv_test::test_context!("3.12").with_concurrent_installs("1");
+    // Enable lookups that all miss. The concurrent case starts without a file store.
+    fs_err::create_dir_all(context.cache_bucket(CacheBucket::Files).path())?;
     let wheel = binary_payload_wheel(&context)?;
     server
         .serve(filename, &context.read_bytes(&wheel), None)

@@ -242,6 +242,15 @@ fn retryable_on_request_failure_inner(
     // Walk the source chain to find it.
     let mut current_source = Some(err);
     while let Some(source) = current_source {
+        // Detaching a cached file can fail while we stream a wheel.
+        // Replaying the HTTP request cannot repair the local cache.
+        if source
+            .downcast_ref::<uv_extract::Error>()
+            .is_some_and(uv_extract::Error::is_cached_file_error)
+        {
+            return None;
+        }
+
         // Handle different kinds of reqwest error nesting not accessible by downcast.
         let reqwest_err = if let Some(reqwest_err) = source.downcast_ref::<reqwest::Error>() {
             Some(reqwest_err)

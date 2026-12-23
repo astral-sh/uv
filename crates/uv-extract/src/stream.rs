@@ -22,42 +22,70 @@ use uv_distribution_filename::{LegacySourceDistExtension, SourceDistExtension};
 
 use crate::archive_path::SanitizedArchivePath;
 use crate::dirhash::{
-    DirhashTree, HashedFile, UnhashedFile, UnzipOutput, blake3_copy_with_buffer,
-    directory_tree_from_extracted,
+    BufferedEntry, DirhashTree, ExtractedEntry, HashedFile, UnhashedFile, UnzipOutput,
+    blake3_copy_with_buffer, directory_tree_from_extracted,
 };
-use crate::{Error, insecure_no_validate};
+use crate::{Error, FileLookup, insecure_no_validate};
 
 /// Default buffer size for streaming archive reads and file copies.
 const DEFAULT_BUF_SIZE: usize = 128 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LocalHeaderEntry {
-    /// The relative path of the entry, as computed from the local file header.
-    relpath: SanitizedArchivePath,
-    /// Whether the local file header identifies the entry as a directory.
-    is_dir: bool,
+    entry: ExtractedEntry,
     /// The compression method from the local file header.
     compression_method: u16,
     /// The computed CRC32 checksum of the entry.
     crc32: u32,
     /// The compressed size from the data descriptor or local file header.
     compressed_size: u64,
-    /// The computed uncompressed size of the entry.
-    uncompressed_size: u64,
-    /// The digest of the extracted file contents.
-    digest: Option<blake3::Hash>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ComputedEntry {
+/// Hashed extraction always creates a new file. Unhashed extraction can
+/// accept duplicate entries after comparing their contents.
+#[derive(Clone, Copy)]
+enum WriteMode {
+    Hashed,
+    Unhashed { skip_validation: bool },
+}
+
+/// The payload is either already on disk or awaiting local header and descriptor validation.
+enum Payload<'a> {
+    Directory,
+    Written(Option<blake3::Hash>),
+    Buffered(BufferedEntry<'a>, &'a FileLookup<'a>),
+}
+
+impl Payload<'_> {
+    fn extract(
+        self,
+        relpath: SanitizedArchivePath,
+        path: &Path,
+        size: u64,
+    ) -> Result<ExtractedEntry, Error> {
+        Ok(match self {
+            Self::Directory => ExtractedEntry::Directory(relpath),
+            Self::Written(None) => {
+                ExtractedEntry::Unhashed(UnhashedFile::new(relpath.into_path_buf(), size, false))
+            }
+            Self::Written(Some(digest)) => {
+                ExtractedEntry::Hashed(HashedFile::new(relpath, size, digest, false))
+            }
+            Self::Buffered(entry, lookup) => {
+                ExtractedEntry::Hashed(entry.extract(relpath, path, false, lookup)?)
+            }
+        })
+    }
+}
+
+struct ComputedEntry<'a> {
     /// The computed CRC32 checksum of the entry.
     crc32: u32,
     /// The computed uncompressed size of the entry.
     uncompressed_size: u64,
     /// The computed compressed size of the entry.
     compressed_size: u64,
-    /// The digest of the extracted file contents.
-    digest: Option<blake3::Hash>,
+    payload: Payload<'a>,
 }
 
 /// Unpack a `.zip` archive into the target directory, without requiring `Seek`.
@@ -77,7 +105,7 @@ pub async fn unzip<R: tokio::io::AsyncRead + Unpin>(
     target: TempDir,
 ) -> Result<(TempDir, Vec<UnhashedFile>), Error> {
     let (target, UnzipOutput::Unhashed(files)) =
-        unzip_streaming_inner(reader, target, false).await?
+        unzip_streaming_inner(reader, target, false, None).await?
     else {
         return Err(Error::Io(std::io::Error::other(
             "streaming ZIP hash tree was unexpectedly computed",
@@ -92,12 +120,16 @@ pub async fn unzip<R: tokio::io::AsyncRead + Unpin>(
 /// followed as symlinks; non-directory entries are materialized and hashed as regular files.
 ///
 /// See [`unzip`] for details on buffering, cleanup, and finalizing download hashes.
+///
+/// An optional file store lookup is owned by the extraction worker. Permissions
+/// arrive in the central directory, so links are tentative until then.
 pub async fn unzip_and_hash<R: tokio::io::AsyncRead + Unpin>(
     reader: R,
     target: TempDir,
+    lookup: Option<Box<FileLookup<'static>>>,
 ) -> Result<(TempDir, Vec<HashedFile>, DirhashTree), Error> {
     let (target, UnzipOutput::Hashed { files, tree }) =
-        unzip_streaming_inner(reader, target, true).await?
+        unzip_streaming_inner(reader, target, true, lookup).await?
     else {
         return Err(Error::Io(std::io::Error::other(
             "streaming ZIP hash tree was not computed",
@@ -111,18 +143,24 @@ async fn unzip_streaming_inner<R: tokio::io::AsyncRead + Unpin>(
     mut reader: R,
     target: TempDir,
     hash_contents: bool,
+    lookup: Option<Box<FileLookup<'static>>>,
 ) -> Result<(TempDir, UnzipOutput), Error> {
     const PIPE_BUFFER_SIZE: usize = 2 * DEFAULT_BUF_SIZE;
 
     // Allow the download to get ahead while the worker decompresses and writes files.
     let (sender, receiver) = tokio::io::duplex(PIPE_BUFFER_SIZE);
+    // The lookup can own the cache lock. On failure or cancellation, remove
+    // temporary hardlinks before dropping it, even if the result goes unread.
+    let pending = (target, lookup);
     let mut extraction = tokio::task::spawn_blocking(move || {
+        let (target, lookup) = &pending;
         let extracted = block_on(Box::pin(unzip_inner(
             receiver,
             target.path(),
             hash_contents,
+            lookup.as_deref(),
         )))?;
-        Ok::<_, Error>((target, extracted))
+        Ok::<_, Error>((pending, extracted))
     });
     let download = async {
         // Own the write end so EOF, errors and cancellation all close the pipe.
@@ -154,22 +192,30 @@ async fn unzip_streaming_inner<R: tokio::io::AsyncRead + Unpin>(
         // Stop reading even if the server stalls after sending an invalid ZIP entry.
         extraction = &mut extraction => extraction,
     };
-    extraction.map_err(|err| Error::Io(io::Error::other(err)))?
+    let ((target, _), extracted) = extraction.map_err(|err| Error::Io(io::Error::other(err)))??;
+    Ok((target, extracted))
 }
 
 async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
     reader: R,
     target: &Path,
     hash_contents: bool,
+    lookup: Option<&FileLookup<'_>>,
 ) -> Result<UnzipOutput, Error> {
     // Determine whether ZIP validation is disabled.
     let skip_validation = insecure_no_validate();
+    let mode = if hash_contents {
+        WriteMode::Hashed
+    } else {
+        WriteMode::Unhashed { skip_validation }
+    };
+    let mut lookup = lookup.filter(|_| hash_contents && !skip_validation);
 
     let mut reader = futures::io::BufReader::with_capacity(DEFAULT_BUF_SIZE, reader.compat());
     let mut zip = async_zip::base::read::stream::ZipFileReader::new(&mut reader);
 
     let mut directories = FxHashSet::default();
-    let mut local_headers = FxHashMap::default();
+    let mut local_headers: FxHashMap<_, LocalHeaderEntry> = FxHashMap::default();
     let mut output_paths = FxHashSet::default();
     let mut files = Vec::new();
     let mut hashed_files = Vec::new();
@@ -212,8 +258,21 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
             });
         }
 
+        // An alternate stream or resource fork can write through an existing
+        // hardlink. The stream gives us no advance notice, so detach earlier
+        // hits before touching this path and keep the rest of the wheel private.
+        if lookup.is_some() && crate::archive_path::may_name_stream(path) {
+            for header in local_headers.values_mut() {
+                if let ExtractedEntry::Hashed(file) = &mut header.entry {
+                    file.make_private(target, &mut copy_buffer)?;
+                }
+            }
+            lookup = None;
+        }
+
         let file_offset = zip_entry.file_offset();
         let compression_method = u16::from(zip_entry.compression());
+        let expected_crc32 = zip_entry.crc32();
         let expected_compressed_size = zip_entry.compressed_size();
         let expected_uncompressed_size = zip_entry.uncompressed_size();
         let expected_data_descriptor = zip_entry.data_descriptor();
@@ -252,7 +311,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                 crc32: 0,
                 uncompressed_size: 0,
                 compressed_size: 0,
-                digest: None,
+                payload: Payload::Directory,
             }
         } else {
             if let Some(parent) = path.parent() {
@@ -261,86 +320,31 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                 }
             }
 
-            // We don't know the file permissions here, because we haven't seen the central directory yet.
-            let (actual_uncompressed_size, digest) = match fs_err::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
+            let (actual_uncompressed_size, actual_crc32, payload) = if let Some(lookup) = lookup
+                && let Some(entry) =
+                    BufferedEntry::try_read(entry.reader_mut(), &relpath, &mut copy_buffer).await?
             {
-                Ok(file) => {
-                    // Write the file to disk.
-                    let file = AllowStdIo::new(file).compat_write();
-                    let size = zip_entry.uncompressed_size();
-                    let mut writer = if let Ok(size) = usize::try_from(size) {
-                        tokio::io::BufWriter::with_capacity(std::cmp::min(size, 1024 * 1024), file)
-                    } else {
-                        tokio::io::BufWriter::new(file)
-                    };
-                    let mut reader = entry.reader_mut().compat();
-                    if hash_contents {
-                        let (bytes_read, digest) =
-                            blake3_copy_with_buffer(&mut reader, &mut writer, &mut copy_buffer)
-                                .await
-                                .map_err(Error::io_or_zip)?;
-                        (bytes_read, Some(digest))
-                    } else {
-                        let mut bytes_read = 0;
-                        copy_buffer.resize(DEFAULT_BUF_SIZE, 0);
-                        loop {
-                            let read = tokio::io::AsyncReadExt::read(&mut reader, &mut copy_buffer)
-                                .await
-                                .map_err(Error::io_or_zip)?;
-                            if read == 0 {
-                                break;
-                            }
-                            tokio::io::AsyncWriteExt::write_all(&mut writer, &copy_buffer[..read])
-                                .await
-                                .map_err(Error::Io)?;
-                            bytes_read += read as u64;
-                        }
-                        tokio::io::AsyncWriteExt::flush(&mut writer)
-                            .await
-                            .map_err(Error::Io)?;
-                        (bytes_read, None)
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    // Distinct paths can alias on disk. Even if the bytes match, the entries
-                    // can disagree on the executable bit, so we can't safely cache both.
-                    if hash_contents {
-                        return Err(Error::DuplicateOutputPath {
-                            path: relpath.into_path_buf(),
-                        });
-                    }
-
-                    debug!(
-                        "Found duplicate local file header for: {}",
-                        relpath.as_path().display()
-                    );
-
-                    // Read the existing file into memory.
-                    let existing_contents = fs_err::read(&path).map_err(Error::Io)?;
-
-                    // Read the entry into memory.
-                    let mut expected_contents = Vec::with_capacity(existing_contents.len());
-                    let bytes_read = entry
-                        .reader_mut()
-                        .read_to_end(&mut expected_contents)
-                        .await
-                        .map_err(Error::io_or_zip)?;
-
-                    // Verify that the existing file contents match the expected contents.
-                    if existing_contents != expected_contents {
-                        if !skip_validation {
-                            return Err(Error::DuplicateLocalFileHeader {
-                                path: relpath.to_path_buf(),
-                            });
-                        }
-                    }
-
-                    (bytes_read as u64, None)
-                }
-                Err(err) => return Err(Error::Io(err)),
+                // The buffered reader already finalized and verified the CRC.
+                (
+                    entry.size(),
+                    expected_crc32,
+                    Payload::Buffered(entry, lookup),
+                )
+            } else {
+                let (size, digest) = write_entry(
+                    entry.reader_mut(),
+                    &path,
+                    &relpath,
+                    expected_uncompressed_size,
+                    mode,
+                    &mut copy_buffer,
+                )
+                .await?;
+                (
+                    size,
+                    entry.reader_mut().compute_hash(),
+                    Payload::Written(digest),
+                )
             };
 
             // Validate the uncompressed size.
@@ -371,10 +375,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                 }
             }
 
-            // Validate the CRC of any file we unpack
-            // (It would be nice if async_zip made it harder to Not do this...)
-            let actual_crc32 = reader.compute_hash();
-            let expected_crc32 = reader.entry().crc32();
+            // A data descriptor can supply the CRC after the entry.
             if actual_crc32 != expected_crc32 {
                 if !(expected_crc32 == 0 && expected_data_descriptor) {
                     if !skip_validation {
@@ -391,7 +392,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                 crc32: actual_crc32,
                 uncompressed_size: actual_uncompressed_size,
                 compressed_size: actual_compressed_size,
-                digest,
+                payload,
             }
         };
 
@@ -450,17 +451,16 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
             expected_compressed_size
         };
 
-        // Store the offset, for validation, and error if we see a duplicate file.
+        // Only a validated local entry may link a shared object into the wheel.
         match local_headers.entry(file_offset) {
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(LocalHeaderEntry {
-                    relpath,
-                    is_dir,
+            std::collections::hash_map::Entry::Vacant(header) => {
+                header.insert(LocalHeaderEntry {
+                    entry: computed
+                        .payload
+                        .extract(relpath, &path, computed.uncompressed_size)?,
                     compression_method,
                     crc32: computed.crc32,
-                    uncompressed_size: computed.uncompressed_size,
                     compressed_size,
-                    digest: computed.digest,
                 });
             }
             std::collections::hash_map::Entry::Occupied(..) => {
@@ -522,21 +522,23 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                     continue;
                 };
                 let is_dir = entry.dir()?;
+                let mode = entry.unix_permissions();
+                let executable = mode.is_some_and(|mode| mode & 0o111 != 0);
 
                 // Validate that various fields are consistent between the local file header and the
                 // central directory entry.
                 match local_headers.remove(&entry.file_offset()) {
                     Some(local_header) => {
-                        if local_header.relpath != relpath {
+                        if local_header.entry.path() != relpath.as_path() {
                             if !skip_validation {
                                 return Err(Error::ConflictingPaths {
                                     offset: entry.file_offset(),
-                                    local_path: local_header.relpath.to_path_buf(),
+                                    local_path: local_header.entry.path().to_path_buf(),
                                     central_directory_path: relpath.to_path_buf(),
                                 });
                             }
                         }
-                        if local_header.is_dir != is_dir {
+                        if matches!(local_header.entry, ExtractedEntry::Directory(_)) != is_dir {
                             if !skip_validation {
                                 return Err(Error::ConflictingEntryTypes {
                                     path: relpath.to_path_buf(),
@@ -564,12 +566,12 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                                 });
                             }
                         }
-                        if local_header.uncompressed_size != entry.uncompressed_size() {
+                        if local_header.entry.size() != entry.uncompressed_size() {
                             if !skip_validation {
                                 return Err(Error::ConflictingUncompressedSizes {
                                     path: relpath.to_path_buf(),
                                     offset: entry.file_offset(),
-                                    local_uncompressed_size: local_header.uncompressed_size,
+                                    local_uncompressed_size: local_header.entry.size(),
                                     central_directory_uncompressed_size: entry.uncompressed_size(),
                                 });
                             }
@@ -584,24 +586,22 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                                 central_directory_compressed_size: entry.compressed_size(),
                             });
                         }
-                        let executable = entry
-                            .unix_permissions()
-                            .is_some_and(|mode| mode & 0o111 != 0);
                         if is_dir {
                             if hash_contents {
                                 digest_directories.insert(relpath.clone());
                             }
-                        } else if let Some(digest) = local_header.digest {
-                            hashed_files.push(HashedFile::new(
-                                relpath.clone(),
-                                local_header.uncompressed_size,
-                                digest,
+                        } else if let ExtractedEntry::Hashed(file) = local_header.entry {
+                            let file = file.finish_streamed(
+                                target,
+                                &relpath,
                                 executable,
-                            ));
+                                &mut copy_buffer,
+                            )?;
+                            hashed_files.push(file);
                         } else {
                             files.push(UnhashedFile::new(
                                 relpath.to_path_buf(),
-                                local_header.uncompressed_size,
+                                local_header.entry.size(),
                                 executable,
                             ));
                         }
@@ -621,14 +621,11 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                 // which indicates the first entry in the central directory. So we continue reading from there.
                 #[cfg(unix)]
                 {
-                    use std::fs::Permissions;
-                    use std::os::unix::fs::PermissionsExt;
-
                     if is_dir {
                         continue;
                     }
 
-                    let Some(mode) = entry.unix_permissions() else {
+                    let Some(mode) = mode else {
                         continue;
                     };
 
@@ -648,19 +645,8 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                         }
                     }
 
-                    // The executable bit is the only permission we preserve, otherwise we use the OS defaults.
-                    // https://github.com/pypa/pip/blob/3898741e29b7279e7bffe044ecfbe20f6a438b1e/src/pip/_internal/utils/unpacking.py#L88-L100
-                    let has_any_executable_bit = mode & 0o111;
-                    if has_any_executable_bit != 0 {
-                        let path = target.join(relpath.as_path());
-                        let permissions = fs_err::metadata(&path).map_err(Error::Io)?.permissions();
-                        if permissions.mode() & 0o111 != 0o111 {
-                            fs_err::set_permissions(
-                                &path,
-                                Permissions::from_mode(permissions.mode() | 0o111),
-                            )
-                            .map_err(Error::Io)?;
-                        }
+                    if executable {
+                        crate::dirhash::make_executable(&target.join(relpath.as_path()))?;
                     }
                 }
             }
@@ -709,7 +695,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
         if let Some((key, value)) = local_headers.iter().next() {
             return Err(Error::MissingCentralDirectoryEntry {
                 offset: *key,
-                path: value.relpath.to_path_buf(),
+                path: value.entry.path().to_path_buf(),
             });
         }
     }
@@ -746,6 +732,70 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
     } else {
         Ok(UnzipOutput::Unhashed(files))
     }
+}
+
+/// Extract an entry directly to disk when it cannot be buffered for a cache lookup.
+async fn write_entry(
+    reader: &mut (impl futures::AsyncRead + Unpin),
+    path: &Path,
+    relpath: &SanitizedArchivePath,
+    size: u64,
+    mode: WriteMode,
+    copy_buffer: &mut Vec<u8>,
+) -> Result<(u64, Option<blake3::Hash>), Error> {
+    let file = match (crate::dirhash::create_new_file(path, relpath), mode) {
+        (Ok(file), _) => file,
+        // Only unhashed extraction accepts duplicates. Even when their bytes match,
+        // two entries may disagree on the executable bit.
+        (Err(Error::DuplicateOutputPath { .. }), WriteMode::Unhashed { skip_validation }) => {
+            debug!(
+                "Found duplicate local file header for: {}",
+                relpath.as_path().display()
+            );
+            let existing = fs_err::read(path).map_err(Error::Io)?;
+            let mut bytes = Vec::with_capacity(existing.len());
+            reader
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(Error::io_or_zip)?;
+            if !skip_validation && existing != bytes {
+                return Err(Error::DuplicateLocalFileHeader {
+                    path: relpath.to_path_buf(),
+                });
+            }
+            return Ok((bytes.len() as u64, None));
+        }
+        (Err(err), _) => return Err(err),
+    };
+
+    let file = AllowStdIo::new(file).compat_write();
+    let mut writer = if let Ok(size) = usize::try_from(size) {
+        tokio::io::BufWriter::with_capacity(std::cmp::min(size, 1024 * 1024), file)
+    } else {
+        tokio::io::BufWriter::new(file)
+    };
+    let mut reader = reader.compat();
+    if matches!(mode, WriteMode::Hashed) {
+        let (size, digest) = blake3_copy_with_buffer(&mut reader, &mut writer, copy_buffer)
+            .await
+            .map_err(Error::io_or_zip)?;
+        return Ok((size, Some(digest)));
+    }
+    let mut bytes_read = 0;
+    copy_buffer.resize(DEFAULT_BUF_SIZE, 0);
+    loop {
+        let read = reader.read(copy_buffer).await.map_err(Error::io_or_zip)?;
+        if read == 0 {
+            break;
+        }
+        writer
+            .write_all(&copy_buffer[..read])
+            .await
+            .map_err(Error::Io)?;
+        bytes_read += read as u64;
+    }
+    writer.flush().await.map_err(Error::Io)?;
+    Ok((bytes_read, None))
 }
 
 /// The tar decoding policy for archive extraction and source distribution metadata reads.

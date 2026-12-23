@@ -1,6 +1,6 @@
 //! Content-addressed identities for extracted wheel archives.
 
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use async_zip::base::read::{WithEntry, ZipEntryReader};
@@ -133,6 +133,58 @@ impl HashedFile {
         self.linked
     }
 
+    /// Apply the metadata from the central directory before changing any permissions.
+    pub(crate) fn finish_streamed(
+        mut self,
+        target: &Path,
+        path: &SanitizedArchivePath,
+        executable: bool,
+        buffer: &mut Vec<u8>,
+    ) -> Result<Self, Error> {
+        // A different central path is only accepted with validation (and linking) disabled.
+        if self.path != *path {
+            debug_assert!(!self.linked);
+            return Ok(Self::new(path.clone(), self.size, self.digest, executable));
+        }
+        if executable && !self.executable {
+            self.make_private(target, buffer)?;
+            self.executable = true;
+        }
+        Ok(self)
+    }
+
+    /// Break a tentative hardlink before changing its mode or writing to a file fork.
+    pub(crate) fn make_private(
+        &mut self,
+        target: &Path,
+        buffer: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        if !self.linked {
+            return Ok(());
+        }
+        let path = target.join(self.path());
+        // The copy may be published under a different key. Verify it against the
+        // bytes from the ZIP and bound the read even if the shared file grew.
+        buffer.clear();
+        fs_err::File::open(&path)
+            .map_err(Error::CachedFileDetach)?
+            .take(self.size + 1)
+            .read_to_end(buffer)
+            .map_err(Error::CachedFileDetach)?;
+        if buffer.len() as u64 != self.size || blake3::hash(buffer) != self.digest {
+            return Err(Error::CachedFileMismatch {
+                path: self.path.to_path_buf(),
+            });
+        }
+        fs_err::remove_file(&path).map_err(Error::CachedFileDetach)?;
+        fs_err::File::create_new(&path)
+            .map_err(Error::CachedFileDetach)?
+            .write_all(buffer)
+            .map_err(Error::CachedFileDetach)?;
+        self.linked = false;
+        Ok(())
+    }
+
     /// Return whether the archive marks this file executable, or it is a Windows executable.
     pub fn is_executable(&self) -> bool {
         self.executable
@@ -161,6 +213,24 @@ pub(crate) enum ExtractedEntry {
     Unhashed(UnhashedFile),
     Hashed(HashedFile),
     Directory(SanitizedArchivePath),
+}
+
+impl ExtractedEntry {
+    pub(crate) fn path(&self) -> &Path {
+        match self {
+            Self::Unhashed(file) => file.path(),
+            Self::Hashed(file) => file.path(),
+            Self::Directory(path) => path.as_path(),
+        }
+    }
+
+    pub(crate) fn size(&self) -> u64 {
+        match self {
+            Self::Unhashed(file) => file.size(),
+            Self::Hashed(file) => file.size(),
+            Self::Directory(_) => 0,
+        }
+    }
 }
 
 /// Resolve the immutable object for a file's contents and executable status.
@@ -226,6 +296,22 @@ impl<'a> BufferedEntry<'a> {
             let mut reader = archive.reader_with_entry(index).await?;
             Self::read(&mut reader, path, buffer).await.map(Some)
         }))
+    }
+
+    /// Leave a streamed entry untouched if it needs the ordinary copy path.
+    pub(crate) async fn try_read<R: futures::AsyncBufRead + Unpin>(
+        reader: &mut ZipEntryReader<'_, R, WithEntry<'_>>,
+        path: &SanitizedArchivePath,
+        scratch: &'a mut Vec<u8>,
+    ) -> Result<Option<Self>, Error> {
+        // With a data descriptor, the size and checksum can follow the payload.
+        if reader.entry().data_descriptor() {
+            return Ok(None);
+        }
+        let Some(buffer) = Self::buffer(reader.entry().uncompressed_size(), scratch) else {
+            return Ok(None);
+        };
+        Self::read(reader, path, buffer).await.map(Some)
     }
 
     async fn read<R: futures::AsyncBufRead + Unpin>(
