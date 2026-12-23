@@ -375,6 +375,7 @@ fn uninstall_nested_directories() -> Result<()> {
     namespace.child("demo/a/module.py").touch()?;
     namespace.child("demo/b/module.py").touch()?;
     namespace.child("demo/__pycache__/module.pyc").touch()?;
+    namespace.child("__pycache__/module.pyc").touch()?;
     namespace.child("other.py").touch()?;
 
     uv_snapshot!(context.filters(), context.pip_uninstall().arg("demo"), @"
@@ -385,6 +386,7 @@ fn uninstall_nested_directories() -> Result<()> {
     ");
 
     assert!(!namespace.child("demo").exists());
+    assert!(!namespace.child("__pycache__").exists());
     assert!(namespace.child("other.py").exists());
     Ok(())
 }
