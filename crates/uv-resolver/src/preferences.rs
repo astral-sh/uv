@@ -192,8 +192,7 @@ struct Entry {
 #[derive(Debug, Clone, Default)]
 pub struct Preferences(FxHashMap<PackageName, Arc<PackagePreferences>>);
 
-/// A prefetch can still be waiting on the index when the solver finishes a fork.
-/// Share the pins it saw until the solver adds a new preference for this name.
+/// The pins for one package, shared by the solver and pending prefetches.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PackagePreferences {
     entries: Vec<Entry>,
@@ -351,6 +350,11 @@ impl Preferences {
         self.0.get(name).map(Arc::as_ref)
     }
 
+    /// Capture the pins available to the fork requesting a prefetch.
+    ///
+    /// The solver can finish a fork while the fetcher waits for the index. If
+    /// [`Self::insert_fork`] adds a pin, it copies the shared list so the pending
+    /// request still sees the pins it started with.
     pub(crate) fn snapshot(&self, name: &PackageName) -> Option<Arc<PackagePreferences>> {
         self.0.get(name).cloned()
     }

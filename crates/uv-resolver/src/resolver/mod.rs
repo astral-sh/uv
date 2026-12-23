@@ -2379,8 +2379,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         let mut prefetches = Prefetches::default();
         let mut response_stream = ReceiverStream::new(request_stream)
             .map(|request| {
-                // A waiter can wake up before `buffer_unordered` polls the new
-                // request, so record the new range as we drain the channel.
+                // Schedule in channel order before `buffer_unordered` polls the requests.
                 let prefetch = if let Request::Prefetch(name, ..) = &request {
                     Some(prefetches.schedule(name))
                 } else {
@@ -3775,7 +3774,7 @@ pub(crate) enum Request {
         wheel: BuiltDist,
         response: oneshot::Sender<Option<ParsedVariantsJsonResponse>>,
     },
-    /// A request to pre-fetch the metadata for a package and the best-guess distribution.
+    /// Prefetch metadata for the candidate favored by the requesting fork's environment and pins.
     Prefetch(
         PackageName,
         Range<Version>,
