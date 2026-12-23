@@ -308,15 +308,35 @@ fn validate_data_script_destination(target: &Path, scripts: &Path) -> Result<(),
     Ok(())
 }
 
-/// A form of [`Script`] guaranteed by [`ValidatedScript::try_from_script`] to be constrained to
-/// the scripts directory.
-struct ValidatedScript<'script> {
-    path: PathBuf,
+impl EntryPoints {
+    /// Check every launcher destination before installing any files from the wheel.
+    pub(crate) fn validate(
+        &self,
+        layout: &Layout,
+        site_packages: &Path,
+    ) -> Result<Vec<ValidatedScript<'_>>, Error> {
+        self.iter()
+            .map(|(script, is_gui)| {
+                ValidatedScript::try_from_script(script, is_gui, layout, site_packages)
+            })
+            .collect()
+    }
+}
+
+/// A script with a validated destination in the scripts directory.
+pub(crate) struct ValidatedScript<'script> {
+    relative_path: PathBuf,
     script: &'script Script,
+    is_gui: bool,
 }
 
 impl<'script> ValidatedScript<'script> {
-    fn try_from_script(script: &'script Script, layout: &Layout) -> Result<Self, Error> {
+    fn try_from_script(
+        script: &'script Script,
+        is_gui: bool,
+        layout: &Layout,
+        site_packages: &Path,
+    ) -> Result<Self, Error> {
         let Some(path) = normalize_path_under(
             layout.scheme.scripts.join(&script.name),
             &layout.scheme.scripts,
@@ -357,28 +377,22 @@ impl<'script> ValidatedScript<'script> {
             layout.scheme.scripts.join(name)
         };
 
-        Ok(Self { path, script })
-    }
-
-    fn as_path(&self) -> &Path {
-        &self.path
-    }
-
-    fn inner(&self) -> &Script {
-        self.script
-    }
-
-    /// Return the script destination relative to `site_packages` for use in `RECORD`.
-    ///
-    /// Entry points are installed in the scripts directory, which may sit outside
-    /// `site_packages`, so we use a lexical diff rather than stripping a prefix.
-    fn relative_to_site_package(&self, site_packages: &Path) -> Result<PathBuf, Error> {
-        pathdiff::diff_paths(self.as_path(), site_packages).ok_or_else(|| {
+        // RECORD paths are relative to site-packages, even for scripts installed outside it.
+        let relative_path = pathdiff::diff_paths(&path, site_packages).ok_or_else(|| {
             Error::Io(io::Error::other(format!(
                 "Could not find relative path for: {}",
-                self.as_path().simplified_display()
+                path.simplified_display()
             )))
+        })?;
+        Ok(Self {
+            relative_path,
+            script,
+            is_gui,
         })
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.script.name
     }
 }
 
@@ -387,19 +401,16 @@ pub(crate) fn write_script_entrypoints(
     layout: &Layout,
     relocatable: bool,
     site_packages: &Path,
-    entry_points: &EntryPoints,
+    entry_points: &[ValidatedScript<'_>],
     record: &mut Vec<RecordEntry>,
 ) -> Result<(), Error> {
-    for (script, is_gui) in entry_points.iter() {
-        let script = ValidatedScript::try_from_script(script, layout)?;
-        let entrypoint_relative = script.relative_to_site_package(site_packages)?;
-
+    for launcher in entry_points {
         // Generate the launcher script.
-        let launcher_executable = get_script_executable(&layout.sys_executable, is_gui);
+        let launcher_executable = get_script_executable(&layout.sys_executable, launcher.is_gui);
         let launcher_executable =
             get_relocatable_executable(launcher_executable, layout, relocatable)?;
         let launcher_python_script = get_script_launcher(
-            script.inner(),
+            launcher.script,
             &format_shebang(&launcher_executable, &layout.os_name, relocatable),
         );
 
@@ -407,14 +418,18 @@ pub(crate) fn write_script_entrypoints(
         if cfg!(windows) {
             write_file_recorded(
                 site_packages,
-                &entrypoint_relative,
-                &windows_script_launcher(&launcher_python_script, is_gui, &launcher_executable)?,
+                &launcher.relative_path,
+                &windows_script_launcher(
+                    &launcher_python_script,
+                    launcher.is_gui,
+                    &launcher_executable,
+                )?,
                 record,
             )?;
         } else {
             write_file_recorded(
                 site_packages,
-                &entrypoint_relative,
+                &launcher.relative_path,
                 &launcher_python_script,
                 record,
             )?;
@@ -425,8 +440,8 @@ pub(crate) fn write_script_entrypoints(
                 use std::fs::Permissions;
                 use std::os::unix::fs::PermissionsExt;
 
-                let path = script.as_path();
-                let permissions = fs::metadata(path)?.permissions();
+                let path = site_packages.join(&launcher.relative_path);
+                let permissions = fs::metadata(&path)?.permissions();
                 if permissions.mode() & 0o111 != 0o111 {
                     fs::set_permissions(path, Permissions::from_mode(permissions.mode() | 0o111))?;
                 }
@@ -788,7 +803,7 @@ pub(crate) fn install_data(
     site_packages: &Path,
     data_dir: &Path,
     dist_name: &PackageName,
-    entry_points: &EntryPoints,
+    entry_points: &[ValidatedScript<'_>],
     record: &mut [RecordEntry],
 ) -> Result<(), Error> {
     for entry in fs::read_dir(data_dir)? {
@@ -832,7 +847,7 @@ pub(crate) fn install_data(
                         .unwrap_or(&name);
                     if entry_points
                         .iter()
-                        .any(|(script, _)| script.name == match_name)
+                        .any(|script| script.name() == match_name)
                     {
                         continue;
                     }

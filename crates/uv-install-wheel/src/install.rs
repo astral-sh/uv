@@ -107,6 +107,7 @@ pub fn install_wheel<Cache: serde::Serialize, Build: serde::Serialize>(
         dist_info_path.join("entry_points.txt"),
         layout.python_version.1,
     )?;
+    let entry_points = entry_points.validate(layout, site_packages)?;
 
     trace!(?name, "Extracting wheel files");
     link_wheel_files(link_mode, site_packages, &validated_wheel, state, filename)?;

@@ -55,10 +55,6 @@ pub(crate) struct EntryPoints {
 }
 
 impl EntryPoints {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.console_scripts.is_empty() && self.gui_scripts.is_empty()
-    }
-
     /// Iterate over scripts in installation order, indicating whether each is a GUI script.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&Script, bool)> {
         let console = self.console_scripts.iter().map(|script| (script, false));
@@ -196,7 +192,7 @@ mod test {
     #[test_case("[console_scripts]\n[example] = pkg:main\nbad+key = value"; "section header")]
     #[test_case("[console_scripts]\rbad+key = pkg:main"; "bare CR")]
     fn ignores_non_script_keys(ini: &str) -> Result<(), Error> {
-        assert!(EntryPoints::parse(ini, 12)?.is_empty());
+        assert!(EntryPoints::parse(ini, 12)?.iter().next().is_none());
         Ok(())
     }
 

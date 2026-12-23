@@ -17494,9 +17494,25 @@ fn reject_case_variant_reserved_wheel_entrypoint_name() -> Result<()> {
 #[test]
 fn reject_reserved_gui_wheel_entrypoint_name() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let wheel = wheel_with_entrypoint(&context, "gui_scripts", "python")?;
+    // A reserved GUI launcher must be rejected before installing any startup hooks
+    // or writing the preceding console launcher.
+    let entry_points = indoc! {"
+        [console_scripts]
+        foo = foo:main
+        [gui_scripts]
+        python = foo:main
+    "};
+    let (filename, wheel) = WheelBuilder::new(&"foo".parse()?, &"0.1.0".parse()?)
+        .files(&[
+            ("foo-0.1.0.dist-info/entry_points.txt", entry_points),
+            ("root.pth", "import foo"),
+            ("foo-0.1.0.data/purelib/library.pth", "import foo"),
+        ])
+        .build();
+    let path = context.temp_dir.join(filename);
+    fs::write(&path, wheel)?;
 
-    uv_snapshot!(context.filters(), context.pip_install().arg(&wheel), @"
+    uv_snapshot!(context.filters(), context.pip_install().arg(&path), @"
     exit_code: 1 (failure)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -17505,6 +17521,13 @@ fn reject_reserved_gui_wheel_entrypoint_name() -> Result<()> {
       cause: Scripts must not use the reserved name `python`, got: `python`
     "
     );
+
+    assert!(!context.site_packages().join("root.pth").exists());
+    assert!(!context.site_packages().join("library.pth").exists());
+    assert!(!context.site_packages().join("foo-0.1.0.dist-info").exists());
+    let launcher =
+        venv_bin_path(&context.venv).join(format!("foo{}", std::env::consts::EXE_SUFFIX));
+    assert!(!launcher.exists());
 
     Ok(())
 }
