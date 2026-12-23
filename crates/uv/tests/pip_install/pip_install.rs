@@ -17337,6 +17337,45 @@ fn wheel_data_record_is_directory() -> Result<()> {
     Ok(())
 }
 
+/// A bundled script can need execute permissions even when its shebang is
+/// unchanged. Setting them on a hard link would also change the cached wheel.
+#[cfg(unix)]
+#[test]
+fn wheel_data_script_permissions_hardlink() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let context = uv_test::test_context!("3.12");
+    let script = "foo-0.1.0.data/scripts/tool";
+    let (filename, wheel) = WheelBuilder::new(&"foo".parse()?, &"0.1.0".parse()?)
+        .files(&[(script, "#!/bin/sh\nexit 0\n")])
+        .build();
+    let path = context.temp_dir.join(filename);
+    fs::write(&path, wheel)?;
+
+    context
+        .pip_install()
+        .args(["--link-mode", "hardlink"])
+        .arg(&path)
+        .assert()
+        .success();
+
+    let cached = context
+        .cache_files(CacheBucket::Archive)?
+        .into_iter()
+        .find(|path| path.ends_with(script))
+        .context("missing cached script")?;
+    let installed = context.venv.join("bin/tool");
+    assert_eq!(fs::metadata(cached)?.permissions().mode() & 0o111, 0);
+    assert_eq!(
+        fs::metadata(&installed)?.permissions().mode() & 0o111,
+        0o111
+    );
+    context.pip_uninstall().arg("foo").assert().success();
+    assert!(!installed.exists());
+
+    Ok(())
+}
+
 /// Wheels normally omit signatures from `RECORD`. If the wheel lists them,
 /// uninstall must remove them along with the other metadata.
 #[test]
