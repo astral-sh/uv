@@ -570,7 +570,7 @@ pub async fn pip_install(
             &groups,
             preferences,
             site_packages.clone(),
-            &hasher,
+            hasher,
             &reinstall,
             &upgrade,
             Some(&tags),
