@@ -20,9 +20,7 @@ use uv_command_support::{ExitStatus, Printer, UvError};
 use uv_fs::Simplified;
 use uv_pep440::{Version as Pep440Version, VersionSpecifier, VersionSpecifiers};
 use uv_redacted::SafeUrl;
-use uv_static::{
-    EnvVars, astral_mirror_base_url, astral_mirror_url_from_env, custom_astral_mirror_url,
-};
+use uv_static::{EnvVars, astral_mirror_base_url, custom_astral_mirror_url};
 
 const UV_GITHUB_RELEASES_DOWNLOAD_PREFIX: &str =
     "https://github.com/astral-sh/uv/releases/download/";
@@ -61,6 +59,7 @@ pub(crate) async fn self_update(
     version: Option<String>,
     token: Option<String>,
     dry_run: bool,
+    astral_mirror_url: Option<&str>,
     printer: Printer,
     client_builder: BaseClientBuilder<'_>,
 ) -> Result<ExitStatus> {
@@ -167,6 +166,7 @@ pub(crate) async fn self_update(
             Binary::Uv,
             constraints.as_ref(),
             None,
+            astral_mirror_url,
             &client,
             &retry_policy,
         )
@@ -216,6 +216,7 @@ pub(crate) async fn self_update(
             printer,
             client_builder,
             token.as_deref(),
+            astral_mirror_url,
         )
         .await;
     }
@@ -345,10 +346,9 @@ async fn run_official_updater(
     printer: Printer,
     client_builder: BaseClientBuilder<'_>,
     github_token: Option<&str>,
+    astral_mirror_url: Option<&str>,
 ) -> Result<ExitStatus> {
-    let custom_astral_mirror = astral_mirror_url_from_env();
-    let installer_urls =
-        official_installer_urls_with_mirror(target_version, custom_astral_mirror.as_deref())?;
+    let installer_urls = official_installer_urls_with_mirror(target_version, astral_mirror_url)?;
     let temp_dir = TempDir::new()?;
     let installer_path = temp_dir.path().join(installer_filename());
     let install_prefix = PathBuf::from(updater.install_prefix_root()?.as_str());
@@ -370,7 +370,7 @@ async fn run_official_updater(
         &install_prefix,
         modify_path,
         target_version,
-        custom_astral_mirror.as_deref(),
+        astral_mirror_url,
     )
     .await?;
 
@@ -507,9 +507,8 @@ fn installer_download_github_token<'a>(
 /// Execute the standalone installer while preserving the existing install location and PATH
 /// behavior.
 ///
-/// When [`UV_ASTRAL_MIRROR_URL`](EnvVars::UV_ASTRAL_MIRROR_URL) is set, the installer is also
-/// given `UV_DOWNLOAD_URL` pointing at the mirror's uv release directory so the installer itself
-/// fetches the uv archive from the mirror.
+/// When a custom Astral mirror is configured, pass `UV_DOWNLOAD_URL` to the installer so it
+/// also fetches the uv archive from the mirror.
 async fn execute_official_installer(
     installer_path: &Path,
     install_prefix: &Path,

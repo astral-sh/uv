@@ -22,7 +22,7 @@ use tokio_util::compat::FuturesAsyncReadCompatExt;
 use uv_client::retryable_on_request_failure;
 use uv_distribution_filename::LegacySourceDistExtension;
 use uv_distribution_filename::SourceDistExtension;
-use uv_static::{astral_mirror_base_url, astral_mirror_url_from_env, custom_astral_mirror_url};
+use uv_static::{astral_mirror_base_url, custom_astral_mirror_url};
 
 use uv_cache::{Cache, CacheBucket, CacheEntry, Error as CacheError};
 use uv_client::{BaseClient, RetriableError, fetch_with_url_fallback};
@@ -81,21 +81,6 @@ impl Binary {
         version: &Version,
         platform: &str,
         format: ArchiveFormat,
-    ) -> Result<Vec<SafeUrl>, Error> {
-        let custom_astral_mirror = astral_mirror_url_from_env();
-        self.download_urls_with_astral_mirror(
-            version,
-            platform,
-            format,
-            custom_astral_mirror.as_deref(),
-        )
-    }
-
-    fn download_urls_with_astral_mirror(
-        self,
-        version: &Version,
-        platform: &str,
-        format: ArchiveFormat,
         astral_mirror_url: Option<&str>,
     ) -> Result<Vec<SafeUrl>, Error> {
         let url = parse_url(format!(
@@ -104,7 +89,7 @@ impl Binary {
             self.name(),
             format.extension()
         ))?;
-        self.mirror_urls_with_astral_mirror(url, astral_mirror_url)
+        self.mirror_urls(url, astral_mirror_url)
     }
 
     fn github_url_prefix(self) -> &'static str {
@@ -116,15 +101,7 @@ impl Binary {
     }
 
     /// Return the ordered list of manifest URLs to try for this binary.
-    fn manifest_urls(self) -> Result<Vec<SafeUrl>, Error> {
-        let custom_astral_mirror = astral_mirror_url_from_env();
-        self.manifest_urls_with_astral_mirror(custom_astral_mirror.as_deref())
-    }
-
-    fn manifest_urls_with_astral_mirror(
-        self,
-        astral_mirror_url: Option<&str>,
-    ) -> Result<Vec<SafeUrl>, Error> {
+    fn manifest_urls(self, astral_mirror_url: Option<&str>) -> Result<Vec<SafeUrl>, Error> {
         let astral_mirror_url = custom_astral_mirror_url(astral_mirror_url);
         let name = self.name();
         let mirror_base = astral_mirror_base_url(astral_mirror_url);
@@ -140,12 +117,7 @@ impl Binary {
 
     /// Given a canonical artifact URL (e.g., from the versions manifest), return the ordered list
     /// of URLs to try for this binary.
-    fn mirror_urls(self, canonical_url: SafeUrl) -> Result<Vec<SafeUrl>, Error> {
-        let custom_astral_mirror = astral_mirror_url_from_env();
-        self.mirror_urls_with_astral_mirror(canonical_url, custom_astral_mirror.as_deref())
-    }
-
-    fn mirror_urls_with_astral_mirror(
+    fn mirror_urls(
         self,
         canonical_url: SafeUrl,
         astral_mirror_url: Option<&str>,
@@ -318,7 +290,11 @@ pub struct ResolvedVersion {
 impl ResolvedVersion {
     /// Construct a [`ResolvedVersion`] from a [`Binary`] and a [`Version`] by inferring the
     /// download URLs and archive format from the current platform.
-    pub fn from_version(binary: Binary, version: Version) -> Result<Self, Error> {
+    pub fn from_version(
+        binary: Binary,
+        version: Version,
+        astral_mirror_url: Option<&str>,
+    ) -> Result<Self, Error> {
         let platform = Platform::from_env()?;
         let platform_name = platform.as_cargo_dist_triple();
         let archive_format = if platform.os.is_windows() {
@@ -326,7 +302,8 @@ impl ResolvedVersion {
         } else {
             ArchiveFormat::TarGz
         };
-        let artifact_urls = binary.download_urls(&version, &platform_name, archive_format)?;
+        let artifact_urls =
+            binary.download_urls(&version, &platform_name, archive_format, astral_mirror_url)?;
         Ok(Self {
             version,
             platform_name,
@@ -491,13 +468,14 @@ pub async fn find_matching_version(
     binary: Binary,
     constraints: Option<&uv_pep440::VersionSpecifiers>,
     exclude_newer: Option<jiff::Timestamp>,
+    astral_mirror_url: Option<&str>,
     client: &BaseClient,
     retry_policy: &ExponentialBackoff,
 ) -> Result<ResolvedVersion, Error> {
     let platform = Platform::from_env()?;
     let platform_name = platform.as_cargo_dist_triple();
 
-    let manifest_urls = binary.manifest_urls()?;
+    let manifest_urls = binary.manifest_urls(astral_mirror_url)?;
 
     fetch_with_url_fallback(
         &manifest_urls,
@@ -508,6 +486,7 @@ pub async fn find_matching_version(
                 binary,
                 constraints,
                 exclude_newer,
+                astral_mirror_url,
                 &platform_name,
                 url,
                 client,
@@ -525,6 +504,7 @@ async fn fetch_and_find_matching_version(
     binary: Binary,
     constraints: Option<&uv_pep440::VersionSpecifiers>,
     exclude_newer: Option<jiff::Timestamp>,
+    astral_mirror_url: Option<&str>,
     platform_name: &str,
     manifest_url: SafeUrl,
     client: &BaseClient,
@@ -558,6 +538,7 @@ async fn fetch_and_find_matching_version(
             version_info,
             constraints,
             exclude_newer,
+            astral_mirror_url,
             platform_name,
         )
     };
@@ -613,6 +594,7 @@ fn check_version_match(
     version_info: BinVersionInfo,
     constraints: Option<&uv_pep440::VersionSpecifiers>,
     exclude_newer: Option<jiff::Timestamp>,
+    astral_mirror_url: Option<&str>,
     platform_name: &str,
 ) -> Result<Option<ResolvedVersion>, Error> {
     // Skip versions newer than the exclude_newer cutoff
@@ -649,7 +631,7 @@ fn check_version_match(
         return Ok(Some(ResolvedVersion {
             version: version_info.version,
             platform_name: artifact.platform,
-            artifact_urls: binary.mirror_urls(canonical_url)?,
+            artifact_urls: binary.mirror_urls(canonical_url, astral_mirror_url)?,
             archive_format,
         }));
     }
@@ -966,6 +948,7 @@ mod tests {
                 Binary::Uv,
                 constraints,
                 None,
+                None,
                 &platform_name,
                 url,
                 &client,
@@ -981,6 +964,7 @@ mod tests {
                 &Version::new([0, 6, 0]),
                 "x86_64-unknown-linux-gnu",
                 ArchiveFormat::TarGz,
+                None,
             )
             .expect("uv download URLs should be valid");
 
@@ -1000,7 +984,7 @@ mod tests {
     #[test]
     fn test_ruff_download_urls_custom_astral_mirror() {
         let urls = Binary::Ruff
-            .download_urls_with_astral_mirror(
+            .download_urls(
                 &Version::new([0, 15, 1]),
                 "x86_64-unknown-linux-gnu",
                 ArchiveFormat::TarGz,
@@ -1024,7 +1008,7 @@ mod tests {
     #[test]
     fn test_ruff_download_urls_empty_astral_mirror_uses_default() {
         let default_urls = Binary::Ruff
-            .download_urls_with_astral_mirror(
+            .download_urls(
                 &Version::new([0, 15, 1]),
                 "x86_64-unknown-linux-gnu",
                 ArchiveFormat::TarGz,
@@ -1032,7 +1016,7 @@ mod tests {
             )
             .expect("ruff download URLs should be valid");
         let empty_urls = Binary::Ruff
-            .download_urls_with_astral_mirror(
+            .download_urls(
                 &Version::new([0, 15, 1]),
                 "x86_64-unknown-linux-gnu",
                 ArchiveFormat::TarGz,
@@ -1046,7 +1030,7 @@ mod tests {
     #[test]
     fn test_ty_download_urls_custom_astral_mirror() {
         let urls = Binary::Ty
-            .download_urls_with_astral_mirror(
+            .download_urls(
                 &Version::new([0, 0, 1]),
                 "x86_64-unknown-linux-gnu",
                 ArchiveFormat::TarGz,
@@ -1070,7 +1054,7 @@ mod tests {
     #[test]
     fn test_ty_download_urls_use_default_astral_mirror_then_github() {
         let default_urls = Binary::Ty
-            .download_urls_with_astral_mirror(
+            .download_urls(
                 &Version::new([0, 0, 1]),
                 "x86_64-unknown-linux-gnu",
                 ArchiveFormat::TarGz,
@@ -1078,7 +1062,7 @@ mod tests {
             )
             .expect("ty download URLs should be valid");
         let empty_urls = Binary::Ty
-            .download_urls_with_astral_mirror(
+            .download_urls(
                 &Version::new([0, 0, 1]),
                 "x86_64-unknown-linux-gnu",
                 ArchiveFormat::TarGz,
@@ -1107,7 +1091,7 @@ mod tests {
     #[test_case(Binary::Uv, "uv.ndjson"; "uv")]
     fn test_manifest_urls_custom_astral_mirror(binary: Binary, filename: &str) {
         let urls = binary
-            .manifest_urls_with_astral_mirror(Some(
+            .manifest_urls(Some(
                 "https://nexus.example.com/repository/releases.astral.sh/",
             ))
             .expect("manifest URLs should be valid");
@@ -1131,7 +1115,7 @@ mod tests {
         )
         .unwrap();
         let urls = Binary::Ruff
-            .mirror_urls_with_astral_mirror(
+            .mirror_urls(
                 canonical_url,
                 Some("https://nexus.example.com/repository/releases.astral.sh/"),
             )
@@ -1157,7 +1141,7 @@ mod tests {
         )
         .expect("canonical ty URL should be valid");
         let urls = Binary::Ty
-            .mirror_urls_with_astral_mirror(
+            .mirror_urls(
                 canonical_url,
                 Some("https://nexus.example.com/repository/releases.astral.sh/"),
             )
@@ -1183,10 +1167,10 @@ mod tests {
         )
         .expect("canonical ty URL should be valid");
         let default_urls = Binary::Ty
-            .mirror_urls_with_astral_mirror(canonical_url.clone(), None)
+            .mirror_urls(canonical_url.clone(), None)
             .expect("mirror URLs should be valid");
         let empty_urls = Binary::Ty
-            .mirror_urls_with_astral_mirror(canonical_url.clone(), Some(""))
+            .mirror_urls(canonical_url.clone(), Some(""))
             .expect("mirror URLs should be valid");
 
         assert_eq!(default_urls, empty_urls);
@@ -1207,10 +1191,10 @@ mod tests {
     #[test_case(Binary::Uv; "uv")]
     fn test_manifest_urls_empty_astral_mirror_uses_default(binary: Binary) {
         let default_urls = binary
-            .manifest_urls_with_astral_mirror(None)
+            .manifest_urls(None)
             .expect("manifest URLs should be valid");
         let empty_urls = binary
-            .manifest_urls_with_astral_mirror(Some(""))
+            .manifest_urls(Some(""))
             .expect("manifest URLs should be valid");
         assert_eq!(default_urls, empty_urls);
     }
@@ -1222,10 +1206,10 @@ mod tests {
         )
         .unwrap();
         let default_urls = Binary::Ruff
-            .mirror_urls_with_astral_mirror(canonical_url.clone(), None)
+            .mirror_urls(canonical_url.clone(), None)
             .expect("mirror URLs should be valid");
         let empty_urls = Binary::Ruff
-            .mirror_urls_with_astral_mirror(canonical_url, Some(""))
+            .mirror_urls(canonical_url, Some(""))
             .expect("mirror URLs should be valid");
 
         assert_eq!(default_urls, empty_urls);
