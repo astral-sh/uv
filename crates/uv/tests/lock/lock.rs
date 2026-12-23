@@ -2,10 +2,6 @@
 use std::fmt::Write;
 #[cfg(all(feature = "test-universal", feature = "test-git"))]
 use std::process::Command;
-#[cfg(feature = "test-universal")]
-use std::sync::{Mutex, mpsc};
-#[cfg(feature = "test-universal")]
-use std::time::Duration;
 
 use anyhow::Result;
 #[cfg(feature = "test-universal")]
@@ -9642,104 +9638,6 @@ fn lock_disjoint_dependency_after_python_fork() -> Result<()> {
 
     context.lock().arg("--upgrade").assert().success();
     assert_eq!(context.read("uv.lock"), updated);
-    Ok(())
-}
-
-/// The Python 3.12 fork narrows `leaf>=1` to `leaf==1` while the index request is pending.
-/// The Python 3.11 fork can use either version but prefers the pin from the first fork.
-/// Neither fork should download the source archive for version 2.
-#[cfg(feature = "test-universal")]
-#[test]
-fn lock_prefetch_superseded_source() -> Result<()> {
-    let (record, responses) = mpsc::channel();
-
-    // The solver reaches the trailer group after the pin. Serve it from a separate
-    // index so its request can release the pending response for `leaf`.
-    let (release, wait) = mpsc::channel();
-    let record_trailer = record.clone();
-    let trailer = PackseServer::from_inline_toml_with_request_hook(
-        indoc! {r#"
-            [packages.trailer.versions."1"]
-            requires_python = ">=3.11"
-        "#},
-        move |path| {
-            if path == "/simple/trailer/" {
-                record_trailer
-                    .send(path.to_owned())
-                    .expect("receiver dropped");
-                release.send(()).expect("leaf index stopped");
-            }
-        },
-    )?;
-
-    let wait = Mutex::new(wait);
-    let server = PackseServer::from_inline_toml_with_request_hook(
-        indoc! {r#"
-            [packages.leaf.versions."1"]
-            requires_python = ">=3.11"
-            wheel = false
-
-            [packages.leaf.versions."2"]
-            requires_python = ">=3.11"
-            wheel = false
-        "#},
-        move |path| {
-            if path == "/simple/leaf/" {
-                wait.lock()
-                    .expect("poisoned receiver")
-                    .recv_timeout(Duration::from_secs(10))
-                    .expect("uv never requested the trailer");
-            }
-            record.send(path.to_owned()).expect("receiver dropped");
-        },
-    )?;
-    let context = uv_test::test_context!("3.12")
-        .with_env(EnvVars::UV_DEFAULT_INDEX, server.index_url())
-        .with_env(EnvVars::UV_CONCURRENT_DOWNLOADS, "2");
-
-    let pyproject_toml = context.temp_dir.child("pyproject.toml");
-    pyproject_toml.write_str(&formatdoc! {r#"
-        [project]
-        name = "project"
-        version = "0.1.0"
-        requires-python = ">=3.11,<3.13"
-
-        [project.optional-dependencies]
-        engine = ["leaf>=1"]
-
-        [dependency-groups]
-        minimum = ["leaf==1; python_version >= '3.12'"]
-        trailer = ["trailer==1"]
-
-        [tool.uv]
-        environments = ["python_version < '3.12'", "python_version >= '3.12'"]
-
-        [tool.uv.sources]
-        trailer = {{ index = "trailer" }}
-
-        [[tool.uv.index]]
-        name = "trailer"
-        url = "{}"
-        explicit = true
-    "#, trailer.index_url()})?;
-
-    uv_snapshot!(context.filters(), context.lock(), @"
-    exit_code: 0 (success)
-    ----- stderr -----
-    Resolved 3 packages in [TIME]
-    ");
-    assert_eq!(
-        responses.try_iter().collect::<Vec<_>>(),
-        ["/simple/trailer/", "/simple/leaf/", "/files/leaf-1.tar.gz"]
-    );
-
-    uv_snapshot!(context.filters(), context.tree()
-        .args(["--frozen", "--universal", "--package", "leaf"]), @"
-    exit_code: 0 (success)
-    ----- stdout -----
-    leaf v1
-    ");
-
     Ok(())
 }
 

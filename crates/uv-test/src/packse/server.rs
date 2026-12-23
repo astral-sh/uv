@@ -103,35 +103,21 @@ impl PackseServer {
         Ok(Self::from_packages(&index.packages))
     }
 
-    /// Run a callback on each request path before serving the response.
-    pub fn from_inline_toml_with_request_hook(
-        toml: &str,
-        on_request: impl Fn(&str) + Send + Sync + 'static,
-    ) -> Result<Self, toml::de::Error> {
-        let index: InlineIndex = toml::from_str(toml)?;
-        Ok(Self::start(&index.packages, true, on_request))
-    }
-
     /// Start a mock server for an index constructed in Rust.
     pub fn from_packages(packages: &BTreeMap<PackageName, Package>) -> Self {
-        Self::start(packages, true, |_| {})
+        Self::start(packages, true)
     }
 
     /// Like [`Self::from_inline_toml`], but omit hashes to mimic indexes that don't provide them.
     pub fn from_inline_toml_without_hashes(toml: &str) -> Result<Self, toml::de::Error> {
         let index: InlineIndex = toml::from_str(toml)?;
-        Ok(Self::start(&index.packages, false, |_| {}))
+        Ok(Self::start(&index.packages, false))
     }
 
-    fn start(
-        packages: &BTreeMap<PackageName, Package>,
-        hashes: bool,
-        on_request: impl Fn(&str) + Send + Sync + 'static,
-    ) -> Self {
+    fn start(packages: &BTreeMap<PackageName, Package>, hashes: bool) -> Self {
         let index = Arc::new(ServerIndex::new(packages));
         let server_index = Arc::clone(&index);
         let server = HttpServer::start(move |request, server_uri| {
-            on_request(request.url.path());
             handle_request(request, server_uri, &server_index, hashes)
         });
 
