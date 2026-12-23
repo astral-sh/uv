@@ -8,7 +8,7 @@ pub use configuration::{ConfigurationUpdate, update_configuration_file};
 pub use runnable::WindowsRunnable;
 pub use shlex::{escape_posix_for_single_quotes, shlex_posix, shlex_windows};
 #[cfg(windows)]
-pub use windows::prepend_path;
+pub use windows::{PathScope, PathUpdate, prepend_path};
 
 use std::borrow::Cow;
 use std::env::home_dir;
