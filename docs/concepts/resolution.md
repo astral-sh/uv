@@ -970,8 +970,13 @@ other words, lockfiles may only be rejected across minor releases.
 
 The `revision` field of the lockfile is used to track backwards compatible changes to the lockfile.
 For example, adding a new field to distributions. Older versions of uv can read and install
-lockfiles with a newer revision. However, older uv version of uv will reject changing a lockfile
-with a revision they don't recognize, as they may lose fields from the newer version.
+lockfiles with a newer revision. However, older versions of uv will reject changing a lockfile with
+a revision they don't recognize, as they may lose fields from the newer version.
+
+!!! note
+
+    A forced downgrade can be performed with the `--refresh` flag. However, we'd recommend upgrading
+    uv to a consistent version instead.
 
 ## Learn more
 
