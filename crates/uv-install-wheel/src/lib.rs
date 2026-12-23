@@ -125,6 +125,8 @@ pub enum FormatError {
     WheelDataNotDirectory(PathBuf),
     #[error("The wheel is invalid: Expected a file at `{}`", .0.display())]
     WheelRecordNotFile(PathBuf),
+    #[error("The wheel is invalid: Cannot install `{}` as both a file and a directory", .0.user_display())]
+    ConflictingWheelPaths(PathBuf),
     #[error("The wheel is invalid: `entry_points.txt` is invalid: {0}")]
     InvalidEntryPoints(astral_ini::Error),
     #[error("The wheel is invalid: Invalid entry point name in [{section}]: {name:?}")]

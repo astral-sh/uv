@@ -134,6 +134,7 @@ impl<'a> InstallPlan<'a> {
         plan.root.excluded.insert(data_dir.clone());
         plan.root.excluded.insert(metadata.to_path_buf());
         plan.data_dir = Some(data_dir);
+        plan.check_library_conflicts()?;
         if let Some(scripts) = scripts {
             plan.plan_scripts(&scripts, &mut pending)?;
         }
@@ -184,13 +185,17 @@ impl<'a> InstallPlan<'a> {
     /// environment can also expose site-packages through aliases like lib64.
     fn library_root(&self, target: &Path) -> Option<&'a Path> {
         let scheme = &self.layout.scheme;
-        if same_directory(target, &scheme.purelib) {
-            Some(&scheme.purelib)
-        } else if scheme.platlib != scheme.purelib && same_directory(target, &scheme.platlib) {
-            Some(&scheme.platlib)
-        } else {
-            None
+        // Use the wheel root's spelling when purelib and platlib are aliases.
+        // We compare planned destinations by path before the files exist.
+        if same_directory(target, self.site_packages) {
+            return Some(self.site_packages);
         }
+        let other = if self.site_packages == scheme.purelib {
+            &scheme.platlib
+        } else {
+            &scheme.purelib
+        };
+        (other != self.site_packages && same_directory(target, other)).then_some(other)
     }
 
     fn plan_tree(
@@ -399,6 +404,52 @@ impl<'a> InstallPlan<'a> {
             target,
             record: entry,
         })
+    }
+
+    /// Reject a path that's both a file and a directory before linking the wheel.
+    /// Each library tree includes its parent directories, so exact matches suffice.
+    fn check_library_conflicts(&self) -> Result<(), Error> {
+        if self.library_roots.is_empty() {
+            return Ok(());
+        }
+
+        let mut targets = FxHashMap::default();
+        for step in self.libraries.iter().chain(&self.hooks) {
+            let (target, directory) = match step {
+                Step::Directory(target) => (target, true),
+                Step::LinkWithoutRow { target, .. } => (target, false),
+                Step::Link(file) | Step::CheckManifest(file) | Step::Script(file) => {
+                    (&file.target, false)
+                }
+            };
+            if let Some(previous) = targets.insert(target.as_path(), directory)
+                && previous != directory
+            {
+                return Err(FormatError::ConflictingWheelPaths(target.clone()).into());
+            }
+        }
+
+        // Only descend into packages that the wheel also supplies via .data.
+        let mut entries = WalkDir::new(self.wheel)
+            .min_depth(1)
+            .follow_root_links(true)
+            .into_iter();
+        while let Some(entry) = entries.next() {
+            let entry = entry?;
+            let relative = entry.path().strip_prefix(self.wheel).expect("wheel entry");
+            let target = self.site_packages.join(relative);
+            let directory = entry.file_type().is_dir();
+            if self.root.includes(relative)
+                && let Some(&planned) = targets.get(target.as_path())
+            {
+                if planned != directory {
+                    return Err(FormatError::ConflictingWheelPaths(target).into());
+                }
+            } else if directory {
+                entries.skip_current_dir();
+            }
+        }
+        Ok(())
     }
 
     /// Only directories that contribute importable files participate in conflict detection.

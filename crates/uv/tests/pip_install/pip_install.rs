@@ -17655,6 +17655,78 @@ fn wheel_data_relocation_failure() -> Result<()> {
     Ok(())
 }
 
+/// Without a `RECORD`, a root file that blocks a library directory would also
+/// block a subsequent install of a corrected wheel.
+#[test]
+fn wheel_data_conflicts_with_root_file() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let (filename, wheel) = WheelBuilder::new(&"foo".parse()?, &"0.1.0".parse()?)
+        .files(&[
+            ("assets", ""),
+            ("foo-0.1.0.data/purelib/assets/config.json", "{}"),
+        ])
+        .build();
+    let path = context.temp_dir.join(filename);
+    fs::write(&path, wheel)?;
+
+    uv_snapshot!(context.filters(), context.pip_install().arg(&path), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    error: Failed to install: foo-0.1.0-py3-none-any.whl (foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl))
+      cause: The wheel is invalid: Cannot install `[SITE_PACKAGES]/assets` as both a file and a directory
+    ");
+
+    let site_packages = context.site_packages();
+    assert!(!site_packages.join("assets").exists());
+    assert!(!site_packages.join("foo").exists());
+
+    let (_, wheel) = WheelBuilder::new(&"foo".parse()?, &"0.1.0".parse()?)
+        .files(&[("foo-0.1.0.data/purelib/assets/config.json", "{}")])
+        .build();
+    fs::write(&path, wheel)?;
+    context
+        .pip_install()
+        .arg("--reinstall")
+        .arg(&path)
+        .assert()
+        .success();
+    assert!(site_packages.join("assets/config.json").is_file());
+    Ok(())
+}
+
+/// With `--target`, `purelib` and `platlib` share the same destination.
+#[test]
+fn wheel_data_conflicting_library_trees() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_python_names()
+        .with_filtered_virtualenv_bin()
+        .with_filtered_exe_suffix();
+    let (filename, wheel) = WheelBuilder::new(&"foo".parse()?, &"0.1.0".parse()?)
+        .files(&[
+            ("foo-0.1.0.data/purelib/pkg/assets", ""),
+            ("foo-0.1.0.data/platlib/pkg/assets/config.json", "{}"),
+        ])
+        .build();
+    let path = context.temp_dir.join(filename);
+    fs::write(&path, wheel)?;
+
+    uv_snapshot!(context.filters(), context.pip_install().args(["--target", "target"]).arg(&path), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: .venv/[BIN]/[PYTHON]
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    error: Failed to install: foo-0.1.0-py3-none-any.whl (foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl))
+      cause: The wheel is invalid: Cannot install `target/pkg/assets` as both a file and a directory
+    ");
+
+    assert!(!context.temp_dir.join("target/pkg").exists());
+    assert!(!context.temp_dir.join("target/foo").exists());
+    Ok(())
+}
+
 /// A directory blocking a library file must be detected before any wheel
 /// files overwrite modules that are already in site-packages.
 #[test]
