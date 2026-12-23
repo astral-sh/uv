@@ -1287,16 +1287,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
 
         let dist = Dist::from_url(name.clone(), url.clone())?;
         let registered = requests.metadata(&dist)?;
-        let response = registered.wait(name).map_err(|(version, err)| {
-            let chain =
-                DerivationChainBuilder::from_state(id, &version, pubgrub).unwrap_or_default();
-            ResolveError::Dist(
-                DistErrorKind::from_dist(&dist, &*err),
-                Box::new(RequestedDist::Installable(dist.clone())),
-                chain,
-                Arc::from(err),
-            )
-        })?;
+        let response = registered.wait();
 
         // If we failed to fetch the metadata for a URL, we can't proceed.
         let metadata = match &*response {
@@ -1320,6 +1311,16 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         };
 
         let version = &metadata.version;
+        validate_metadata_name(name, metadata).map_err(|err| {
+            let chain =
+                DerivationChainBuilder::from_state(id, version, pubgrub).unwrap_or_default();
+            ResolveError::Dist(
+                DistErrorKind::from_dist(&dist, &err),
+                Box::new(RequestedDist::Installable(dist.clone())),
+                chain,
+                Arc::new(err),
+            )
+        })?;
 
         // The version is incompatible with the requirement.
         if !range.contains(version) {
@@ -2140,9 +2141,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     return Err(ResolveError::PackageUnavailable(name.clone()));
                 }
 
-                let response = registered
-                    .wait(name)
-                    .map_err(|(_, err)| ResolveError::from(*err))?;
+                let response = registered.wait();
 
                 let metadata = match &*response {
                     MetadataResponse::Found(archive) => &archive.metadata,
@@ -2162,6 +2161,8 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                         ));
                     }
                 };
+
+                validate_metadata_name(name, metadata)?;
 
                 return Ok(self.dependencies_from_metadata(
                     expansions,
@@ -4331,6 +4332,23 @@ pub(crate) struct VersionFork {
     id: Id<PubGrubPackage>,
     /// The initial version to set for the selected package in the fork.
     version: Option<Version>,
+}
+
+/// Verify that the metadata belongs to the selected package.
+///
+/// A prefetch or another requirement for the same URL may have registered the metadata
+/// before the solver selected this package.
+fn validate_metadata_name(
+    name: &PackageName,
+    metadata: &Metadata,
+) -> Result<(), uv_distribution::Error> {
+    if &metadata.name != name {
+        return Err(uv_distribution::Error::WheelMetadataNameMismatch {
+            given: name.clone(),
+            metadata: metadata.name.clone(),
+        });
+    }
+    Ok(())
 }
 
 /// Enrich a [`ResolveError`] with additional information about why a given package was included.
