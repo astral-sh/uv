@@ -11,8 +11,8 @@ use uv_cache::Cache;
 use uv_fs::{LockedFile, LockedFileError, Simplified};
 use uv_pep440::Version;
 
-use crate::Interpreter;
 use crate::virtualenv::{PyVenvConfiguration, virtualenv_python_executable};
+use crate::{Interpreter, PythonEnvironmentPath};
 use uv_python_types::{EnvironmentPreference, Prefix, PythonRequest, Target};
 
 /// A failure while inspecting an existing Python environment.
@@ -177,36 +177,33 @@ impl PythonEnvironment {
     ///
     /// N.B. This function also works for system Python environments and users depend on this.
     pub fn from_root(root: impl AsRef<Path>, cache: &Cache) -> Result<Self, Error> {
+        let root = PythonEnvironmentPath::new(root.as_ref())?;
         debug!(
             "Checking for Python environment at: {}",
-            root.as_ref().user_display()
+            root.user_display()
         );
-        match root.as_ref().try_exists() {
+        match root.try_exists() {
             Ok(true) => {}
             Ok(false) => {
                 return Err(Error::MissingEnvironment(EnvironmentNotFound {
                     preference: EnvironmentPreference::Any,
-                    request: PythonRequest::Directory(root.as_ref().to_owned()),
+                    request: PythonRequest::Directory(root.to_path_buf()),
                 }));
             }
             Err(err) => return Err(Error::Io(err)),
         }
 
-        if root.as_ref().is_file() {
+        if root.is_file() {
             return Err(InvalidEnvironment {
-                path: root.as_ref().to_path_buf(),
+                path: root.to_path_buf(),
                 kind: InvalidEnvironmentKind::NotDirectory,
             }
             .into());
         }
 
-        if root
-            .as_ref()
-            .read_dir()
-            .is_ok_and(|mut dir| dir.next().is_none())
-        {
+        if root.read_dir().is_ok_and(|mut dir| dir.next().is_none()) {
             return Err(InvalidEnvironment {
-                path: root.as_ref().to_path_buf(),
+                path: root.to_path_buf(),
                 kind: InvalidEnvironmentKind::Empty,
             }
             .into());
@@ -220,7 +217,7 @@ impl PythonEnvironment {
         // If we can't find an executable, exit before querying to provide a better error.
         if !(executable.is_symlink() || executable.is_file()) {
             return Err(InvalidEnvironment {
-                path: root.as_ref().to_path_buf(),
+                path: root.to_path_buf(),
                 kind: InvalidEnvironmentKind::MissingExecutable(executable.clone()),
             }
             .into());

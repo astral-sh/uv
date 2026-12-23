@@ -41,7 +41,7 @@ use uv_normalize::PackageName;
 use uv_pep440::Version;
 use uv_preview::PreviewFeature;
 use uv_pypi_types::VerbatimParsedUrl;
-use uv_python_interpreter::{Interpreter, PythonEnvironment};
+use uv_python_interpreter::{Interpreter, PythonEnvironment, PythonEnvironmentPath};
 use uv_static::EnvVars;
 use uv_types::{
     AnyErrorBuild, BuildContext, BuildIsolation, BuildStack, ResolvedRequirements, SourceBuildTrait,
@@ -376,7 +376,7 @@ impl SourceBuild {
             venv.clone()
         } else {
             uv_virtualenv::create_venv(
-                temp_dir.path(),
+                &PythonEnvironmentPath::new(temp_dir.path()).map_err(uv_virtualenv::Error::from)?,
                 interpreter.clone(),
                 uv_virtualenv::Prompt::None,
                 false,

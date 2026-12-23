@@ -15,7 +15,7 @@ use uv_install_wheel::read_record;
 use uv_installer::SitePackages;
 use uv_normalize::PackageName;
 use uv_pep440::Version;
-use uv_python_interpreter::{BrokenLink, Interpreter, PythonEnvironment};
+use uv_python_interpreter::{BrokenLink, Interpreter, PythonEnvironment, PythonEnvironmentPath};
 use uv_state::{StateBucket, StateStore};
 use uv_static::EnvVars;
 use uv_virtualenv::UpgradePolicy;
@@ -274,7 +274,8 @@ impl InstalledTools {
         name: &PackageName,
         cache: &Cache,
     ) -> Result<Option<ToolEnvironment>, Error> {
-        let environment_path = self.tool_dir(name);
+        let environment_path = PythonEnvironmentPath::from_filesystem(self.tool_dir(name))
+            .map_err(uv_python_interpreter::PythonEnvironmentError::from)?;
 
         match PythonEnvironment::from_root(&environment_path, cache) {
             Ok(venv) => {
@@ -330,7 +331,9 @@ impl InstalledTools {
         name: &PackageName,
         interpreter: Interpreter,
     ) -> Result<PythonEnvironment, Error> {
-        let environment_path = self.tool_dir(name);
+        // Only replace environments in the directory where we hold the lock and write receipts.
+        let environment_path = PythonEnvironmentPath::from_filesystem(self.tool_dir(name))
+            .map_err(uv_virtualenv::Error::from)?;
 
         // Remove any existing environment.
         match uv_fs::remove_virtualenv(&environment_path) {

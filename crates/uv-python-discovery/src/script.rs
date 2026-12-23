@@ -1,6 +1,6 @@
 //! Interpreter discovery for PEP 723 scripts and environment compatibility.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::ConfigDiscovery;
 use crate::PythonInstallation;
@@ -15,13 +15,16 @@ use uv_configuration::ActiveEnvironment;
 use uv_distribution_types::RequiresPython;
 use uv_fs::{CWD, Simplified};
 use uv_pep440::Version;
-use uv_python_interpreter::{Interpreter, PythonEnvironment, RequestedInterpreter};
+use uv_python_interpreter::{
+    Interpreter, InterpreterError, PythonEnvironment, PythonEnvironmentPath, RequestedInterpreter,
+};
 use uv_python_types::{
     EnvironmentPreference, PythonArchitecture, PythonDownloads, PythonPreference, PythonRequest,
     PythonSource, PythonVariant, VersionRequest,
 };
 use uv_scripts::Pep723ItemRef;
 use uv_settings::PythonInstallMirrors;
+use uv_static::EnvVars;
 use uv_warnings::{warn_user, warn_user_once};
 use uv_workspace::ProjectEnvironmentSelection;
 
@@ -114,6 +117,12 @@ fn validate_script_requires_python(
     }
 }
 
+/// The selected script environment and whether uv owns its contents.
+pub struct ScriptEnvironmentRoot {
+    pub path: PythonEnvironmentPath,
+    pub is_cache_entry: bool,
+}
+
 /// An interpreter suitable for a PEP 723 script.
 #[derive(Debug, Clone)]
 #[expect(clippy::large_enum_variant)]
@@ -128,7 +137,11 @@ impl ScriptInterpreter {
     /// Return the expected virtual environment path for the [`Pep723ItemRef`].
     ///
     /// If `--active` is set, the active virtual environment will be preferred.
-    pub fn root(script: Pep723ItemRef<'_>, active: ActiveEnvironment, cache: &Cache) -> PathBuf {
+    pub fn root(
+        script: Pep723ItemRef<'_>,
+        active: ActiveEnvironment,
+        cache: &Cache,
+    ) -> Result<ScriptEnvironmentRoot, InterpreterError> {
         // Determine the stable path to the script environment in the cache.
         let cache_env = {
             let entry = match script {
@@ -167,7 +180,13 @@ impl ScriptInterpreter {
                             from_virtual_env.user_display(),
                             cache_env.user_display()
                         );
-                        return from_virtual_env;
+                        return Ok(ScriptEnvironmentRoot {
+                            path: PythonEnvironmentPath::with_env_var(
+                                from_virtual_env,
+                                Some(EnvVars::VIRTUAL_ENV),
+                            )?,
+                            is_cache_entry: false,
+                        });
                     }
                     ActiveEnvironment::Ignore => {}
                     ActiveEnvironment::Warn => {
@@ -188,8 +207,10 @@ impl ScriptInterpreter {
             }
         }
 
-        // Otherwise, use the cache root.
-        cache_env
+        Ok(ScriptEnvironmentRoot {
+            path: PythonEnvironmentPath::from_filesystem(cache_env)?,
+            is_cache_entry: true,
+        })
     }
 
     /// Discover an existing script environment without selecting or downloading an interpreter.
@@ -198,8 +219,10 @@ impl ScriptInterpreter {
         active: ActiveEnvironment,
         cache: &Cache,
     ) -> Option<PythonEnvironment> {
-        let root = Self::root(script, active, cache);
-        match PythonEnvironment::from_root(&root, cache) {
+        let environment = Self::root(script, active, cache)
+            .map_err(uv_python_interpreter::PythonEnvironmentError::from)
+            .and_then(|root| PythonEnvironment::from_root(root.path, cache));
+        match environment {
             Ok(environment) => Some(environment),
             Err(uv_python_interpreter::PythonEnvironmentError::MissingEnvironment(_)) => None,
             Err(err) => {

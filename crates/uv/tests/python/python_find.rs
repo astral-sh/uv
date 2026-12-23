@@ -1088,6 +1088,89 @@ fn python_find_unsupported_version() {
     ");
 }
 
+/// Check a redirect's target for `pyvenv.cfg` after resolving `..` in the redirect.
+#[test]
+#[cfg(unix)]
+fn python_find_environment_path_symlink_parent_redirect() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    context.temp_dir.child("other/child").create_dir_all()?;
+    uv_fs::create_symlink("other/child", context.temp_dir.join("link"))?;
+    context.venv().arg("env").assert().success();
+    context.temp_dir.child(".venv").write_str("link/../env\n")?;
+
+    uv_snapshot!(context.filters(), context.python_find()
+        .env_remove(EnvVars::VIRTUAL_ENV), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    [TEMP_DIR]/env/bin/python
+    ");
+    Ok(())
+}
+
+/// Both environments use the same base executable, so comparing the executables misses the mismatch.
+#[test]
+#[cfg(unix)]
+fn python_find_environment_path_symlink_parent() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("other/child").create_dir_all()?;
+    uv_fs::create_symlink("other/child", context.temp_dir.join("link"))?;
+    context.venv().arg("other/.venv").assert().success();
+
+    uv_snapshot!(context.filters(), context.python_find()
+        .arg("link/../.venv/bin/python"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to inspect Python interpreter from provided path at `link/../.venv/bin/python`
+      cause: The filesystem resolves `link/../.venv/bin/python` to `other/.venv/bin/python`, but CPython would use `.venv/bin/python` because it collapses `..` before following the symlink
+
+    hint: uv found a different virtual environment at each path. Replace `link/../.venv/bin/python` with `[TEMP_DIR]/other/.venv/bin/python` or `[VENV]/bin/python`
+    ");
+
+    uv_snapshot!(context.filters(), context.python_find()
+        .env(EnvVars::VIRTUAL_ENV, "link/../.venv"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to inspect Python interpreter from active virtual environment at `link/../.venv`
+      cause: The filesystem resolves `link/../.venv` to `other/.venv`, but CPython would use `.venv` because it collapses `..` before following the symlink
+
+    hint: uv found a different virtual environment at each path. Set `VIRTUAL_ENV` to `[TEMP_DIR]/other/.venv` or `[VENV]/`
+    ");
+    Ok(())
+}
+
+/// The original path doesn't exist on disk, so the request parses as an executable path.
+#[test]
+#[cfg(unix)]
+fn python_find_environment_path_symlink_parent_directory() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("other/child").create_dir_all()?;
+    uv_fs::create_symlink("other/child", context.temp_dir.join("link"))?;
+
+    uv_snapshot!(context.filters(), context.python_find().arg("link/../.venv"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    [VENV]/bin/python
+    ");
+    Ok(())
+}
+
+/// Different parent directories can contain links to the same environment.
+#[test]
+#[cfg(unix)]
+fn python_find_environment_path_symlink_parent_alias() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("other/child").create_dir_all()?;
+    uv_fs::create_symlink("other/child", context.temp_dir.join("link"))?;
+    uv_fs::create_symlink("../.venv", context.temp_dir.join("other/.venv"))?;
+
+    uv_snapshot!(context.filters(), context.python_find().arg("link/../.venv/bin/python"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    [TEMP_DIR]/other/.venv/bin/python
+    ");
+    Ok(())
+}
+
 #[test]
 fn python_find_venv_invalid() {
     let context = uv_test::test_context!("3.12")

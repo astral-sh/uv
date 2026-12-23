@@ -1,10 +1,12 @@
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use thiserror::Error;
 
 use uv_fs::Simplified;
-use uv_python_interpreter::{Interpreter, PythonEnvironment};
+use uv_python_interpreter::{
+    Interpreter, InterpreterError, PythonEnvironment, PythonEnvironmentPath,
+};
 pub use uv_python_managed::UpgradePolicy;
 
 pub use virtualenv::{ClearNonVirtualenv, OnExisting, RemovalReason, Seed};
@@ -15,6 +17,8 @@ mod virtualenv;
 pub enum Error {
     #[error(transparent)]
     Io(#[from] io::Error),
+    #[error(transparent)]
+    Interpreter(#[from] InterpreterError),
     #[error(
         "Could not find a suitable Python executable for the virtual environment based on the interpreter: {0}"
     )]
@@ -43,6 +47,7 @@ pub enum Error {
 impl uv_errors::Hinted for Error {
     fn hints(&self) -> uv_errors::Hints<'_> {
         match self {
+            Self::Interpreter(err) => err.hints(),
             Self::Exists { name, .. } => uv_errors::Hints::from(format!(
                 "Use the `--clear` flag or set `UV_VENV_CLEAR=1` to replace the existing {name}",
             )),
@@ -79,7 +84,7 @@ impl Prompt {
 
 /// Create a virtualenv.
 pub fn create_venv(
-    location: &Path,
+    location: &PythonEnvironmentPath,
     interpreter: Interpreter,
     prompt: Prompt,
     system_site_packages: bool,

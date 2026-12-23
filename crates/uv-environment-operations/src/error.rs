@@ -273,6 +273,7 @@ impl uv_errors::Hinted for EnvironmentError {
     fn hints(&self) -> uv_errors::Hints<'_> {
         match self {
             Self::Lock(error) => error.hints(),
+            Self::Interpreter(error) => error.hints(),
             Self::Python(error) => error.hints(),
             Self::PythonSelection(error) => error.hints(),
             Self::Resolve(error) => error.hints(),
@@ -305,7 +306,6 @@ impl uv_errors::Hinted for EnvironmentError {
             | Self::HashStrategy(..)
             | Self::Tags(..)
             | Self::FlatIndex(..)
-            | Self::Interpreter(..)
             | Self::Name(..)
             | Self::Requirements(..)
             | Self::Workspace(..)

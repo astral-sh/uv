@@ -2680,6 +2680,54 @@ fn tool_install_already_installed() {
     ");
 }
 
+/// Collapsing `link/..` before following the symlink would replace an unrelated environment.
+#[cfg(unix)]
+#[test]
+fn tool_install_force_symlink_parent() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    context.temp_dir.child("other/child").create_dir_all()?;
+    uv_fs::create_symlink("other/child", context.temp_dir.join("link"))?;
+    context
+        .venv()
+        .arg("tools/simple-launcher")
+        .assert()
+        .success();
+    let marker = context.temp_dir.child("tools/simple-launcher/marker");
+    marker.touch()?;
+
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    uv_snapshot!(context.filters(), context.tool_install()
+        .args(["--force", "--offline"])
+        .arg(wheel)
+        .env(EnvVars::UV_TOOL_DIR, "link/../tools")
+        .env(EnvVars::PATH, context.temp_dir.join("bin")), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + simple-launcher==0.1.0 (from file://[WORKSPACE]/test/links/simple_launcher-0.1.0-py3-none-any.whl)
+    Installed 1 executable: simple_launcher
+    ");
+
+    marker.assert(predicate::path::is_file());
+    let tool = context.temp_dir.child("other/tools/simple-launcher");
+    tool.child("pyvenv.cfg").assert(predicate::path::is_file());
+    tool.child("uv-receipt.toml")
+        .assert(predicate::path::is_file());
+
+    uv_snapshot!(context.filters(), context.tool_list()
+        .env(EnvVars::UV_TOOL_DIR, "link/../tools"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    simple-launcher v0.1.0
+    - simple_launcher
+    ");
+    Ok(())
+}
+
 /// Test installing a tool when its entry point already exists
 #[test]
 fn tool_install_force() {
