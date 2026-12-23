@@ -1,0 +1,22 @@
+name = "package-yanked-incompatible-python"
+description = "The user requires a package where every version, including a yanked one, requires a newer Python than the current version."
+
+[root]
+requires = ["a"]
+
+[expected]
+satisfiable = false
+explanation = "The yanked version could not be used even if it were not yanked, so the error should only explain the Python requirement."
+
+[packages.a.versions."1.0.0"]
+requires_python = ">=3.13"
+
+[packages.a.versions."1.1.0"]
+yanked = true
+requires_python = ">=3.13"
+
+[packages.a.versions."1.2.0"]
+requires_python = ">=3.13"
+
+[environment]
+python = "3.12"
