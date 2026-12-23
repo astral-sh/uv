@@ -6055,6 +6055,56 @@ fn add_requirements_file_editable_override() -> Result<()> {
     Ok(())
 }
 
+/// Import a requirement with an `extra` marker from `requirements.txt` without warning.
+#[test]
+fn add_requirement_with_extra_marker() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = []
+
+        [project.optional-dependencies]
+        fast = []
+    "#})?;
+    context
+        .temp_dir
+        .child("requirements.txt")
+        .write_str("ok==1.0.0 ; extra == 'fast'")?;
+
+    // `uv add -r` writes the requirement to `project.dependencies`, where the marker refers
+    // to the project's own `fast` extra.
+    uv_snapshot!(context.filters(), context.add()
+        .arg("-r").arg("requirements.txt")
+        .arg("--no-sync")
+        .arg("--no-index")
+        .arg("--find-links").arg(context.workspace_root.join("test/links")), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    let pyproject_toml = context.read("pyproject.toml");
+    assert_snapshot!(pyproject_toml, @r#"
+    [project]
+    name = "project"
+    version = "0.1.0"
+    requires-python = ">=3.12"
+    dependencies = [
+        "ok==1.0.0 ; extra == 'fast'",
+    ]
+
+    [project.optional-dependencies]
+    fast = []
+    "#);
+    Ok(())
+}
+
 /// Add requirements from a file with a marker flag.
 ///
 /// We test that:

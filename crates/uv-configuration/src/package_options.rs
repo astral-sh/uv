@@ -7,6 +7,8 @@ use uv_cache_info::Timestamp;
 use uv_distribution_types::{Requirement, RequirementSource};
 use uv_normalize::{GroupName, PackageName};
 
+use crate::warn_on_extra_in_constraint;
+
 /// Whether to reinstall packages.
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -198,6 +200,7 @@ impl Upgrade {
             {
                 continue;
             }
+            warn_on_extra_in_constraint(&requirement.name, requirement.marker);
             constraints
                 .entry(requirement.name.clone())
                 .or_default()

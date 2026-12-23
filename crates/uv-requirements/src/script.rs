@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 
 use uv_auth::CredentialsCache;
 use uv_cache::Cache;
-use uv_configuration::{NoSources, Override, PackageOverride};
+use uv_configuration::{
+    NoSources, Override, PackageOverride, warn_on_extra_in_constraint, warn_on_extra_in_override,
+};
 use uv_distribution::{LoweredExtraBuildDependencies, LoweredRequirement, LoweringError};
 use uv_distribution_types::{
     ExtraBuildRequirement, ExtraBuildRequires, IndexLocations, IndexUrlError,
@@ -89,6 +91,7 @@ pub async fn script_specification(
         .cloned();
     let mut constraints = Vec::new();
     for requirement in constraint_dependencies {
+        warn_on_extra_in_constraint(&requirement.name, requirement.marker);
         constraints.extend(
             LoweredRequirement::from_non_workspace_requirement(
                 requirement,
@@ -119,6 +122,7 @@ pub async fn script_specification(
         for entry in override_entries {
             match entry {
                 Override::Requirement(requirement) => {
+                    warn_on_extra_in_override(Some(&requirement.name), requirement.marker);
                     overrides.extend(
                         LoweredRequirement::from_non_workspace_requirement(
                             requirement,

@@ -9,6 +9,7 @@ use uv_client::{BaseClientBuilder, RegistryClientBuilder};
 use uv_command_support::Printer;
 use uv_configuration::{
     Concurrency, ExtrasSpecification, Override, PackageOverride, Reinstall, Upgrade,
+    warn_on_extra_in_constraint, warn_on_extra_in_override,
 };
 use uv_dispatch::{BuildDispatch, UniversalState};
 use uv_distribution::{DistributionDatabase, FirstPartyPackages, LoweredExtraBuildDependencies};
@@ -476,6 +477,7 @@ async fn do_lock(
         for entry in overrides {
             match entry {
                 Override::Requirement(requirement) => {
+                    warn_on_extra_in_override(Some(&requirement.name), requirement.marker);
                     lowered_overrides.extend(
                         target
                             .lower(
@@ -511,6 +513,9 @@ async fn do_lock(
         }
         lowered_overrides
     };
+    for constraint in &constraints {
+        warn_on_extra_in_constraint(&constraint.name, constraint.marker);
+    }
     let constraints = target
         .lower(
             constraints,
