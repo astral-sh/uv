@@ -84,27 +84,29 @@ pub fn link_dir(src: &Path, dst: &Path, options: &LinkOptions<'_>) -> Result<Lin
 
 /// Link individual files to caller-selected destinations, sharing the fallback
 /// strategy across files just as [`link_dir`] does for a directory walk.
-pub struct FileLinker<'a> {
-    options: LinkOptions<'a>,
+pub struct FileLinker {
     state: LinkState,
 }
 
-impl<'a> FileLinker<'a> {
+impl FileLinker {
     /// Start with the requested link mode.
-    pub fn new(options: LinkOptions<'a>) -> Self {
+    pub fn new(mode: LinkMode) -> Self {
         Self {
-            state: LinkState::new(options.mode),
-            options,
+            state: LinkState::new(mode),
         }
     }
 
-    /// Link one file and return the active link mode. The parent must already exist.
+    /// Link one file, atomically replacing any existing destination, and return
+    /// the active link mode. The parent directory must already exist.
     pub fn link(&mut self, src: &Path, dst: &Path) -> Result<LinkMode, LinkError> {
+        // A standalone destination can already link to a shared cache entry.
+        let options = LinkOptions::new(self.state.mode)
+            .with_on_existing_directory(OnExistingDirectory::Merge);
         self.state = crate::retry_file_operation(
             src,
             dst,
             "linking",
-            || link_file(src, dst, self.state, &self.options),
+            || link_file(src, dst, self.state, &options),
             LinkError::as_io_error,
         )?;
         Ok(self.state.mode)
@@ -406,14 +408,21 @@ fn clone_dir(src: &Path, dst: &Path, options: &LinkOptions<'_>) -> Result<LinkMo
     // On macOS, try to clone the entire directory in one syscall.
     #[cfg(target_os = "macos")]
     {
-        // A partial clone has to visit the top-level entries. Only use the merge
-        // implementation when the caller allows replacing existing files.
-        if !options.policy.can_clone_root()
-            && options.on_existing_directory == OnExistingDirectory::Fail
-        {
-            return walk_and_link(src, dst, LinkMode::Clone, options);
-        }
-        match try_clone_dir_recursive(src, dst, options, WalkKind::Root) {
+        let result = if options.policy.can_clone_root() {
+            try_clone_dir_recursive(src, dst, options, WalkKind::Root)
+        } else {
+            // A filtered root has to visit each entry, even on APFS.
+            match options.on_existing_directory {
+                OnExistingDirectory::Fail => {
+                    return walk_and_link(src, dst, LinkMode::Clone, options);
+                }
+                OnExistingDirectory::Merge => {
+                    fs_err::create_dir_all(dst)?;
+                    clone_dir_merge(src, dst, options, WalkKind::Root)
+                }
+            }
+        };
+        match result {
             Ok(()) => return Ok(LinkMode::Clone),
             Err(e) => {
                 debug!(
@@ -849,11 +858,6 @@ fn try_clone_dir_recursive(
     options: &LinkOptions<'_>,
     kind: WalkKind,
 ) -> Result<(), LinkError> {
-    // Cloning the entire root would bypass the policy for skipped entries.
-    if kind == WalkKind::Root && !options.policy.can_clone_root() {
-        fs_err::create_dir_all(dst)?;
-        return clone_dir_merge(src, dst, options, kind);
-    }
     match reflink_copy::reflink(src, dst) {
         Ok(()) => {
             if kind == WalkKind::Root {
@@ -1004,6 +1008,15 @@ fn symlink_file_with_fallback(
     state: LinkState,
     options: &LinkOptions<'_>,
 ) -> Result<LinkState, LinkError> {
+    // The OS resolves a relative symlink target from the link's parent.
+    // Resolve relative sources from the working directory, as for a copy.
+    let absolute;
+    let path = if path.is_relative() {
+        absolute = std::path::absolute(path)?;
+        &absolute
+    } else {
+        path
+    };
     match state.attempt {
         LinkAttempt::Initial => {
             if let Err(err) = create_symlink(path, target) {
@@ -1147,11 +1160,28 @@ fn atomic_symlink_overwrite(
     dst: &Path,
     state: LinkState,
 ) -> Result<LinkState, LinkError> {
-    // TODO(zanieb): Consider propagating an error instead of panicking if `dst` has no parent.
-    if let Ok(temp_file) = tempfile::Builder::new().make_in(
-        dst.parent().expect("Link path must have a parent"),
-        |temp_path| create_symlink(src, temp_path),
-    ) {
+    let absolute = std::path::absolute(dst)?;
+    let parent = absolute
+        .parent()
+        .ok_or_else(|| io::Error::other("Missing link parent"))?;
+    // Compare directory entries. A distinct symlink or hard link to the source
+    // can be replaced safely, even though it resolves to the same file.
+    if src.file_name() == dst.file_name()
+        && let Some(source_parent) = src.parent()
+        && crate::is_same_file_allow_missing(source_parent, parent) == Some(true)
+    {
+        return Err(LinkError::Symlink {
+            from: src.to_path_buf(),
+            to: dst.to_path_buf(),
+            err: io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot replace a file with a symlink to itself",
+            ),
+        });
+    }
+    if let Ok(temp_file) =
+        tempfile::Builder::new().make_in(parent, |temp_path| create_symlink(src, temp_path))
+    {
         let result = fs_err::rename(temp_file.path(), dst);
         // TempPath uses `remove_file`, which cannot remove a directory symlink on Windows.
         #[cfg(windows)]
@@ -1211,20 +1241,80 @@ mod tests {
         }
     }
 
-    #[test]
-    fn link_individual_files() -> Result<(), LinkError> {
+    #[test_case(LinkMode::Copy; "copy")]
+    #[test_case(LinkMode::Hardlink; "hardlink")]
+    #[cfg_attr(unix, test_case(LinkMode::Symlink; "symlink"))]
+    fn file_linker_replaces_shared_destination(mode: LinkMode) -> Result<(), LinkError> {
         let root = test_tempdir();
+        let cached = root.path().join("cached");
         let source = root.path().join("source");
         let target = root.path().join("target");
-        fs_err::write(&source, "first")?;
-        let options =
-            LinkOptions::new(LinkMode::Copy).with_on_existing_directory(OnExistingDirectory::Merge);
-        let mut linker = FileLinker::new(options);
-        assert_eq!(linker.link(&source, &target)?, LinkMode::Copy);
-        assert_eq!(fs_err::read_to_string(&target)?, "first");
-        fs_err::write(&source, "second")?;
-        linker.link(&source, &target)?;
-        assert_eq!(fs_err::read_to_string(&target)?, "second");
+        fs_err::write(&cached, "original")?;
+        fs_err::hard_link(&cached, &target)?;
+        fs_err::write(&source, "new")?;
+
+        let mut linker = FileLinker::new(mode);
+        assert_eq!(linker.link(&source, &target)?, mode);
+        assert_eq!(fs_err::read_to_string(&target)?, "new");
+        assert_eq!(fs_err::read_to_string(&cached)?, "original");
+        Ok(())
+    }
+
+    #[test]
+    fn file_linker_keeps_copy_fallback() -> Result<(), LinkError> {
+        let Some(alternate) = alt_tempdir() else {
+            eprintln!("Skipping: UV_INTERNAL__TEST_ALT_FS not set");
+            return Ok(());
+        };
+        let root = test_tempdir();
+        let source = root.path().join("source");
+        let remote = alternate.path().join("remote");
+        let local = root.path().join("local");
+        fs_err::write(&source, "original")?;
+
+        let mut linker = FileLinker::new(LinkMode::Hardlink);
+        assert_eq!(linker.link(&source, &remote)?, LinkMode::Copy);
+        // A fresh hardlink attempt would succeed on the source filesystem.
+        assert_eq!(linker.link(&source, &local)?, LinkMode::Copy);
+        fs_err::write(&source, "changed")?;
+        assert_eq!(fs_err::read_to_string(&local)?, "original");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_linker_rejects_symlink_to_itself() -> Result<(), LinkError> {
+        let root = test_tempdir();
+        let source = root.path().join("source");
+        fs_err::write(&source, "original")?;
+
+        let mut linker = FileLinker::new(LinkMode::Symlink);
+        assert!(linker.link(&source, &source).is_err());
+
+        let alias = root.path().join("alias");
+        fs_err::os::unix::fs::symlink(root.path(), &alias)?;
+        assert!(linker.link(&source, &alias.join("source")).is_err());
+        assert_eq!(fs_err::read_to_string(&source)?, "original");
+
+        // Replacing an existing link to the source is still valid.
+        let target = root.path().join("target");
+        fs_err::os::unix::fs::symlink(&source, &target)?;
+        assert_eq!(linker.link(&source, &target)?, LinkMode::Symlink);
+        assert_eq!(fs_err::read_to_string(&target)?, "original");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_linker_symlinks_relative_source() -> Result<(), LinkError> {
+        let root = test_tempdir();
+        let source = Path::new("Cargo.toml");
+        let target = root.path().join("target");
+
+        let mut linker = FileLinker::new(LinkMode::Symlink);
+        assert_eq!(linker.link(source, &target)?, LinkMode::Symlink);
+        assert!(target.is_symlink());
+        assert_eq!(fs_err::canonicalize(target)?, fs_err::canonicalize(source)?);
         Ok(())
     }
 

@@ -18,7 +18,10 @@ use rustc_hash::FxHashMap;
 use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 
-use uv_fs::{PortablePath, Simplified, normalize_path_under, persist_with_retry_sync, relative_to};
+use uv_fs::{
+    NamedTempFile, PortablePath, Simplified, normalize_path_under, persist_with_retry_sync,
+    relative_to,
+};
 use uv_pypi_types::DirectUrl;
 use uv_shell::escape_posix_for_single_quotes;
 use uv_trampoline_builder::windows_script_launcher;
@@ -275,7 +278,8 @@ impl EntryPoints {
 
 /// A script with a validated destination in the scripts directory.
 pub(crate) struct ValidatedScript<'script> {
-    relative_path: PathBuf,
+    path: PathBuf,
+    record_path: PathBuf,
     script: &'script Script,
     is_gui: bool,
 }
@@ -328,14 +332,15 @@ impl<'script> ValidatedScript<'script> {
         };
 
         // RECORD paths are relative to site-packages, even for scripts installed outside it.
-        let relative_path = pathdiff::diff_paths(&path, site_packages).ok_or_else(|| {
+        let record_path = pathdiff::diff_paths(&path, site_packages).ok_or_else(|| {
             Error::Io(io::Error::other(format!(
                 "Could not find relative path for: {}",
                 path.simplified_display()
             )))
         })?;
         Ok(Self {
-            relative_path,
+            path,
+            record_path,
             script,
             is_gui,
         })
@@ -350,7 +355,6 @@ impl<'script> ValidatedScript<'script> {
 pub(crate) fn write_script_entrypoints(
     layout: &Layout,
     relocatable: bool,
-    site_packages: &Path,
     entry_points: &[ValidatedScript<'_>],
     record: &mut Vec<RecordEntry>,
 ) -> Result<(), Error> {
@@ -364,40 +368,35 @@ pub(crate) fn write_script_entrypoints(
             &format_shebang(&launcher_executable, &layout.os_name, relocatable),
         );
 
-        // If necessary, wrap the launcher script in a Windows launcher binary.
-        if cfg!(windows) {
-            write_file_recorded(
-                site_packages,
-                &launcher.relative_path,
-                &windows_script_launcher(
-                    &launcher_python_script,
-                    launcher.is_gui,
-                    &launcher_executable,
-                )?,
-                record,
-            )?;
-        } else {
-            write_file_recorded(
-                site_packages,
-                &launcher.relative_path,
+        let contents = if cfg!(windows) {
+            windows_script_launcher(
                 &launcher_python_script,
-                record,
-            )?;
+                launcher.is_gui,
+                &launcher_executable,
+            )?
+        } else {
+            launcher_python_script.into_bytes()
+        };
 
-            // Make the launcher executable.
-            #[cfg(unix)]
-            {
-                use std::fs::Permissions;
-
-                let path = site_packages.join(&launcher.relative_path);
-                let permissions = fs::metadata(&path)?.permissions();
-                if permissions.mode() & 0o111 != 0o111 {
-                    fs::set_permissions(path, Permissions::from_mode(permissions.mode() | 0o111))?;
-                }
-            }
-        }
+        // Joining the relative RECORD path to site-packages can follow a symlink
+        // before resolving `..`, placing the launcher outside the environment.
+        let mut target = uv_fs::tempfile_in(&layout.scheme.scripts)?;
+        target.write_all(&contents)?;
+        persist_script(target, &launcher.path)?;
+        record.push(RecordEntry::from_bytes(&launcher.record_path, &contents));
     }
     Ok(())
+}
+
+/// Make a generated script executable before exposing it at its destination.
+fn persist_script(target: NamedTempFile, destination: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut permissions = target.as_file().metadata()?.permissions();
+        permissions.set_mode(permissions.mode() | 0o111);
+        target.as_file().set_permissions(permissions)?;
+    }
+    persist_with_retry_sync(target, destination)
 }
 
 /// A parsed `WHEEL` file.
@@ -559,13 +558,7 @@ pub(crate) fn install_script(
             copy_and_hash(&mut shebang.as_bytes().chain(script), &mut target)?
         };
 
-        #[cfg(unix)]
-        {
-            let mut permissions = target.as_file().metadata()?.permissions();
-            permissions.set_mode(permissions.mode() | 0o111);
-            target.as_file().set_permissions(permissions)?;
-        }
-        persist_with_retry_sync(target, script_absolute)?;
+        persist_script(target, script_absolute)?;
         Some(size_and_encoded_hash)
     } else {
         drop(script);

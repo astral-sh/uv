@@ -277,7 +277,7 @@ impl InstallState {
 pub(crate) struct WheelLinker<'a> {
     wheel: &'a Path,
     options: LinkOptions<'a>,
-    files: FileLinker<'a>,
+    files: FileLinker,
     binaries: FxHashSet<PathBuf>,
 }
 
@@ -305,7 +305,7 @@ impl<'a> WheelLinker<'a> {
         Self {
             wheel,
             options,
-            files: FileLinker::new(options),
+            files: FileLinker::new(mode),
             binaries,
         }
     }

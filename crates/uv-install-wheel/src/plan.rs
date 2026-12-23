@@ -490,7 +490,6 @@ impl<'a> InstallPlan<'a> {
             write_script_entrypoints(
                 self.layout,
                 relocatable,
-                self.site_packages,
                 self.entry_points,
                 &mut record.entries,
             )?;
