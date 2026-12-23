@@ -494,18 +494,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
 
                         // Pre-visit all candidate packages, to allow metadata to be fetched in parallel.
                         if self.dependency_mode.is_transitive() {
-                            Self::pre_visit(
-                                state.pubgrub.partial_solution.prioritized_packages().map(
-                                    |(id, range)| (id, &state.pubgrub.package_store[id], range),
-                                ),
-                                &mut state.pre_visited,
-                                &self.urls,
-                                &self.indexes,
-                                &state.python_requirement,
-                                &preferences,
-                                &state.env,
-                                requests,
-                            )?;
+                            self.pre_visit(&mut state, &preferences, requests)?;
                         }
 
                         state.reprioritize_conflicts();
@@ -1148,25 +1137,16 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
 
     /// Visit the set of [`PubGrubPackage`] candidates prior to selection. This allows us to fetch
     /// metadata for all packages in parallel.
-    fn pre_visit<'data>(
-        packages: impl Iterator<
-            Item = (
-                Id<PubGrubPackage>,
-                &'data PubGrubPackage,
-                &'data Range<Version>,
-            ),
-        >,
-        pre_visited: &mut FxHashMap<Id<PubGrubPackage>, Range<Version>>,
-        urls: &Urls,
-        indexes: &Indexes,
-        python_requirement: &PythonRequirement,
+    fn pre_visit(
+        &self,
+        state: &mut ForkState<'_>,
         preferences: &Preferences,
-        env: &ResolverEnvironment,
         requests: &MetadataRequests,
     ) -> Result<(), ResolveError> {
         // Iterate over the potential packages, and fetch file metadata for any of them. These
         // represent our current best guesses for the versions that we _might_ select.
-        for (id, package, range) in packages {
+        for (id, range) in state.pubgrub.partial_solution.prioritized_packages() {
+            let package = &state.pubgrub.package_store[id];
             let PubGrubPackageInner::Package {
                 name,
                 kind: PackageNodeKind::Base,
@@ -1177,25 +1157,25 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             };
             // Avoid pre-visiting packages that have any URLs in any fork. At this point we can't
             // tell whether they are registry distributions or which url they use.
-            if urls.any_url(name) {
+            if self.urls.any_url(name) {
                 continue;
             }
             // Avoid visiting packages that may use an explicit index.
-            if indexes.contains_key(name) {
+            if self.indexes.contains_key(name) {
                 continue;
             }
             // Unit propagation often leaves a package's range unchanged. Although prefetching the
             // same package and range is idempotent, selecting its candidate is not free.
-            if pre_visited.get(&id) == Some(range) {
+            if state.pre_visited.get(&id) == Some(range) {
                 continue;
             }
-            pre_visited.insert(id, range.clone());
+            state.pre_visited.insert(id, range.clone());
             requests.prefetch(
                 name,
                 range,
-                python_requirement,
+                &state.python_requirement,
                 preferences.snapshot(name),
-                env,
+                &state.env,
             )?;
         }
         Ok(())
