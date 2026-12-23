@@ -388,7 +388,6 @@ fn publish_resolved_settings() -> anyhow::Result<()> {
         .write_str(indoc::indoc! {r#"
         publish-url = "https://test.pypi.org/legacy/"
         trusted-publishing = "never"
-        preview-features = ["pypi-attestations"]
         attestations = "always"
         check-url = "https://check-user:check-secret@test.pypi.org/simple/"
         keyring-provider = "subprocess"
@@ -432,9 +431,7 @@ fn publish_resolved_settings() -> anyhow::Result<()> {
         },
         show_settings: true,
         preview: Preview {
-            flags: [
-                PypiAttestations,
-            ],
+            flags: [],
         },
         python_preference: Managed,
         python_arch: None,
