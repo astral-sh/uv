@@ -1227,20 +1227,19 @@ pub async fn run(
 
     // Spawn and wait for completion
     // Standard input, output, and error streams are all inherited
-    // TODO(zanieb): Throw a nicer error message if the command is not found
-    let executable_display = command.display_executable();
     let handle = match process.spawn() {
         Ok(handle) => Ok(handle),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let executable_display = command.display_executable();
             // The command may exist on the `PATH` while the interpreter its
             // entry point refers to no longer does, which surfaces as the same
             // `NotFound` error.
             if let Some(missing) = missing_spawn_interpreter(
                 std::ffi::OsStr::new(executable_display.as_ref()),
-                std::env::split_paths(&new_path),
+                &new_path,
             ) {
                 return Err(anyhow::Error::new(MissingInterpreterError::new(
-                    executable_display.clone(),
+                    executable_display,
                     missing,
                     err,
                 )));
@@ -1249,7 +1248,7 @@ pub async fn run(
         }
         Err(err) => Err(err),
     }
-    .with_context(|| format!("Failed to spawn: {executable_display}"))?;
+    .with_context(|| format!("Failed to spawn: {}", command.display_executable()))?;
 
     run_to_completion(handle).await
 }

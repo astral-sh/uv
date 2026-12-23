@@ -64,30 +64,9 @@ impl uv_errors::Hinted for MissingInterpreterError {
 ///
 /// `paths` is the `PATH` the program would be resolved against; pass the same
 /// value that was set on the command.
-pub fn missing_spawn_interpreter(
-    program: &OsStr,
-    paths: impl IntoIterator<Item = impl AsRef<Path>>,
-) -> Option<PathBuf> {
-    let program = Path::new(program);
-
-    // A program with path separators (or an absolute path) is resolved as-is;
-    // a bare name like `jupyter` is looked up in `PATH` like the operating
-    // system would.
-    let is_bare_name = program
-        .file_name()
-        .is_some_and(|name| name == program.as_os_str());
-    let candidate = if is_bare_name {
-        paths
-            .into_iter()
-            .map(|dir| dir.as_ref().join(program))
-            .find(|candidate| candidate.is_file())?
-    } else {
-        program.to_path_buf()
-    };
-
-    if !candidate.is_file() {
-        return None;
-    }
+pub fn missing_spawn_interpreter(program: &OsStr, paths: &OsStr) -> Option<PathBuf> {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let candidate = which::which_in(program, Some(paths), cwd).ok()?;
 
     let interpreter = shebang_interpreter(&candidate)?;
     if interpreter.exists() {
@@ -113,10 +92,11 @@ fn shebang_interpreter(path: &Path) -> Option<PathBuf> {
         // resolve the name through `PATH`. An unresolvable name is itself the
         // missing interpreter.
         let name = arguments.find(|argument| !argument.starts_with('-'))?;
-        Some(find_in_path(name).unwrap_or_else(|| PathBuf::from(name)))
+        Some(which::which(name).unwrap_or_else(|_| PathBuf::from(name)))
     } else {
-        // The kernel only supports absolute interpreter paths (plus the
-        // `env` form handled above); anything else is not our case.
+        // Only direct absolute paths and `env` reach `spawn` with `ENOENT` on
+        // a missing Python interpreter (`#!/bin/sh` wrappers for relocatable
+        // environments spawn `/bin/sh` and exit from the shell instead).
         let interpreter = PathBuf::from(interpreter);
         if interpreter.is_absolute() {
             Some(interpreter)
@@ -126,20 +106,19 @@ fn shebang_interpreter(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Find `name` in the `PATH` environment variable, if it exists.
-fn find_in_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn write_script(path: &Path, contents: &str) {
         fs_err::write(path, contents).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs_err::metadata(path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs_err::set_permissions(path, perms).unwrap();
+        }
     }
 
     // The kernel only treats absolute interpreter paths (and `/usr/bin/env`)
@@ -152,7 +131,7 @@ mod tests {
         let script = temp_dir.path().join("entrypoint");
         write_script(&script, "#!/does/not/exist/python\nprint(1)\n");
         assert_eq!(
-            missing_spawn_interpreter(script.as_os_str(), [temp_dir.path()]),
+            missing_spawn_interpreter(script.as_os_str(), temp_dir.path().as_os_str()),
             Some(PathBuf::from("/does/not/exist/python"))
         );
     }
@@ -166,7 +145,7 @@ mod tests {
         let script = temp_dir.path().join("entrypoint");
         write_script(&script, &format!("#!{}\nprint(1)\n", interpreter.display()));
         assert_eq!(
-            missing_spawn_interpreter(script.as_os_str(), [temp_dir.path()]),
+            missing_spawn_interpreter(script.as_os_str(), temp_dir.path().as_os_str()),
             None
         );
     }
@@ -178,7 +157,10 @@ mod tests {
         // `env` exists but the interpreter name does not resolve anywhere.
         write_script(&script, "#!/usr/bin/env definitely-not-a-real-python\n");
         temp_env::with_var("PATH", Some(""), || {
-            assert!(missing_spawn_interpreter(script.as_os_str(), [temp_dir.path()]).is_some());
+            assert!(
+                missing_spawn_interpreter(script.as_os_str(), temp_dir.path().as_os_str())
+                    .is_some()
+            );
         });
         // With a real `PATH` on CI machines this would resolve; the important
         // part is that a missing name is detected via `PATH`, not the script.
@@ -190,7 +172,10 @@ mod tests {
         let script = temp_dir.path().join("entrypoint");
         write_script(&script, "#!/usr/bin/env -S definitely-not-a-real-python\n");
         temp_env::with_var("PATH", Some(""), || {
-            assert!(missing_spawn_interpreter(script.as_os_str(), [temp_dir.path()]).is_some());
+            assert!(
+                missing_spawn_interpreter(script.as_os_str(), temp_dir.path().as_os_str())
+                    .is_some()
+            );
         });
     }
 
@@ -200,7 +185,7 @@ mod tests {
         let script = temp_dir.path().join("entrypoint");
         write_script(&script, "print(1)\n");
         assert_eq!(
-            missing_spawn_interpreter(script.as_os_str(), [temp_dir.path()]),
+            missing_spawn_interpreter(script.as_os_str(), temp_dir.path().as_os_str()),
             None
         );
     }
@@ -211,7 +196,7 @@ mod tests {
         assert_eq!(
             missing_spawn_interpreter(
                 temp_dir.path().join("entrypoint").as_os_str(),
-                [temp_dir.path()]
+                temp_dir.path().as_os_str()
             ),
             None
         );
@@ -223,7 +208,7 @@ mod tests {
         let script = temp_dir.path().join("entrypoint");
         write_script(&script, "#!./python\n");
         assert_eq!(
-            missing_spawn_interpreter(script.as_os_str(), [temp_dir.path()]),
+            missing_spawn_interpreter(script.as_os_str(), temp_dir.path().as_os_str()),
             None
         );
     }

@@ -7912,6 +7912,7 @@ dependencies = [
  "uv-errors",
  "uv-fs",
  "uv-static",
+ "which",
  "windows",
  "windows-registry",
 ]

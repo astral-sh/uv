@@ -463,8 +463,7 @@ pub async fn run(
             // The command may exist on the `PATH` while the interpreter its
             // entry point refers to no longer does, which surfaces as the same
             // `NotFound` error.
-            if let Some(interpreter) =
-                missing_spawn_interpreter(OsStr::new(executable), std::env::split_paths(&new_path))
+            if let Some(interpreter) = missing_spawn_interpreter(OsStr::new(executable), &new_path)
             {
                 return Err(anyhow::Error::new(MissingInterpreterError::new(
                     executable,
