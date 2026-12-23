@@ -1,6 +1,10 @@
 //! Content-addressed identities for extracted wheel archives.
 
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+
+use async_zip::base::read::{WithEntry, ZipEntryReader};
+use tokio_util::compat::FuturesAsyncReadCompatExt;
 
 use super::{DirhashError, DirhashTree};
 use crate::Error;
@@ -99,6 +103,7 @@ pub struct HashedFile {
     size: u64,
     digest: blake3::Hash,
     executable: bool,
+    linked: bool,
 }
 
 impl HashedFile {
@@ -114,12 +119,18 @@ impl HashedFile {
             size,
             digest,
             executable,
+            linked: false,
         }
     }
 
     /// Return the path of the extracted file within the archive.
     pub fn path(&self) -> &Path {
         self.path.as_path()
+    }
+
+    /// Whether extraction linked this file to an existing shared object.
+    pub fn is_linked(&self) -> bool {
+        self.linked
     }
 
     /// Return whether the archive marks this file executable, or it is a Windows executable.
@@ -152,6 +163,10 @@ pub(crate) enum ExtractedEntry {
     Directory(SanitizedArchivePath),
 }
 
+/// Resolve the immutable object for a file's contents and executable status.
+/// Return `None` for private files. The object does not have to exist.
+pub type FileLookup<'a> = dyn Fn(&HashedFile) -> Option<PathBuf> + Send + Sync + 'a;
+
 /// Validate the copied size and CRC for a file entry.
 pub(super) fn validate_file_entry(
     path: &Path,
@@ -179,6 +194,99 @@ pub(super) fn validate_file_entry(
     Ok(())
 }
 
+/// A small ZIP entry whose uncompressed size and CRC have been verified.
+pub(crate) struct BufferedEntry<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> BufferedEntry<'a> {
+    /// Keep an extra byte to catch a ZIP header that understates the size.
+    fn buffer(size: u64, scratch: &'a mut Vec<u8>) -> Option<&'a mut [u8]> {
+        let size = usize::try_from(size).ok()?;
+        if size >= super::HASH_BUFFER_SIZE {
+            return None;
+        }
+        scratch.resize(super::HASH_BUFFER_SIZE, 0);
+        Some(&mut scratch[..=size])
+    }
+
+    /// Check the indexed entry before seeking. A large entry will use the
+    /// ordinary copy path and should only open its ZIP reader once.
+    pub(super) fn try_read_indexed<R: futures::AsyncBufRead + futures::AsyncSeek + Unpin>(
+        archive: &mut async_zip::base::read::seek::ZipFileReader<R>,
+        index: usize,
+        path: &SanitizedArchivePath,
+        scratch: &'a mut Vec<u8>,
+    ) -> Result<Option<Self>, Error> {
+        let size = archive.file().entries()[index].uncompressed_size();
+        let Some(buffer) = Self::buffer(size, scratch) else {
+            return Ok(None);
+        };
+        futures::executor::block_on(std::pin::pin!(async move {
+            let mut reader = archive.reader_with_entry(index).await?;
+            Self::read(&mut reader, path, buffer).await.map(Some)
+        }))
+    }
+
+    async fn read<R: futures::AsyncBufRead + Unpin>(
+        reader: &mut ZipEntryReader<'_, R, WithEntry<'_>>,
+        path: &SanitizedArchivePath,
+        buffer: &'a mut [u8],
+    ) -> Result<Self, Error> {
+        let size = reader.entry().uncompressed_size();
+        debug_assert_eq!(size, (buffer.len() - 1) as u64);
+        let read = super::read_exact_or_eof(std::pin::pin!((&mut *reader).compat()), buffer)
+            .await
+            .map_err(Error::io_or_zip)?;
+        // We stopped one byte past the declared size without measuring the full entry.
+        if read == buffer.len() {
+            return Err(Error::UncompressedSizeExceeded {
+                path: path.to_path_buf(),
+                expected: size,
+            });
+        }
+        validate_file_entry(
+            path.as_path(),
+            read as u64,
+            size,
+            reader.compute_hash(),
+            reader.entry().crc32(),
+        )?;
+        Ok(Self {
+            bytes: &buffer[..read],
+        })
+    }
+
+    pub(crate) fn size(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    /// Materialize the validated entry without ever overwriting an existing file.
+    pub(crate) fn extract(
+        self,
+        relpath: SanitizedArchivePath,
+        destination: &Path,
+        executable: bool,
+        lookup: &FileLookup<'_>,
+    ) -> Result<HashedFile, Error> {
+        let mut file = HashedFile::new(relpath, self.size(), blake3::hash(self.bytes), executable);
+        if let Some(source) = lookup(&file)
+            && fs_err::hard_link(source, destination).is_ok()
+        {
+            file.linked = true;
+        } else {
+            create_new_file(destination, &file.path)?
+                .write_all(self.bytes)
+                .map_err(Error::Io)?;
+            #[cfg(unix)]
+            if executable {
+                make_executable(destination)?;
+            }
+        }
+        Ok(file)
+    }
+}
+
 /// Set all executable bits on a private file, as pip does for wheel entries.
 /// See <https://github.com/pypa/pip/blob/3898741e29b7279e7bffe044ecfbe20f6a438b1e/src/pip/_internal/utils/unpacking.py#L88-L100>.
 #[cfg(unix)]
@@ -193,6 +301,23 @@ pub(crate) fn make_executable(path: &Path) -> Result<(), Error> {
 
     fs_err::set_permissions(path, Permissions::from_mode(permissions.mode() | 0o111))
         .map_err(Error::Io)
+}
+
+/// Distinct archive paths can refer to the same file on disk. Never overwrite it.
+pub(crate) fn create_new_file(
+    path: &Path,
+    relpath: &SanitizedArchivePath,
+) -> Result<fs_err::File, Error> {
+    fs_err::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|err| match err.kind() {
+            io::ErrorKind::AlreadyExists => Error::DuplicateOutputPath {
+                path: relpath.to_path_buf(),
+            },
+            _ => Error::Io(err),
+        })
 }
 
 /// Build the shared directory hash tree from extracted file and directory entries.

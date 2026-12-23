@@ -6,7 +6,7 @@ use either::Either;
 use tempfile::TempDir;
 use tokio::io::AsyncRead;
 
-use uv_cache::ArchiveFiles;
+use uv_cache::{ArchiveFiles, Cache};
 use uv_extract::dirhash::{DirhashTree, HashedFile, UnhashedFile, dirhash_path};
 use uv_fs::PortablePath;
 use uv_install_wheel::{ArchiveFileMetadata, validate_and_heal_record};
@@ -17,12 +17,13 @@ use crate::Error;
 pub(crate) struct HashedWheel {
     pub(crate) files: Vec<HashedFile>,
     pub(crate) tree: DirhashTree,
+    pub(crate) objects: ArchiveFiles,
 }
 
 /// A temporary directory and configuration for extracting a wheel.
 pub(crate) struct WheelExtractor {
     temp_dir: TempDir,
-    content_addressed: bool,
+    objects: Option<ArchiveFiles>,
 }
 
 /// An extracted wheel that owns its temporary directory until persistence.
@@ -39,10 +40,18 @@ enum ExtractedFiles {
 
 impl WheelExtractor {
     /// Create a temporary directory under the cache root for extracting a wheel.
-    pub(crate) fn new(root: &Path, content_addressed: bool) -> io::Result<Self> {
+    pub(crate) fn new(cache: &Cache, content_addressed: bool) -> io::Result<Self> {
+        Self::new_in(
+            cache.root(),
+            content_addressed.then(|| cache.archive_files()),
+        )
+    }
+
+    /// Create an extractor from cache paths moved into a blocking task.
+    pub(crate) fn new_in(root: &Path, objects: Option<ArchiveFiles>) -> io::Result<Self> {
         Ok(Self {
             temp_dir: tempfile::tempdir_in(root)?,
-            content_addressed,
+            objects,
         })
     }
 
@@ -56,12 +65,16 @@ impl WheelExtractor {
     where
         R: AsyncRead + Unpin,
     {
-        if self.content_addressed {
+        if let Some(objects) = self.objects {
             let (temp_dir, files, tree) =
                 uv_extract::stream::unzip_and_hash(reader, self.temp_dir).await?;
             Ok(ExtractedWheel {
                 temp_dir,
-                files: ExtractedFiles::Hashed(HashedWheel { files, tree }),
+                files: ExtractedFiles::Hashed(HashedWheel {
+                    files,
+                    tree,
+                    objects,
+                }),
             })
         } else {
             let (temp_dir, files) = uv_extract::stream::unzip(reader, self.temp_dir).await?;
@@ -77,17 +90,31 @@ impl WheelExtractor {
         self,
         reader: fs_err::File,
     ) -> Result<ExtractedWheel, uv_extract::Error> {
-        let files = if self.content_addressed {
-            let (files, tree) = uv_extract::unzip_and_hash(reader, self.temp_dir.path())?;
-            ExtractedFiles::Hashed(HashedWheel { files, tree })
+        if let Some(objects) = self.objects {
+            // Drop the temporary hardlinks before releasing the store on error.
+            let temp_dir = self.temp_dir;
+            // Skip per-file lookups when the cache has no file store yet.
+            let lookup = |file: &HashedFile| shared_file_path(&objects, file);
+            let (files, tree) = uv_extract::unzip_and_hash(
+                reader,
+                temp_dir.path(),
+                objects.root().is_dir().then_some(&lookup),
+            )?;
+            Ok(ExtractedWheel {
+                temp_dir,
+                files: ExtractedFiles::Hashed(HashedWheel {
+                    files,
+                    tree,
+                    objects,
+                }),
+            })
         } else {
             let files = uv_extract::unzip(reader, self.temp_dir.path())?;
-            ExtractedFiles::Unhashed(files)
-        };
-        Ok(ExtractedWheel {
-            temp_dir: self.temp_dir,
-            files,
-        })
+            Ok(ExtractedWheel {
+                temp_dir: self.temp_dir,
+                files: ExtractedFiles::Unhashed(files),
+            })
+        }
     }
 }
 

@@ -18,7 +18,7 @@ use tokio::sync::Semaphore;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tracing::{Instrument, debug, info_span, instrument, warn};
 
-use uv_cache::{ArchiveId, Cache, CacheBucket, CacheEntry, WheelCache};
+use uv_cache::{ArchiveFiles, ArchiveId, CacheBucket, CacheEntry, WheelCache};
 use uv_cache_info::{CacheInfo, Timestamp};
 use uv_client::{
     BoundedDownload, CacheControl, CachedClientError, Connectivity, DataWithCachePolicy,
@@ -900,11 +900,9 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
                 let mut hashers = algorithms.into_iter().map(Hasher::from).collect::<Vec<_>>();
 
                 // Download and unzip the wheel to a temporary directory.
-                let extractor = WheelExtractor::new(
-                    self.build_context.cache().root(),
-                    self.content_addressed_cache,
-                )
-                .map_err(Error::CacheWrite)?;
+                let extractor =
+                    WheelExtractor::new(self.build_context.cache(), self.content_addressed_cache)
+                        .map_err(Error::CacheWrite)?;
 
                 let reader = BoundedDownload::new(reader, download_limit);
                 let mut hasher = HashReader::new(reader.compat(), &mut hashers);
@@ -1397,11 +1395,9 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         Self::validate_size(dist, expected_size, bytes_retrieved)?;
 
         // Unzip the wheel to a temporary directory.
-        let extractor = WheelExtractor::new(
-            self.build_context.cache().root(),
-            self.content_addressed_cache,
-        )
-        .map_err(Error::CacheWrite)?;
+        let extractor =
+            WheelExtractor::new(self.build_context.cache(), self.content_addressed_cache)
+                .map_err(Error::CacheWrite)?;
         let mut file = writer.into_inner();
         file.seek(io::SeekFrom::Start(0))
             .await
@@ -1513,11 +1509,9 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             let file = fs_err::tokio::File::open(path)
                 .await
                 .map_err(Error::CacheRead)?;
-            let extractor = WheelExtractor::new(
-                self.build_context.cache().root(),
-                self.content_addressed_cache,
-            )
-            .map_err(Error::CacheWrite)?;
+            let extractor =
+                WheelExtractor::new(self.build_context.cache(), self.content_addressed_cache)
+                    .map_err(Error::CacheWrite)?;
 
             let verifier = hash_policy.for_download(index_hashes);
             let algorithms = verifier.algorithms_with(output_hash);
@@ -1576,20 +1570,16 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         target: &Path,
         dist: DistRef<'_>,
     ) -> Result<ArchiveId, Error> {
-        let content_addressed_cache = self.content_addressed_cache;
-
-        let mut extracted = tokio::task::spawn_blocking({
-            let path = path.to_owned();
-            let root = self.build_context.cache().root().to_path_buf();
-            move || -> Result<_, Error> {
-                // Unzip the wheel into a temporary directory.
-                let extractor = WheelExtractor::new(&root, content_addressed_cache)
-                    .map_err(Error::CacheWrite)?;
-                let reader = fs_err::File::open(&path).map_err(Error::CacheWrite)?;
-                extractor
-                    .extract_seekable(reader)
-                    .map_err(|err| Error::Extract(path.to_string_lossy().into_owned(), err))
-            }
+        let cache = self.build_context.cache();
+        let root = cache.root().to_owned();
+        let objects = self.content_addressed_cache.then(|| cache.archive_files());
+        let path = path.to_owned();
+        let mut extracted = tokio::task::spawn_blocking(move || {
+            let extractor = WheelExtractor::new_in(&root, objects).map_err(Error::CacheWrite)?;
+            let reader = fs_err::File::open(&path).map_err(Error::CacheWrite)?;
+            extractor
+                .extract_seekable(reader)
+                .map_err(|err| Error::Extract(path.to_string_lossy().into_owned(), err))
         })
         .await??;
 
@@ -1637,7 +1627,12 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
     ) -> Result<ArchiveId, Error> {
         let (temp_dir, hashed_wheel) = extracted.into_parts();
         let cache = self.build_context.cache();
-        let Some(HashedWheel { files, tree }) = hashed_wheel else {
+        let Some(HashedWheel {
+            files,
+            tree,
+            objects,
+        }) = hashed_wheel
+        else {
             return cache
                 .persist(temp_dir.path(), target)
                 .await
@@ -1660,13 +1655,20 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         let temp_dir = if can_reuse(&cache.archive(&id)) {
             temp_dir
         } else {
-            let file_cache = cache.clone();
-            tokio::task::spawn_blocking(move || {
-                persist_archive_files(&file_cache, temp_dir.path(), &files)
-                    .map_err(Error::CacheWrite)?;
-                Ok::<_, Error>(temp_dir)
+            // If the caller cancels, discard the temporary directory before
+            // releasing the store, including when the worker has already finished.
+            let pending = (temp_dir, objects);
+            // Publication creates shard directories. Retain a temporary cache
+            // only while writing, so we never recreate its root after cleanup.
+            let temporary_cache = cache.is_temporary().then(|| cache.clone());
+            let (temp_dir, _) = tokio::task::spawn_blocking(move || {
+                let _temporary_cache = temporary_cache;
+                let (dir, objects) = &pending;
+                persist_archive_files(objects, dir.path(), &files).map_err(Error::CacheWrite)?;
+                Ok::<_, Error>(pending)
             })
-            .await??
+            .await??;
+            temp_dir
         };
 
         cache
@@ -1744,13 +1746,17 @@ fn wheel_index_hashes(dist: &BuiltDist) -> &[HashDigest] {
 }
 
 /// Share wheel payloads while keeping the unpublished archive complete.
-fn persist_archive_files(cache: &Cache, archive: &Path, files: &[HashedFile]) -> io::Result<()> {
+fn persist_archive_files(
+    objects: &ArchiveFiles,
+    archive: &Path,
+    files: &[HashedFile],
+) -> io::Result<()> {
     initialize_rayon_once();
-    let objects = cache.archive_files();
     let targets = files
         .par_iter()
+        .filter(|file| !file.is_linked())
         .filter_map(|file| {
-            let target = shared_file_path(&objects, file)?;
+            let target = shared_file_path(objects, file)?;
             Some((archive.join(file.path()), target))
         })
         .collect::<Vec<_>>();
