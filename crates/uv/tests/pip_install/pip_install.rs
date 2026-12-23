@@ -17864,7 +17864,7 @@ fn wheel_data_uninstall_after_launcher_failure() -> Result<()> {
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
     error: Failed to install: foo-0.1.0-py3-none-any.whl (foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl))
-      cause: failed to rename file from [SITE_PACKAGES]/../../../bin/[TMP] to [SITE_PACKAGES]/../../../bin/foo: Is a directory (os error 21)
+      cause: failed to rename file from [VENV]/bin/[TMP] to [VENV]/bin/foo: Is a directory (os error 21)
     ");
 
     let site_packages = context.site_packages();
