@@ -51,6 +51,18 @@ impl SanitizedArchivePath {
         Ok(Some(Self(path)))
     }
 
+    /// A resource fork can change an earlier entry even on a volume that
+    /// doesn't allocate aliases for long names.
+    pub(crate) fn requires_ordered_writes(&self) -> bool {
+        cfg!(target_os = "macos")
+            && (self.0.as_os_str().as_encoded_bytes().contains(&b':')
+                || (self.0.to_string_lossy().contains("..")
+                    && self
+                        .0
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case("..namedfork"))))
+    }
+
     /// Return the normalized path.
     pub(crate) fn as_path(&self) -> &Path {
         &self.0

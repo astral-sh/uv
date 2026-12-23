@@ -10,7 +10,7 @@ use async_zip::StoredZipEntry;
 use async_zip::base::read::seek::ZipFileReader;
 use async_zip::error::ZipError;
 use futures::executor::block_on;
-use futures::io::{AllowStdIo, AsyncReadExt, AsyncWriteExt};
+use futures::io::AllowStdIo;
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use tokio_util::compat::{FuturesAsyncReadCompatExt, FuturesAsyncWriteCompatExt};
@@ -19,7 +19,7 @@ use uv_threads::initialize_rayon_once;
 
 use super::{
     DirhashTree, ExtractedEntry, HashedFile, UnhashedFile, UnzipOutput, blake3_copy_with_buffer,
-    directory_tree_from_extracted,
+    copy_with_buffer, directory_tree_from_extracted,
 };
 use crate::archive_path::SanitizedArchivePath;
 
@@ -169,19 +169,19 @@ fn extract_entry(
         return Ok(None);
     };
 
-    let path = target.join(enclosed_name.as_path());
     if entry.dir()? {
-        create_directory_once(directories, &path)?;
+        create_directory_once(directories, target, enclosed_name.as_path())?;
         if job.hash_contents && !job.skip_validation {
             validate_directory_entry(&entry, enclosed_name.as_path())?;
         }
         return Ok(Some(ExtractedEntry::Directory(enclosed_name)));
     }
 
-    if let Some(parent) = path.parent() {
-        create_directory_once(directories, parent)?;
+    if let Some(parent) = enclosed_name.as_path().parent() {
+        create_directory_once(directories, target, parent)?;
     }
 
+    let path = target.join(enclosed_name.as_path());
     extract_file_entry(job, &entry, file_number, enclosed_name, &path).map(Some)
 }
 
@@ -199,11 +199,12 @@ fn entry_file_name(entry: &StoredZipEntry, file_number: usize) -> Result<&str, E
 /// Create a directory once across parallel extraction workers.
 fn create_directory_once(
     directories: &Mutex<FxHashSet<PathBuf>>,
+    target: &Path,
     path: &Path,
 ) -> Result<(), Error> {
     let mut directories = directories.lock().map_err(|_| directory_lock_error())?;
     if directories.insert(path.to_path_buf()) {
-        fs_err::create_dir_all(path).map_err(Error::Io)?;
+        fs_err::create_dir_all(target.join(path)).map_err(|err| Error::write_entry(path, err))?;
     }
 
     Ok(())
@@ -246,18 +247,27 @@ fn extract_file_entry(
     } else {
         fs_err::File::create(path)
     }
-    .map_err(Error::Io)?;
+    .map_err(|err| Error::write_entry(enclosed_name.as_path(), err))?;
     let size = entry.uncompressed_size();
     let writer = buffered_file_writer(outfile, size);
 
     // Keep the hashing state out of ordinary extraction, and pin both futures here to avoid
     // moving their large state into `block_on`.
     let (copied, computed_crc32, digest) = if job.hash_contents {
-        let (copied, computed_crc32, digest) =
-            block_on(pin!(copy_and_hash_entry(job, file_number, writer)))?;
+        let (copied, computed_crc32, digest) = block_on(pin!(copy_and_hash_entry(
+            job,
+            file_number,
+            writer,
+            enclosed_name.as_path()
+        )))?;
         (copied, computed_crc32, Some(digest))
     } else {
-        let (copied, computed_crc32) = block_on(pin!(copy_entry(job, file_number, writer)))?;
+        let (copied, computed_crc32) = block_on(pin!(copy_entry(
+            job,
+            file_number,
+            writer,
+            enclosed_name.as_path()
+        )))?;
         (copied, computed_crc32, None)
     };
     if !job.skip_validation {
@@ -274,7 +284,8 @@ fn extract_file_entry(
         .is_some_and(|mode| mode & 0o111 != 0);
     #[cfg(unix)]
     if executable {
-        super::make_executable(path)?;
+        super::make_executable(path)
+            .map_err(|err| Error::write_entry(enclosed_name.as_path(), err))?;
     }
 
     Ok(if let Some(digest) = digest {
@@ -307,22 +318,18 @@ async fn copy_entry(
     job: &mut ExtractionJob,
     file_number: usize,
     writer: std::io::BufWriter<fs_err::File>,
+    name: &Path,
 ) -> Result<(u64, u32), Error> {
     let mut file = job.archive.reader_with_entry(file_number).await?;
     let mut writer = AllowStdIo::new(writer);
 
-    let mut copied = 0;
-    let buffer = &mut job.buffer;
-    buffer.resize(128 * 1024, 0);
-    loop {
-        let read = file.read(buffer).await.map_err(Error::io_or_zip)?;
-        if read == 0 {
-            break;
-        }
-        writer.write_all(&buffer[..read]).await.map_err(Error::Io)?;
-        copied += read as u64;
-    }
-    writer.flush().await.map_err(Error::Io)?;
+    let copied = copy_with_buffer(
+        (&mut file).compat(),
+        (&mut writer).compat_write(),
+        &mut job.buffer,
+    )
+    .await
+    .map_err(|err| err.into_extract_error(name))?;
     Ok((copied, file.compute_hash()))
 }
 
@@ -331,6 +338,7 @@ async fn copy_and_hash_entry(
     job: &mut ExtractionJob,
     file_number: usize,
     writer: std::io::BufWriter<fs_err::File>,
+    name: &Path,
 ) -> Result<(u64, u32, blake3::Hash), Error> {
     let mut file = job.archive.reader_with_entry(file_number).await?;
     let mut writer = AllowStdIo::new(writer);
@@ -340,6 +348,6 @@ async fn copy_and_hash_entry(
         &mut job.buffer,
     )
     .await
-    .map_err(Error::io_or_zip)?;
+    .map_err(|err| err.into_extract_error(name))?;
     Ok((copied, file.compute_hash(), digest))
 }

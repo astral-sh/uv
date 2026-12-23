@@ -6612,6 +6612,7 @@ dependencies = [
  "fs-err",
  "futures",
  "md-5",
+ "nix 0.31.3",
  "rayon",
  "regex",
  "reqwest",

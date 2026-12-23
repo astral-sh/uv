@@ -8,6 +8,12 @@ use crate::validate_archive_member_name;
 pub enum Error {
     #[error("I/O operation failed during extraction")]
     Io(#[source] std::io::Error),
+    #[error("Failed to write ZIP entry {}", path.display())]
+    WriteEntry {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("Invalid zip file structure")]
     AsyncZip(#[source] async_zip::error::ZipError),
     #[error("Invalid tar file")]
@@ -40,6 +46,8 @@ pub enum Error {
         computed: u64,
         expected: u64,
     },
+    #[error("ZIP entry exceeds its declared uncompressed size of {expected} bytes: {}", path.display())]
+    UncompressedSizeExceeded { path: PathBuf, expected: u64 },
     #[error("Bad compressed size (got {computed:08x}, expected {expected:08x}) for file: {}", path.display())]
     BadCompressedSize {
         path: PathBuf,
@@ -133,6 +141,23 @@ impl From<async_zip::error::ZipError> for Error {
 }
 
 impl Error {
+    pub(crate) fn write_entry(path: &std::path::Path, source: std::io::Error) -> Self {
+        Self::WriteEntry {
+            path: path.to_owned(),
+            source,
+        }
+    }
+
+    /// A local write failure takes precedence over a concurrent download failure.
+    pub fn is_output_error(&self) -> bool {
+        matches!(
+            self,
+            Self::WriteEntry { .. }
+                | Self::DuplicateOutputPath { .. }
+                | Self::DirectoryHash(crate::dirhash::DirhashError::FileDirectoryConflict { .. })
+        )
+    }
+
     /// When reading from a ZIP archive, the error can either be an I/O error from the underlying
     /// operating system, or an error with the archive. Both get wrapped into an I/O error through
     /// e.g., `io::copy`. This method extracts ZIP errors to distinguish them from invalid archives.
@@ -172,6 +197,12 @@ impl Error {
 /// A truncated ZIP can produce an upstream read error even when the entire
 /// response arrived. Check the underlying cause before attributing it to the transfer.
 pub fn is_transport_error(error: &(dyn std::error::Error + 'static)) -> bool {
+    if error
+        .downcast_ref::<Error>()
+        .is_some_and(Error::is_output_error)
+    {
+        return false;
+    }
     if error.is::<reqwest::Error>() {
         return true;
     }

@@ -242,6 +242,15 @@ fn retryable_on_request_failure_inner(
     // Walk the source chain to find it.
     let mut current_source = Some(err);
     while let Some(source) = current_source {
+        // A filesystem timeout while writing a ZIP entry can look like a
+        // download timeout. Replaying the request won't fix the local error.
+        if source
+            .downcast_ref::<uv_extract::Error>()
+            .is_some_and(uv_extract::Error::is_output_error)
+        {
+            return None;
+        }
+
         // Handle different kinds of reqwest error nesting not accessible by downcast.
         let reqwest_err = if let Some(reqwest_err) = source.downcast_ref::<reqwest::Error>() {
             Some(reqwest_err)
@@ -446,6 +455,17 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use crate::retryable_on_request_failure;
+
+    #[test]
+    fn wheel_write_timeout_is_not_retryable() {
+        let error = uv_extract::Error::WriteEntry {
+            path: "demo/file".into(),
+            source: io::ErrorKind::TimedOut.into(),
+        };
+        assert!(retryable_on_request_failure(&error).is_none());
+        assert!(!uv_extract::is_transport_error(&error));
+        assert!(!error.is_http_streaming_failed());
+    }
 
     #[tokio::test]
     async fn unclassified_request_errors_respect_method() -> Result<()> {
