@@ -914,7 +914,13 @@ impl CacheCleanup {
         }
 
         summary += self.prune_archive_metadata()?;
-        summary += self.prune_archive_files()?;
+        summary += if ci {
+            // The wheels we keep in CI live in the source distribution cache. Removing
+            // the shared files leaves the hardlinks in installed environments intact.
+            self.remove_path(self.bucket(CacheBucket::Files))
+        } else {
+            self.prune_archive_files()
+        }?;
 
         Ok(summary)
     }

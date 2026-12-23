@@ -98,6 +98,7 @@ pub fn install_wheel<Cache: serde::Serialize, Build: serde::Serialize>(
         dist_info_path.join("entry_points.txt"),
         layout.python_version.1,
     )?;
+    let entry_points = entry_points.validate(layout, site_packages)?;
 
     let mut record = InstalledRecord::new(
         site_packages.join(dist_info_name.as_path()),

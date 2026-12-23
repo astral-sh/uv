@@ -4,19 +4,28 @@ name: "Pull request labels"
 on:
   workflow_dispatch:
     inputs:
-      pull_request:
+      pull-request:
         description: "A pull request number"
-        required: true
+        required: false
+        type: number
+      head-sha:
+        description: "The pull request head SHA at dispatch time"
+        required: false
+        type: string
+      # Remove these aliases once all dispatchers send kebab-case inputs.
+      pull_request:
+        description: "Legacy alias for pull-request"
+        required: false
         type: number
       head_sha:
-        description: "The pull request head SHA at dispatch time"
+        description: "Legacy alias for head-sha"
         required: false
         type: string
 
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ inputs.pull_request }}
+  group: ${{ github.workflow }}-${{ inputs.pull-request || inputs.pull_request }}
   cancel-in-progress: true
 
 env:
@@ -24,7 +33,11 @@ env:
 
 jobs:
   labels:
-    if: github.repository == 'astral-sh/uv' || github.repository == 'astral-sh/uv-dev'
+    if: >-
+      (github.repository == 'astral-sh/uv' || github.repository == 'astral-sh/uv-dev') &&
+      (inputs.pull-request || inputs.pull_request) &&
+      !(inputs.pull-request && inputs.pull_request) &&
+      !(inputs.head-sha && inputs.head_sha)
     permissions:
       contents: read
       id-token: write # Authenticate Codex to OpenAI via OIDC.
@@ -35,8 +48,8 @@ jobs:
       OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
       OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
     with:
-      head_sha: ${{ inputs.head_sha }}
-      pull_request: ${{ fromJSON(inputs.pull_request) }}
+      head-sha: ${{ inputs.head-sha || inputs.head_sha }}
+      pull-request: ${{ fromJSON(inputs.pull-request || inputs.pull_request) }}
 
   report:
     needs: labels
@@ -123,4 +136,4 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           LABELS: ${{ needs.validate.outputs.labels }}
-          PULL_REQUEST_NUMBER: ${{ inputs.pull_request }}
+          PULL_REQUEST_NUMBER: ${{ inputs.pull-request || inputs.pull_request }}

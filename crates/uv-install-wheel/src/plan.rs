@@ -16,9 +16,9 @@ use uv_normalize::PackageName;
 
 use crate::linker::{InstallState, WheelLinker};
 use crate::record::{InstalledRecord, RecordEntry};
-use crate::script::EntryPoints;
 use crate::wheel::{
-    DistInfoName, install_script, validate_data_script_destination, write_script_entrypoints,
+    DistInfoName, ValidatedScript, install_script, validate_data_script_destination,
+    write_script_entrypoints,
 };
 use crate::{Error, FormatError, Layout};
 
@@ -30,7 +30,7 @@ pub(crate) struct InstallPlan<'a> {
     site_packages: &'a Path,
     root: WheelRoot<'a>,
     data_dir: Option<PathBuf>,
-    entry_points: &'a EntryPoints,
+    entry_points: &'a [ValidatedScript<'a>],
     library_roots: Vec<PathBuf>,
     libraries: Vec<Step>,
     hooks: Vec<Step>,
@@ -68,7 +68,7 @@ impl<'a> InstallPlan<'a> {
         site_packages: &'a Path,
         dist_info: &'a DistInfoName,
         name: &PackageName,
-        entry_points: &'a EntryPoints,
+        entry_points: &'a [ValidatedScript<'a>],
         record: &mut InstalledRecord,
     ) -> Result<Self, Error> {
         let mut plan = Self {
@@ -342,7 +342,7 @@ impl<'a> InstallPlan<'a> {
             if self
                 .entry_points
                 .iter()
-                .any(|(script, _)| script.name == script_name)
+                .any(|script| script.name() == script_name)
             {
                 continue;
             }

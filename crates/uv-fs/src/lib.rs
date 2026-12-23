@@ -730,31 +730,52 @@ pub async fn rename_with_retry(
     }
 }
 
-// TODO(zanieb): Look into reusing this code?
-/// Wrap an arbitrary operation on two files, e.g., copying, with retries on transient operating
-/// system errors.
-#[cfg_attr(not(windows), allow(unused_variables))]
-pub fn with_retry_sync(
+/// Retry a file operation if a temporary Windows lock denies access.
+pub fn with_retry_sync<T>(
     from: impl AsRef<Path>,
     to: impl AsRef<Path>,
     operation_name: &str,
-    operation: impl Fn() -> Result<(), std::io::Error>,
-) -> Result<(), std::io::Error> {
+    operation: impl Fn() -> io::Result<T>,
+) -> io::Result<T> {
+    let from = from.as_ref();
+    let to = to.as_ref();
+    let result = retry_file_operation(from, to, operation_name, operation, |err| Some(err));
+    #[cfg(windows)]
+    let result = result.map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!(
+                "Failed {} `{}` to `{}`: {}",
+                operation_name,
+                from.display(),
+                to.display(),
+                err
+            ),
+        )
+    });
+    result
+}
+
+/// File links wrap I/O errors with the failed operation. Inspect the underlying
+/// error for retries and return the original error to the caller.
+fn retry_file_operation<T, E: std::fmt::Display>(
+    from: &Path,
+    to: &Path,
+    operation_name: &str,
+    operation: impl Fn() -> Result<T, E>,
+    io_error: impl Fn(&E) -> Option<&io::Error>,
+) -> Result<T, E> {
     #[cfg(windows)]
     {
         use backon::BlockingRetryable;
-        // On Windows, antivirus software can lock files temporarily, making them inaccessible.
-        // This is most common for DLLs, and the common suggestion is to retry the operation with
-        // some backoff.
-        //
-        // See: <https://github.com/astral-sh/uv/issues/1491> & <https://github.com/astral-sh/uv/issues/9531>
-        let from = from.as_ref();
-        let to = to.as_ref();
-
+        // Antivirus software can temporarily lock executables and DLLs.
+        // See https://github.com/astral-sh/uv/issues/1491 and #9531.
         operation
             .retry(backoff_file_move())
             .sleep(std::thread::sleep)
-            .when(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+            .when(|err| {
+                io_error(err).is_some_and(|err| err.kind() == io::ErrorKind::PermissionDenied)
+            })
             .notify(|err, _dur| {
                 warn!(
                     "Retrying {} from `{}` to `{}` due to transient error: {}",
@@ -765,21 +786,10 @@ pub fn with_retry_sync(
                 );
             })
             .call()
-            .map_err(|err| {
-                std::io::Error::new(
-                    err.kind(),
-                    format!(
-                        "Failed {} `{}` to `{}`: {}",
-                        operation_name,
-                        from.display(),
-                        to.display(),
-                        err
-                    ),
-                )
-            })
     }
     #[cfg(not(windows))]
     {
+        let _ = (from, to, operation_name, io_error);
         operation()
     }
 }

@@ -100,21 +100,14 @@ impl<'a> FileLinker<'a> {
 
     /// Link one file and return the active link mode. The parent must already exist.
     pub fn link(&mut self, src: &Path, dst: &Path) -> Result<LinkMode, LinkError> {
-        let link = || link_file(src, dst, self.state, &self.options);
-        // Antivirus software can temporarily lock a bundled executable on Windows.
-        #[cfg(windows)]
-        let state = {
-            use backon::BlockingRetryable;
-
-            link.retry(crate::backoff_file_move())
-                .sleep(std::thread::sleep)
-                .when(|err| matches!(err, LinkError::Io(err) if err.kind() == io::ErrorKind::PermissionDenied))
-                .call()?
-        };
-        #[cfg(not(windows))]
-        let state = link()?;
-        self.state = state;
-        Ok(state.mode)
+        self.state = crate::retry_file_operation(
+            src,
+            dst,
+            "linking",
+            || link_file(src, dst, self.state, &self.options),
+            LinkError::as_io_error,
+        )?;
+        Ok(self.state.mode)
     }
 }
 
@@ -388,6 +381,20 @@ pub enum LinkError {
     },
     #[error(transparent)]
     Io(#[from] io::Error),
+}
+
+impl LinkError {
+    fn as_io_error(&self) -> Option<&io::Error> {
+        match self {
+            Self::Io(err)
+            | Self::Copy { err, .. }
+            | Self::CreateDir { err, .. }
+            | Self::Reflink { err, .. }
+            | Self::Symlink { err, .. } => Some(err),
+            Self::WalkDir { err, .. } => err.io_error(),
+            Self::SourceNotDirectory { .. } => None,
+        }
+    }
 }
 
 /// Clone a directory tree using copy-on-write.
@@ -1073,7 +1080,10 @@ fn try_hardlink_file(src: &Path, dst: &Path) -> io::Result<()> {
             // Linking a copy before renaming avoids the unlikely race where another process could
             // exhaust the fresh inode's links between the rename and our link.
             fs_err::hard_link(temp.path(), dst)?;
-            fs_err::rename(temp.path(), src)?;
+            // The destination already links to the copy, even if Windows denies the rename.
+            if let Err(err) = fs_err::rename(temp.path(), src) {
+                debug!("Failed to replace the source after reaching the hardlink limit: {err}");
+            }
             Ok(())
         }
         Err(err) => Err(err),
@@ -1199,6 +1209,52 @@ mod tests {
                 LinkAction::Default
             }
         }
+    }
+
+    #[test]
+    fn link_individual_files() -> Result<(), LinkError> {
+        let root = test_tempdir();
+        let source = root.path().join("source");
+        let target = root.path().join("target");
+        fs_err::write(&source, "first")?;
+        let options =
+            LinkOptions::new(LinkMode::Copy).with_on_existing_directory(OnExistingDirectory::Merge);
+        let mut linker = FileLinker::new(options);
+        assert_eq!(linker.link(&source, &target)?, LinkMode::Copy);
+        assert_eq!(fs_err::read_to_string(&target)?, "first");
+        fs_err::write(&source, "second")?;
+        linker.link(&source, &target)?;
+        assert_eq!(fs_err::read_to_string(&target)?, "second");
+        Ok(())
+    }
+
+    /// A copy can hit the same temporary lock as a hardlink, but carries
+    /// the destination in a different error variant.
+    #[cfg(windows)]
+    #[test]
+    fn retry_locked_file_copy() -> Result<(), LinkError> {
+        use std::cell::Cell;
+
+        let locked = Cell::new(true);
+        let target = Path::new("target");
+        let mode = crate::retry_file_operation(
+            Path::new("source"),
+            target,
+            "linking",
+            || {
+                if locked.replace(false) {
+                    Err(LinkError::Copy {
+                        to: target.to_path_buf(),
+                        err: io::ErrorKind::PermissionDenied.into(),
+                    })
+                } else {
+                    Ok(LinkMode::Copy)
+                }
+            },
+            LinkError::as_io_error,
+        )?;
+        assert_eq!(mode, LinkMode::Copy);
+        Ok(())
     }
 
     #[test]
