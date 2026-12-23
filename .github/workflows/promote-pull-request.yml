@@ -5,54 +5,39 @@ on:
     inputs:
       pull-request:
         description: "The source pull request number"
-        required: false
+        required: true
         type: string
       head-sha:
         description: "The source pull request head SHA approved for promotion"
-        required: false
+        required: true
         type: string
       promotion-label:
-        description: "Approval label, either bot:promote (default) or bot:automerge"
+        description: "The label approving promotion"
         required: false
-        type: string
-      # Remove these aliases once all dispatchers send kebab-case inputs.
-      pull_request:
-        description: "Legacy alias for pull-request"
-        required: false
-        type: string
-      head_sha:
-        description: "Legacy alias for head-sha"
-        required: false
-        type: string
-      promotion_label:
-        description: "Legacy alias for promotion-label"
-        required: false
-        type: string
+        default: "bot:promote"
+        type: choice
+        options:
+          - "bot:promote"
+          - "bot:automerge"
 
 permissions: {}
 
 env:
   UV_REPOSITORY_ID: "699532645"
   AUTOMATIONS_BOT_ID: "305554984"
-  PULL_REQUEST_NUMBER: ${{ inputs.pull-request || inputs.pull_request }}
-  EXPECTED_HEAD_SHA: ${{ inputs.head-sha || inputs.head_sha }}
-  PROMOTION_LABEL: ${{ inputs.promotion-label || inputs.promotion_label || 'bot:promote' }}
+  PULL_REQUEST_NUMBER: ${{ inputs.pull-request }}
+  EXPECTED_HEAD_SHA: ${{ inputs.head-sha }}
+  PROMOTION_LABEL: ${{ inputs.promotion-label || 'bot:promote' }}
   UV_LOCKED: 1
 
 concurrency:
-  group: promote-pull-request-${{ inputs.pull-request || inputs.pull_request }}
+  group: promote-pull-request-${{ inputs.pull-request }}
   cancel-in-progress: false
 
 jobs:
   prepare:
-    name: "Prepare promotion of pull request #${{ inputs.pull-request || inputs.pull_request }}"
-    if: >-
-      (github.repository == 'astral-sh/uv-dev' || github.repository == 'astral-sh/uv-security') &&
-      (inputs.pull-request || inputs.pull_request) &&
-      !(inputs.pull-request && inputs.pull_request) &&
-      (inputs.head-sha || inputs.head_sha) &&
-      !(inputs.head-sha && inputs.head_sha) &&
-      !(inputs.promotion-label && inputs.promotion_label)
+    name: "Prepare promotion of pull request #${{ inputs.pull-request }}"
+    if: github.repository == 'astral-sh/uv-dev' || github.repository == 'astral-sh/uv-security'
     runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-2' || 'ubuntu-slim' }}
     environment:
       name: automations
@@ -403,16 +388,16 @@ jobs:
       contents: read
     uses: $/.github/workflows/update-pull-request-parent.yml
     with:
-      number: ${{ inputs.pull-request || inputs.pull_request }}
+      number: ${{ inputs.pull-request }}
       base-ref: ${{ needs.prepare.outputs.base_ref }}
       base-sha: ${{ needs.prepare.outputs.base_sha }}
       base-previous-sha: ${{ needs.prepare.outputs.base_previous_sha }}
       parent-merge-sha: ${{ needs.prepare.outputs.parent_merge_sha }}
       head-ref: ${{ needs.prepare.outputs.head_ref }}
-      head-sha: ${{ inputs.head-sha || inputs.head_sha }}
+      head-sha: ${{ inputs.head-sha }}
 
   promote:
-    name: "Promote pull request #${{ inputs.pull-request || inputs.pull_request }}"
+    name: "Promote pull request #${{ inputs.pull-request }}"
     needs: [prepare, update-pull-request-parent]
     if: always() && needs.prepare.result == 'success' && (needs.prepare.outputs.action == 'promote' || needs.update-pull-request-parent.outputs.outcome == 'clean')
     runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-2' || 'ubuntu-slim' }}
@@ -773,7 +758,7 @@ jobs:
           echo "Promoted $GITHUB_REPOSITORY#$PULL_REQUEST_NUMBER to [#$UPSTREAM_NUMBER]($upstream_url)." >> "$GITHUB_STEP_SUMMARY"
 
   recover:
-    name: "Recover rejected promotion #${{ inputs.pull-request || inputs.pull_request }}"
+    name: "Recover rejected promotion #${{ inputs.pull-request }}"
     needs: [prepare, update-pull-request-parent, promote]
     if: always() && needs.prepare.outputs.approval_id != '' && (needs.prepare.outputs.rejection_reason != '' || needs.prepare.outputs.changed_head != '' || needs.promote.outputs.rejection_reason != '' || needs.promote.outputs.changed_head != '' || needs.update-pull-request-parent.outputs.rejection_reason != '' || needs.update-pull-request-parent.outputs.outcome == 'conflicts' || needs.update-pull-request-parent.outputs.outcome == 'empty')
     runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-2' || 'ubuntu-slim' }}
