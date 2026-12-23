@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 
 use crate::{Error, validate_archive_member_name};
@@ -56,6 +57,17 @@ impl SanitizedArchivePath {
         &self.0
     }
 
+    /// Format the normalized path with forward slashes for directory and executable hashes.
+    pub(crate) fn to_slash_lossy(&self) -> Cow<'_, str> {
+        // Repeated separators and dot components are already resolved.
+        let path = self.0.to_string_lossy();
+        if cfg!(windows) && path.contains('\\') {
+            Cow::Owned(path.replace('\\', "/"))
+        } else {
+            path
+        }
+    }
+
     /// Return the normalized path as a [`PathBuf`].
     pub(crate) fn to_path_buf(&self) -> PathBuf {
         self.0.clone()
@@ -76,6 +88,17 @@ mod tests {
     use crate::Error;
 
     use super::SanitizedArchivePath;
+
+    #[test]
+    fn archive_member_path_borrows_normalized_name() -> Result<(), Error> {
+        let path =
+            SanitizedArchivePath::from_archive_member("package/data.txt")?.expect("valid path");
+        std::assert_matches!(
+            path.to_slash_lossy(),
+            std::borrow::Cow::Borrowed("package/data.txt")
+        );
+        Ok(())
+    }
 
     #[test_case("module.py", "module.py"; "file")]
     #[test_case("package/module.py", "package/module.py"; "nested_file")]
