@@ -270,7 +270,7 @@ impl MetadataRequests {
         name: &PackageName,
         range: &Range<Version>,
         python_requirement: &PythonRequirement,
-        preferences: Option<Arc<PackagePreferences>>,
+        preferences: Option<PackagePreferences>,
         env: &ResolverEnvironment,
     ) -> Result<(), ResolveError> {
         self.sender.blocking_send(Request::Prefetch(

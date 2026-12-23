@@ -1174,7 +1174,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                 name,
                 range,
                 &state.python_requirement,
-                preferences.snapshot(name),
+                preferences.get(name).cloned(),
                 &state.env,
             )?;
         }
@@ -2624,7 +2624,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     &package_name,
                     &range,
                     version_map,
-                    preferences.as_deref(),
+                    preferences.as_ref(),
                     &self.installed_packages,
                     &self.exclusions,
                     None,
@@ -3757,7 +3757,7 @@ pub(crate) enum Request {
         PackageName,
         Range<Version>,
         PythonRequirement,
-        Option<Arc<PackagePreferences>>,
+        Option<PackagePreferences>,
         ResolverEnvironment,
     ),
 }

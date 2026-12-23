@@ -190,12 +190,15 @@ struct Entry {
 /// Each package's pins are stored in descending version order. For equal versions, we keep
 /// the lockfile's pins ahead of any pins added later by sibling forks.
 #[derive(Debug, Clone, Default)]
-pub struct Preferences(FxHashMap<PackageName, Arc<PackagePreferences>>);
+pub struct Preferences(FxHashMap<PackageName, PackagePreferences>);
 
-/// The pins for one package, shared by the solver and pending prefetches.
+/// The pins for one package.
+///
+/// Cloning shares the pins until the solver adds a pin from a completed fork.
+/// Pending prefetches keep the pins they started with.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PackagePreferences {
-    entries: Vec<Entry>,
+    entries: Arc<Vec<Entry>>,
 }
 
 impl Preferences {
@@ -207,7 +210,7 @@ impl Preferences {
         preferences: impl IntoIterator<Item = Preference>,
         env: &ResolverEnvironment,
     ) -> Self {
-        let mut map = FxHashMap::<PackageName, Arc<PackagePreferences>>::default();
+        let mut map = FxHashMap::<PackageName, PackagePreferences>::default();
         for mut preference in preferences {
             // Filter non-matching preferences when resolving for an environment.
             if let Some(markers) = env.marker_environment() {
@@ -231,7 +234,7 @@ impl Preferences {
             }
 
             // Flatten the list of markers into individual entries.
-            let entries = &mut Arc::make_mut(map.entry(preference.name).or_default()).entries;
+            let entries = map.entry(preference.name).or_default().entries_mut();
             if preference.fork_markers.is_empty() {
                 entries.push(Entry {
                     marker: UniversalMarker::TRUE,
@@ -268,9 +271,9 @@ impl Preferences {
         }
 
         // Sort once here, since many forks can look up the same package.
-        for entries in map.values_mut() {
-            Arc::make_mut(entries)
-                .entries
+        for preferences in map.values_mut() {
+            preferences
+                .entries_mut()
                 .sort_by(|a, b| b.pin.version().cmp(a.pin.version()));
         }
 
@@ -315,7 +318,7 @@ impl Preferences {
             }
         }
 
-        Arc::make_mut(preferences).entries.insert(
+        preferences.entries_mut().insert(
             end,
             Entry {
                 marker,
@@ -347,16 +350,7 @@ impl Preferences {
     }
 
     pub(crate) fn get(&self, name: &PackageName) -> Option<&PackagePreferences> {
-        self.0.get(name).map(Arc::as_ref)
-    }
-
-    /// Capture the pins available to the fork requesting a prefetch.
-    ///
-    /// The solver can finish a fork while the fetcher waits for the index. If
-    /// [`Self::insert_fork`] adds a pin, it copies the shared list so the pending
-    /// request still sees the pins it started with.
-    pub(crate) fn snapshot(&self, name: &PackageName) -> Option<Arc<PackagePreferences>> {
-        self.0.get(name).cloned()
+        self.0.get(name)
     }
 
     /// Return the hashes for a package, if the version matches that of the pin.
@@ -374,6 +368,10 @@ impl Preferences {
 }
 
 impl PackagePreferences {
+    fn entries_mut(&mut self) -> &mut Vec<Entry> {
+        Arc::make_mut(&mut self.entries)
+    }
+
     /// Iterate over pins that satisfy the version range and index, in order of preference.
     ///
     /// Try pins whose markers overlap the current fork first, then fall back to the others.
