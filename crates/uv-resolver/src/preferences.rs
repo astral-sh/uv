@@ -198,6 +198,10 @@ pub struct Preferences(FxHashMap<PackageName, PackagePreferences>);
 /// Pending prefetches keep the pins they started with.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PackagePreferences {
+    #[expect(
+        clippy::rc_buffer,
+        reason = "The solver can reuse the vector's capacity when adding pins from completed forks"
+    )]
     entries: Arc<Vec<Entry>>,
 }
 
