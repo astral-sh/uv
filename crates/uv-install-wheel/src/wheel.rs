@@ -389,14 +389,21 @@ pub(crate) fn write_script_entrypoints(
 }
 
 /// Make a generated script executable before exposing it at its destination.
-fn persist_script(target: NamedTempFile, destination: &Path) -> io::Result<()> {
+fn persist_script(target: NamedTempFile, destination: &Path) -> Result<(), Error> {
     #[cfg(unix)]
     {
-        let mut permissions = target.as_file().metadata()?.permissions();
+        let permissions_error = |source| Error::ScriptPermissions {
+            path: destination.to_path_buf(),
+            source,
+        };
+        let file = target.as_file();
+        let mut permissions = file.metadata().map_err(permissions_error)?.permissions();
         permissions.set_mode(permissions.mode() | 0o111);
-        target.as_file().set_permissions(permissions)?;
+        file.set_permissions(permissions)
+            .map_err(permissions_error)?;
     }
-    persist_with_retry_sync(target, destination)
+    persist_with_retry_sync(target, destination)?;
+    Ok(())
 }
 
 /// A parsed `WHEEL` file.
@@ -442,35 +449,28 @@ impl WheelFile {
         Ok(Self(data))
     }
 
-    /// Whether the wheel should be installed into the `purelib` or `platlib` directory.
-    pub(crate) fn lib_kind(&self) -> LibKind {
-        // Determine whether Root-Is-Purelib == ‘true’.
-        // If it is, the wheel is pure, and should be installed into purelib.
-        let root_is_purelib = self
-            .0
-            .get("Root-Is-Purelib")
-            .and_then(|root_is_purelib| root_is_purelib.first())
-            .is_some_and(|root_is_purelib| root_is_purelib == "true");
-        if root_is_purelib {
-            LibKind::Pure
-        } else {
-            LibKind::Plat
-        }
-    }
-
     /// Return the list of wheel tags.
     pub fn tags(&self) -> Option<&[String]> {
         self.0.get("Tag").map(Vec::as_slice)
     }
 }
 
-/// Whether the wheel should be installed into the `purelib` or `platlib` directory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LibKind {
-    /// Install into the `purelib` directory.
-    Pure,
-    /// Install into the `platlib` directory.
-    Plat,
+/// Return the library directory that the wheel's RECORD paths are relative to.
+pub(crate) fn wheel_site_packages<'layout>(
+    dist_info: &Path,
+    layout: &'layout Layout,
+) -> Result<&'layout Path, Error> {
+    let wheel = WheelFile::parse(&fs::read_to_string(dist_info.join("WHEEL"))?)?;
+    let pure = wheel
+        .0
+        .get("Root-Is-Purelib")
+        .and_then(|values| values.first())
+        .is_some_and(|value| value == "true");
+    if pure {
+        Ok(&layout.scheme.purelib)
+    } else {
+        Ok(&layout.scheme.platlib)
+    }
 }
 
 /// Install a bundled script from the cache, rewriting its shebang if necessary.

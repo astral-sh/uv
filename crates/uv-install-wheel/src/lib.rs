@@ -52,6 +52,8 @@ pub enum Error {
     Format(#[from] FormatError),
     #[error(transparent)]
     Io(#[from] io::Error),
+    #[error("Failed to make script `{}` executable", path.simplified_display())]
+    ScriptPermissions { path: PathBuf, source: io::Error },
     #[error("Failed to install wheel files")]
     WalkDir(#[from] walkdir::Error),
     #[error("`RECORD` file is invalid")]
@@ -86,6 +88,7 @@ impl Error {
             Self::UnsupportedWindowsArch(_)
             | Self::DirectUrlJson(_)
             | Self::Io(_)
+            | Self::ScriptPermissions { .. }
             | Self::WalkDir(_)
             | Self::BrokenVenv(_)
             | Self::NotWindows
