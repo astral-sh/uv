@@ -82,6 +82,35 @@ pub fn link_dir(src: &Path, dst: &Path, options: &LinkOptions<'_>) -> Result<Lin
     }
 }
 
+/// Link individual files to caller-selected destinations, sharing the fallback
+/// strategy across files just as [`link_dir`] does for a directory walk.
+pub struct FileLinker<'a> {
+    options: LinkOptions<'a>,
+    state: LinkState,
+}
+
+impl<'a> FileLinker<'a> {
+    /// Start with the requested link mode.
+    pub fn new(options: LinkOptions<'a>) -> Self {
+        Self {
+            state: LinkState::new(options.mode),
+            options,
+        }
+    }
+
+    /// Link one file and return the active link mode. The parent must already exist.
+    pub fn link(&mut self, src: &Path, dst: &Path) -> Result<LinkMode, LinkError> {
+        self.state = crate::retry_file_operation(
+            src,
+            dst,
+            "linking",
+            || link_file(src, dst, self.state, &self.options),
+            LinkError::as_io_error,
+        )?;
+        Ok(self.state.mode)
+    }
+}
+
 /// Directory-level locks for concurrent copy operations.
 ///
 /// Copying directly to the destination creates a file then writes bytes, so concurrent copies to
@@ -128,6 +157,8 @@ impl CopyLocks {
 /// How to link a top-level entry and its contents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkOrder {
+    /// Leave the entry and its contents to the caller.
+    Skip,
     /// Link the entry on the current thread without splitting its subdirectories.
     Serial,
     /// Allow the entry to be linked alongside other parallel entries.
@@ -149,6 +180,12 @@ pub enum LinkAction {
 
 /// Controls traversal and file copying when linking a directory tree.
 pub trait LinkPolicy: Sync {
+    /// Whether cloning the entire root can bypass the top-level traversal.
+    /// Policies that can return [`LinkOrder::Skip`] must visit each entry.
+    fn can_clone_root(&self) -> bool {
+        false
+    }
+
     /// Choose the order for a top-level entry by its name and file type.
     ///
     /// The order applies to the entire subtree. Nested entries are never classified separately.
@@ -166,9 +203,14 @@ pub trait LinkPolicy: Sync {
 
 struct DefaultLinkPolicy;
 
-impl LinkPolicy for DefaultLinkPolicy {}
+impl LinkPolicy for DefaultLinkPolicy {
+    fn can_clone_root(&self) -> bool {
+        true
+    }
+}
 
 /// Options for directory link operations.
+#[derive(Clone, Copy)]
 pub struct LinkOptions<'a> {
     /// The linking strategy to use.
     mode: LinkMode,
@@ -341,6 +383,20 @@ pub enum LinkError {
     Io(#[from] io::Error),
 }
 
+impl LinkError {
+    fn as_io_error(&self) -> Option<&io::Error> {
+        match self {
+            Self::Io(err)
+            | Self::Copy { err, .. }
+            | Self::CreateDir { err, .. }
+            | Self::Reflink { err, .. }
+            | Self::Symlink { err, .. } => Some(err),
+            Self::WalkDir { err, .. } => err.io_error(),
+            Self::SourceNotDirectory { .. } => None,
+        }
+    }
+}
+
 /// Clone a directory tree using copy-on-write.
 ///
 /// On macOS with APFS, tries to clone the entire directory in a single syscall.
@@ -350,6 +406,13 @@ fn clone_dir(src: &Path, dst: &Path, options: &LinkOptions<'_>) -> Result<LinkMo
     // On macOS, try to clone the entire directory in one syscall.
     #[cfg(target_os = "macos")]
     {
+        // A partial clone has to visit the top-level entries. Only use the merge
+        // implementation when the caller allows replacing existing files.
+        if !options.policy.can_clone_root()
+            && options.on_existing_directory == OnExistingDirectory::Fail
+        {
+            return walk_and_link(src, dst, LinkMode::Clone, options);
+        }
         match try_clone_dir_recursive(src, dst, options, WalkKind::Root) {
             Ok(()) => return Ok(LinkMode::Clone),
             Err(e) => {
@@ -427,6 +490,12 @@ fn link_entries(
                 split_directory = parallel && order == LinkOrder::Parallel;
             }
             let queue = match order {
+                LinkOrder::Skip => {
+                    if entry.file_type().is_dir() {
+                        entries.skip_current_dir();
+                    }
+                    continue;
+                }
                 LinkOrder::Serial | LinkOrder::Parallel => None,
                 LinkOrder::Deferred => Some(&mut deferred),
                 LinkOrder::Last => Some(&mut last),
@@ -780,6 +849,11 @@ fn try_clone_dir_recursive(
     options: &LinkOptions<'_>,
     kind: WalkKind,
 ) -> Result<(), LinkError> {
+    // Cloning the entire root would bypass the policy for skipped entries.
+    if kind == WalkKind::Root && !options.policy.can_clone_root() {
+        fs_err::create_dir_all(dst)?;
+        return clone_dir_merge(src, dst, options, kind);
+    }
     match reflink_copy::reflink(src, dst) {
         Ok(()) => {
             if kind == WalkKind::Root {
@@ -824,6 +898,7 @@ fn clone_dir_merge(
         let file_type = entry.file_type()?;
         if kind == WalkKind::Root {
             match options.policy.order(Path::new(&name), file_type) {
+                LinkOrder::Skip => continue,
                 LinkOrder::Deferred => {
                     deferred.push((src_path, dst_path, file_type));
                     continue;
@@ -1134,6 +1209,83 @@ mod tests {
                 LinkAction::Default
             }
         }
+    }
+
+    #[test]
+    fn link_individual_files() -> Result<(), LinkError> {
+        let root = test_tempdir();
+        let source = root.path().join("source");
+        let target = root.path().join("target");
+        fs_err::write(&source, "first")?;
+        let options =
+            LinkOptions::new(LinkMode::Copy).with_on_existing_directory(OnExistingDirectory::Merge);
+        let mut linker = FileLinker::new(options);
+        assert_eq!(linker.link(&source, &target)?, LinkMode::Copy);
+        assert_eq!(fs_err::read_to_string(&target)?, "first");
+        fs_err::write(&source, "second")?;
+        linker.link(&source, &target)?;
+        assert_eq!(fs_err::read_to_string(&target)?, "second");
+        Ok(())
+    }
+
+    /// A copy can hit the same temporary lock as a hardlink, but carries
+    /// the destination in a different error variant.
+    #[cfg(windows)]
+    #[test]
+    fn retry_locked_file_copy() -> Result<(), LinkError> {
+        use std::cell::Cell;
+
+        let locked = Cell::new(true);
+        let target = Path::new("target");
+        let mode = crate::retry_file_operation(
+            Path::new("source"),
+            target,
+            "linking",
+            || {
+                if locked.replace(false) {
+                    Err(LinkError::Copy {
+                        to: target.to_path_buf(),
+                        err: io::ErrorKind::PermissionDenied.into(),
+                    })
+                } else {
+                    Ok(LinkMode::Copy)
+                }
+            },
+            LinkError::as_io_error,
+        )?;
+        assert_eq!(mode, LinkMode::Copy);
+        Ok(())
+    }
+
+    #[test]
+    fn skip_subtree_in_new_destination() -> io::Result<()> {
+        struct SkipData;
+
+        impl LinkPolicy for SkipData {
+            fn order(&self, name: &Path, _: FileType) -> LinkOrder {
+                if name == Path::new("data") {
+                    LinkOrder::Skip
+                } else {
+                    LinkOrder::Serial
+                }
+            }
+        }
+
+        let root = test_tempdir();
+        let src = root.path().join("src");
+        let dst = root.path().join("dst");
+        fs_err::create_dir_all(src.join("data"))?;
+        fs_err::write(src.join("data/file"), "")?;
+        fs_err::write(src.join("module"), "")?;
+
+        // On APFS an unfiltered clone could copy the whole root in one call.
+        let options = LinkOptions::new(LinkMode::Clone)
+            .with_policy(&SkipData)
+            .with_on_existing_directory(OnExistingDirectory::Merge);
+        link_dir(&src, &dst, &options).map_err(io::Error::other)?;
+        assert!(dst.join("module").is_file());
+        assert!(!dst.join("data").exists());
+        Ok(())
     }
 
     /// Create a temporary directory on the default filesystem.

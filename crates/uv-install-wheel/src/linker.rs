@@ -282,6 +282,10 @@ struct WheelLinkPolicy<'a> {
 }
 
 impl LinkPolicy for WheelLinkPolicy<'_> {
+    fn can_clone_root(&self) -> bool {
+        true
+    }
+
     fn order(&self, name: &Path, file_type: FileType) -> LinkOrder {
         // Startup hooks can import modules from paths added by .pth files, so defer them together.
         let is_customization =
