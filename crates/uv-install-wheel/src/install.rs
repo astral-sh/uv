@@ -123,13 +123,7 @@ pub fn install_wheel<Cache: serde::Serialize, Build: serde::Serialize>(
         trace!(?name, "Writing entrypoints");
 
         fs_err::create_dir_all(&layout.scheme.scripts)?;
-        write_script_entrypoints(
-            layout,
-            relocatable,
-            site_packages,
-            &entry_points,
-            &mut record,
-        )?;
+        write_script_entrypoints(layout, relocatable, &entry_points, &mut record)?;
     }
 
     // 2.a Unpacked archive includes distribution-1.0.dist-info/ and (if there is data) distribution-1.0.data/.

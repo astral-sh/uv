@@ -1,12 +1,12 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Display;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
 use tracing::trace;
 
-use uv_fs::write_atomic_sync;
+use uv_fs::{normalize_path, write_atomic_sync};
 use uv_pypi_types::Identifier;
 use uv_warnings::warn_user;
 
@@ -47,11 +47,10 @@ pub fn uninstall_wheel(
     // Uninstall the files, keeping track of any directories that are left empty.
     let mut directories = BTreeSet::new();
     for entry in &record {
-        let path = site_packages.join(&entry.path);
-
-        if !is_path_in_scheme(&entry.path, site_packages, &distribution, layout) {
+        let Some(path) = record_path_in_scheme(&entry.path, site_packages, &distribution, layout)
+        else {
             continue;
-        }
+        };
 
         // On Windows, deleting the current executable is a special case.
         #[cfg(windows)]
@@ -67,7 +66,7 @@ pub fn uninstall_wheel(
                             trace!("Removed file: {}", path.display());
                             file_count += 1;
                             if let Some(parent) = path.parent() {
-                                directories.insert(normalize_path(parent));
+                                directories.insert(parent.to_path_buf());
                             }
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -83,7 +82,7 @@ pub fn uninstall_wheel(
                 trace!("Removed file: {}", path.display());
                 file_count += 1;
                 if let Some(parent) = path.parent() {
-                    directories.insert(normalize_path(parent));
+                    directories.insert(parent.to_path_buf());
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -146,19 +145,18 @@ pub fn uninstall_wheel(
 static WARNED_FOR_RECORD_ENTRY_PACKAGE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static WARNED_FOR_EGG_TOP_LEVEL_PACKAGE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
-/// Check if the path is inside the venv or a system interpreter path, and warn if it isn't.
-///
-/// Returns `false` is a path is outside the paths that files from a wheel can be installed into,
-/// so that the caller can reject RECORD entries that escape site-packages via path traversal (e.g.,
-/// `../../../etc/passwd`). A malicious wheel could otherwise include such entries to cause deletion
-/// of arbitrary files on uninstall.
-fn is_path_in_scheme(
+/// Resolve a RECORD entry to the path checked against the installation scheme.
+/// For example, `../../../bin/tool` must refer to the scripts directory even
+/// when `site-packages` is a symlink to a directory at a different depth.
+fn record_path_in_scheme(
     path: &str,
     site_packages: &Path,
     distribution: impl Display,
     layout: &Layout,
-) -> bool {
-    let normalized = normalize_path(&site_packages.join(path));
+) -> Option<PathBuf> {
+    // An empty entry or one ending in `..` could normalize to an entire directory.
+    Path::new(path).file_name()?;
+    let normalized = normalize_path(site_packages.join(path)).into_owned();
 
     // `purelib` or `platlib` are site-packages (depending on `Root-Is-Purelib`). As
     // `.data/*` goes into the directories of `scheme`, `.dist-info` goes into site-packages
@@ -175,7 +173,7 @@ fn is_path_in_scheme(
         || normalized.starts_with(&layout.scheme.scripts)
         || normalized.starts_with(&layout.scheme.include)
     {
-        true
+        Some(normalized)
     } else {
         // A package that does this is malformed to the point of being a risk to the user, be
         // annoying about it, but only once per package.
@@ -191,7 +189,7 @@ fn is_path_in_scheme(
                 path
             );
         }
-        false
+        None
     }
 }
 
@@ -404,36 +402,6 @@ pub struct Uninstall {
     pub dir_count: usize,
 }
 
-/// Normalize a path, removing things like `.` and `..`.
-///
-/// Source: <https://github.com/rust-lang/cargo/blob/b48c41aedbd69ee3990d62a0e2006edbb506a480/crates/cargo-util/src/paths.rs#L76C1-L109C2>
-fn normalize_path(path: &Path) -> PathBuf {
-    let mut components = path.components().peekable();
-    let mut ret = components
-        .next_if_map_mut(|component| match component {
-            Component::Prefix(..) => Some(PathBuf::from(component.as_os_str())),
-            _ => None,
-        })
-        .unwrap_or_default();
-
-    for component in components {
-        match component {
-            Component::Prefix(..) => unreachable!(),
-            Component::RootDir => {
-                ret.push(component.as_os_str());
-            }
-            Component::CurDir => {}
-            Component::ParentDir => {
-                ret.pop();
-            }
-            Component::Normal(c) => {
-                ret.push(c);
-            }
-        }
-    }
-    ret
-}
-
 #[cfg(test)]
 mod tests {
     use assert_fs::prelude::*;
@@ -467,40 +435,41 @@ mod tests {
 
     /// Uninstall must not remove files outside the install scheme.
     #[test]
-    fn test_uninstall_record_path_traversal() {
-        let venv = assert_fs::TempDir::new().unwrap();
+    fn test_uninstall_record_path_traversal() -> anyhow::Result<()> {
+        let venv = assert_fs::TempDir::new()?;
         let site_packages = venv.child("lib/python3.12/site-packages");
-        let outside_dir = assert_fs::TempDir::new().unwrap();
+        let outside_dir = assert_fs::TempDir::new()?;
 
         // Create a file outside site-packages that a malicious RECORD might target.
         let target_file = outside_dir.child("traversal_target.txt");
-        target_file.write_str("I should not be deleted").unwrap();
+        target_file.write_str("I should not be deleted")?;
 
         // Build a relative traversal path from site-packages to the target file.
         let dist_info = site_packages.child("evilpkg-0.1.0.dist-info");
-        dist_info.create_dir_all().unwrap();
-        let target_path = pathdiff::diff_paths(target_file.path(), site_packages.path()).unwrap();
+        dist_info.create_dir_all()?;
+        let target_path = pathdiff::diff_paths(target_file.path(), site_packages.path())
+            .expect("test directories should be on the same drive");
         assert!(site_packages.join(&target_path).exists());
 
-        // Add the invalid path to the RECORD.
+        // Include a path outside the environment and one ending in `..`.
         let record_content = formatdoc! {"
             evilpkg/__init__.py,,0
             evilpkg-0.1.0.dist-info/METADATA,,0
             evilpkg-0.1.0.dist-info/RECORD,,
+            sibling/missing/..,,
             {},,0
         ",
             target_path.display()
         };
-        dist_info
-            .child("RECORD")
-            .write_str(&record_content)
-            .unwrap();
+        dist_info.child("RECORD").write_str(&record_content)?;
 
-        // Also create the legitimate files so uninstall can remove them.
+        // Normalizing a malformed entry ending in `..` must not remove a sibling package.
+        let sibling = site_packages.child("sibling/__init__.py");
+        sibling.touch()?;
         let init_py = site_packages.child("evilpkg/__init__.py");
-        init_py.touch().unwrap();
+        init_py.touch()?;
         let metadata = dist_info.child("METADATA");
-        metadata.touch().unwrap();
+        metadata.touch()?;
 
         // Something that looks sufficiently like a Unix environment.
         let layout = Layout {
@@ -516,13 +485,14 @@ mod tests {
             },
         };
 
-        uninstall_wheel(dist_info.path(), "evilpkg 0.1.0", &layout).unwrap();
+        uninstall_wheel(dist_info.path(), "evilpkg 0.1.0", &layout)?;
 
-        // The regular package files have been removed, while the file outside the scheme still
-        // exists.
+        // Only files belonging to evilpkg should have been removed.
         assert!(target_file.exists());
+        assert!(sibling.exists());
         assert!(!metadata.exists());
         assert!(!init_py.exists());
+        Ok(())
     }
 
     #[test]

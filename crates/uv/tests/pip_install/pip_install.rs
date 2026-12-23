@@ -12249,21 +12249,51 @@ fn install_script_with_symlinked_lib() -> Result<()> {
     symlink("usr/lib", &lib)?;
     fs::create_dir_all(usr.join("bin"))?;
 
-    // Installing should write the launcher to `bin`; instead, it is misplaced and the install
-    // fails because the relative path from `site-packages` follows the symlink. See
-    // astral-sh/uv#21255.
+    // Resolving the RECORD path through lib would install black in usr/bin.
     uv_snapshot!(context.filters(), context.pip_install()
         .arg(context.workspace_root.join("test/packages/black_editable")), @"
-    exit_code: 2 (failure)
+    exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
-    error: Failed to install: black-0.1.0-py3-none-any.whl (black==0.1.0 (from file://[WORKSPACE]/test/packages/black_editable))
-      cause: failed to query metadata of file `[VENV]/bin/black`: No such file or directory (os error 2)
+    Installed 1 package in [TIME]
+     + black==0.1.0 (from file://[WORKSPACE]/test/packages/black_editable)
     ");
 
-    assert!(!context.venv.join("bin/black").exists());
-    assert!(context.venv.join("usr/bin/black").exists());
+    let launcher = context.venv.join("bin/black");
+    Command::new(&launcher)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Hello world!"));
+    assert!(!usr.join("bin/black").exists());
+
+    context.pip_uninstall().arg("black").assert().success();
+    assert!(!launcher.exists());
+
+    Ok(())
+}
+
+/// Resolving `../../../bin/demo` through a shallower site-packages symlink
+/// would overwrite or delete a file outside the virtual environment.
+#[cfg(unix)]
+#[test]
+fn install_script_with_symlinked_site_packages() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let site_packages = context.site_packages();
+    fs::rename(&site_packages, context.venv.join("lib/packages"))?;
+    symlink("../packages", &site_packages)?;
+    let outside = context.temp_dir.child("bin/demo");
+    outside.write_str("keep")?;
+
+    let wheel = wheel_with_entrypoint(&context, "console_scripts", "demo")?;
+    context.pip_install().arg(&wheel).assert().success();
+    let launcher = context.venv.join("bin/demo");
+    assert!(launcher.is_file());
+    assert_eq!(context.read(&outside), "keep");
+
+    context.pip_uninstall().arg("foo").assert().success();
+    assert!(!launcher.exists());
+    assert_eq!(context.read(&outside), "keep");
 
     Ok(())
 }
@@ -17524,6 +17554,7 @@ fn reject_reserved_gui_wheel_entrypoint_name() -> Result<()> {
 
     assert!(!context.site_packages().join("root.pth").exists());
     assert!(!context.site_packages().join("library.pth").exists());
+    assert!(!context.site_packages().join("foo-0.1.0.data").exists());
     assert!(!context.site_packages().join("foo-0.1.0.dist-info").exists());
     let launcher =
         venv_bin_path(&context.venv).join(format!("foo{}", std::env::consts::EXE_SUFFIX));
