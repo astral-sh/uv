@@ -92,18 +92,17 @@ impl RegisteredMetadata<'_> {
     pub(crate) fn wait(
         &self,
         name: &PackageName,
-        on_mismatch: impl FnOnce(&Version, uv_distribution::Error) -> ResolveError,
-    ) -> Result<Arc<MetadataResponse>, ResolveError> {
+    ) -> Result<Arc<MetadataResponse>, (Version, Box<uv_distribution::Error>)> {
         let response = self.0.wait_blocking();
         if let MetadataResponse::Found(archive) = &*response
             && &archive.metadata.name != name
         {
-            return Err(on_mismatch(
-                &archive.metadata.version,
-                uv_distribution::Error::WheelMetadataNameMismatch {
+            return Err((
+                archive.metadata.version.clone(),
+                Box::new(uv_distribution::Error::WheelMetadataNameMismatch {
                     given: name.clone(),
                     metadata: archive.metadata.name.clone(),
-                },
+                }),
             ));
         }
         Ok(response)

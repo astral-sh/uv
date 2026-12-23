@@ -1287,14 +1287,14 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
 
         let dist = Dist::from_url(name.clone(), url.clone())?;
         let registered = requests.metadata(&dist)?;
-        let response = registered.wait(name, |version, err| {
+        let response = registered.wait(name).map_err(|(version, err)| {
             let chain =
-                DerivationChainBuilder::from_state(id, version, pubgrub).unwrap_or_default();
+                DerivationChainBuilder::from_state(id, &version, pubgrub).unwrap_or_default();
             ResolveError::Dist(
-                DistErrorKind::from_dist(&dist, &err),
+                DistErrorKind::from_dist(&dist, &*err),
                 Box::new(RequestedDist::Installable(dist.clone())),
                 chain,
-                Arc::new(err),
+                Arc::from(err),
             )
         })?;
 
@@ -2140,7 +2140,9 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     return Err(ResolveError::PackageUnavailable(name.clone()));
                 }
 
-                let response = registered.wait(name, |_, err| ResolveError::from(err))?;
+                let response = registered
+                    .wait(name)
+                    .map_err(|(_, err)| ResolveError::from(*err))?;
 
                 let metadata = match &*response {
                     MetadataResponse::Found(archive) => &archive.metadata,
