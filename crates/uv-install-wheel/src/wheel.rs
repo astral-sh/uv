@@ -745,10 +745,7 @@ fn install_script(
                 Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
                     // Fall back to copy only when the rename crosses devices.
                     debug!("Failed to rename, falling back to copy: {err}");
-                    uv_fs::with_retry_sync(&path, &script_absolute, "copying", || {
-                        fs_err::copy(&path, &script_absolute)?;
-                        Ok(())
-                    })?;
+                    FileLinker::new(LinkMode::Copy).link(&path, &script_absolute)?;
                 }
                 Err(err) => return Err(Error::Io(err)),
             }

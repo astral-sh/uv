@@ -758,7 +758,7 @@ pub fn with_retry_sync<T>(
 
 /// File links wrap I/O errors with the failed operation. Inspect the underlying
 /// error for retries and return the original error to the caller.
-fn retry_file_operation<T, E: std::fmt::Display>(
+fn retry_file_operation<T, E>(
     from: &Path,
     to: &Path,
     operation_name: &str,
@@ -777,13 +777,16 @@ fn retry_file_operation<T, E: std::fmt::Display>(
                 io_error(err).is_some_and(|err| err.kind() == io::ErrorKind::PermissionDenied)
             })
             .notify(|err, _dur| {
-                warn!(
-                    "Retrying {} from `{}` to `{}` due to transient error: {}",
-                    operation_name,
-                    from.display(),
-                    to.display(),
-                    err
-                );
+                if let Some(err) = io_error(err) {
+                    warn!(
+                        "Retrying {} from `{}` to `{}` due to transient error ({:?}): {}",
+                        operation_name,
+                        from.display(),
+                        to.display(),
+                        err.kind(),
+                        err
+                    );
+                }
             })
             .call()
     }
