@@ -1287,7 +1287,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
 
         let dist = Dist::from_url(name.clone(), url.clone())?;
         let registered = requests.metadata(&dist)?;
-        let response = registered.wait();
+        let response = registered.wait(name)?;
 
         // If we failed to fetch the metadata for a URL, we can't proceed.
         let metadata = match &*response {
@@ -2131,22 +2131,10 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     return Err(ResolveError::PackageUnavailable(name.clone()));
                 }
 
-                // Wait for the metadata to be available.
-                let response = registered.wait();
+                let response = registered.wait(name)?;
 
                 let metadata = match &*response {
-                    MetadataResponse::Found(archive) => {
-                        // A prefetch can register the wheel before the solver requests it.
-                        // Check its metadata against the package we actually selected.
-                        if &archive.metadata.name != name {
-                            return Err(ResolveError::MismatchedPackageName {
-                                request: "distribution metadata",
-                                expected: name.clone(),
-                                actual: archive.metadata.name.clone(),
-                            });
-                        }
-                        &archive.metadata
-                    }
+                    MetadataResponse::Found(archive) => &archive.metadata,
                     MetadataResponse::Unavailable(reason) => {
                         return Ok(Dependencies::Unavailable(
                             self.record_unavailable_metadata(name, version, reason),
@@ -2584,31 +2572,11 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     .boxed_local()
                     .await?;
 
-                if let MetadataResponse::Found(metadata) = &metadata {
-                    if &metadata.metadata.name != dist.name() {
-                        return Err(ResolveError::MismatchedPackageName {
-                            request: "distribution metadata",
-                            expected: dist.name().clone(),
-                            actual: metadata.metadata.name.clone(),
-                        });
-                    }
-                }
-
                 Ok(Some(Response::Dist { dist, metadata }))
             }
 
             Request::Installed(dist) => {
                 let metadata = provider.get_installed_metadata(&dist).boxed_local().await?;
-
-                if let MetadataResponse::Found(metadata) = &metadata {
-                    if &metadata.metadata.name != dist.name() {
-                        return Err(ResolveError::MismatchedPackageName {
-                            request: "installed metadata",
-                            expected: dist.name().clone(),
-                            actual: metadata.metadata.name.clone(),
-                        });
-                    }
-                }
 
                 Ok(Some(Response::Installed { dist, metadata }))
             }

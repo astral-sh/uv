@@ -85,8 +85,22 @@ impl RegisteredMetadata<'_> {
         self.0.key()
     }
 
-    pub(crate) fn wait(&self) -> Arc<MetadataResponse> {
-        self.0.wait_blocking()
+    /// Wait for the metadata and verify that it belongs to the selected package.
+    ///
+    /// A prefetch can register the distribution before the solver selects it.
+    /// Validate the name when the solver uses the metadata so both paths agree.
+    pub(crate) fn wait(&self, name: &PackageName) -> Result<Arc<MetadataResponse>, ResolveError> {
+        let response = self.0.wait_blocking();
+        if let MetadataResponse::Found(archive) = &*response
+            && &archive.metadata.name != name
+        {
+            return Err(ResolveError::MismatchedPackageName {
+                request: "distribution metadata",
+                expected: name.clone(),
+                actual: archive.metadata.name.clone(),
+            });
+        }
+        Ok(response)
     }
 }
 
