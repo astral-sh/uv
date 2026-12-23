@@ -102,6 +102,12 @@ impl<'a> InstallPlan<'a> {
         let data_dir = plan.plan_root(data_dir)?;
         let metadata = dist_info.as_path();
         let mut pending = record.take_pending(&data_dir, metadata);
+        // Spreading .data can overwrite files from the archive's own .dist-info.
+        plan.plan_tree(
+            &wheel.join(metadata),
+            &site_packages.join(metadata),
+            &mut pending,
+        )?;
         let scheme = &layout.scheme;
         let mut scripts = None;
         for entry in fs::read_dir(wheel.join(&data_dir))? {
@@ -128,11 +134,6 @@ impl<'a> InstallPlan<'a> {
         plan.root.excluded.insert(data_dir.clone());
         plan.root.excluded.insert(metadata.to_path_buf());
         plan.data_dir = Some(data_dir);
-        plan.plan_tree(
-            &wheel.join(metadata),
-            &site_packages.join(metadata),
-            &mut pending,
-        )?;
         if let Some(scripts) = scripts {
             plan.plan_scripts(&scripts, &mut pending)?;
         }
@@ -367,6 +368,25 @@ impl<'a> InstallPlan<'a> {
             .expect("source is a wheel member");
         let mut entry = pending
             .remove(relative)
+            .or_else(|| {
+                // RECORD retains the ZIP spelling of each directory. A case-insensitive
+                // cache can unpack licenses/A and LICENSES/B into one directory.
+                let metadata = self.root.dist_info.as_path();
+                if !relative.starts_with(metadata) {
+                    return None;
+                }
+                let parent = source.parent()?;
+                let (_, entry) = pending
+                    .extract_if(|path, _| {
+                        path.starts_with(metadata)
+                            && path.file_name() == relative.file_name()
+                            && path.parent().is_some_and(|other| {
+                                same_directory(parent, &self.wheel.join(other))
+                            })
+                    })
+                    .next()?;
+                Some(entry)
+            })
             .ok_or_else(|| FormatError::RecordFile {
                 relative: relative.to_path_buf(),
                 absolute: source.clone(),

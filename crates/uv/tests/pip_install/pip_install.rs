@@ -17337,6 +17337,56 @@ fn wheel_data_record_is_directory() -> Result<()> {
     Ok(())
 }
 
+/// Spreading `.data/purelib` can replace a file in the wheel's own metadata directory.
+#[test]
+fn wheel_data_overrides_dist_info() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let (filename, wheel) = WheelBuilder::new(&"foo".parse()?, &"0.1.0".parse()?)
+        .files(&[
+            ("foo-0.1.0.dist-info/top_level.txt", "original"),
+            (
+                "foo-0.1.0.data/purelib/foo-0.1.0.dist-info/top_level.txt",
+                "relocated",
+            ),
+        ])
+        .build();
+    let path = context.temp_dir.join(filename);
+    fs::write(&path, wheel)?;
+
+    context.pip_install().arg(&path).assert().success();
+    let dist_info = context.site_packages().join("foo-0.1.0.dist-info");
+    assert_eq!(context.read(dist_info.join("top_level.txt")), "relocated");
+    context.pip_uninstall().arg("foo").assert().success();
+    assert!(!dist_info.exists());
+
+    Ok(())
+}
+
+/// On a case-insensitive filesystem, both files share a directory even though
+/// their `RECORD` entries spell its name differently.
+#[test]
+fn wheel_data_dist_info_directory_case() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let (filename, wheel) = WheelBuilder::new(&"foo".parse()?, &"0.1.0".parse()?)
+        .files(&[
+            ("foo-0.1.0.data/purelib/helper.py", ""),
+            ("foo-0.1.0.dist-info/licenses/A.txt", "a"),
+            ("foo-0.1.0.dist-info/LICENSES/B.txt", "b"),
+        ])
+        .build();
+    let path = context.temp_dir.join(filename);
+    fs::write(&path, wheel)?;
+
+    context.pip_install().arg(&path).assert().success();
+    let dist_info = context.site_packages().join("foo-0.1.0.dist-info");
+    assert_eq!(context.read(dist_info.join("licenses/A.txt")), "a");
+    assert_eq!(context.read(dist_info.join("LICENSES/B.txt")), "b");
+    context.pip_uninstall().arg("foo").assert().success();
+    assert!(!dist_info.exists());
+
+    Ok(())
+}
+
 /// A bundled script can need execute permissions even when its shebang is
 /// unchanged. Setting them on a hard link would also change the cached wheel.
 #[cfg(unix)]
