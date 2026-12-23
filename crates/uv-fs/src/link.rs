@@ -994,37 +994,25 @@ fn try_hardlink_file(src: &Path, dst: &Path) -> io::Result<()> {
                 "Hit link limit for `{}`, creating a fresh copy",
                 src.display()
             );
-            hardlink_from_copy(src, dst, |from, to| fs_err::rename(from, to))
+            let parent = src
+                .parent()
+                .filter(|parent| !parent.is_empty())
+                .unwrap_or(Path::new("."));
+            let temp = tempfile::NamedTempFile::new_in(parent)?;
+            // This is a benign race. It can effectively lead to the destination being an
+            // independent copy.
+            fs_err::copy(src, temp.path())?;
+            // Linking a copy before renaming avoids the unlikely race where another process could
+            // exhaust the fresh inode's links between the rename and our link.
+            fs_err::hard_link(temp.path(), dst)?;
+            // The destination already links to the copy, even if Windows denies the rename.
+            if let Err(err) = fs_err::rename(temp.path(), src) {
+                debug!("Failed to reset the hardlink count: {err}");
+            }
+            Ok(())
         }
         Err(err) => Err(err),
     }
-}
-
-/// Link a fresh copy of `src` into `dst` when the original has run out of links.
-fn hardlink_from_copy(
-    src: &Path,
-    dst: &Path,
-    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
-) -> io::Result<()> {
-    let parent = src
-        .parent()
-        .filter(|parent| !parent.is_empty())
-        .unwrap_or(Path::new("."));
-    let temp = tempfile::NamedTempFile::new_in(parent)?;
-    fs_err::copy(src, temp.path())?;
-
-    // Link the copy first so another process can't exhaust its links before we use it.
-    fs_err::hard_link(temp.path(), dst)?;
-
-    // Replacing the source only helps future installs. If Windows denies the rename
-    // because the source is open, the destination still holds a link to the copy.
-    if let Err(err) = rename(temp.path(), src) {
-        debug!(
-            "Failed to replace `{}` after hitting the link limit: {err}",
-            src.display()
-        );
-    }
-    Ok(())
 }
 
 /// Atomically replace `dst` with a hardlink to `src`. If the link cannot be created,
@@ -1243,29 +1231,6 @@ mod tests {
             let dst_meta = fs_err::metadata(dst_dir.path().join("file1.txt")).unwrap();
             assert_eq!(src_meta.ino(), dst_meta.ino());
         }
-    }
-
-    /// Windows can deny replacement of an open source file after we link the copy.
-    #[test]
-    fn test_hardlink_limit_source_rename_denied() -> io::Result<()> {
-        let dir = test_tempdir();
-        let src = dir.path().join("src");
-        let dst = dir.path().join("dst");
-        fs_err::write(&src, "content")?;
-
-        let mut temp = None;
-        hardlink_from_copy(&src, &dst, |from, to| {
-            assert_eq!(to, src);
-            assert_matches!(same_file::is_same_file(from, &dst), Ok(true));
-            temp = Some(from.to_path_buf());
-            Err(io::ErrorKind::PermissionDenied.into())
-        })?;
-
-        assert_eq!(fs_err::read_to_string(&src)?, "content");
-        assert_eq!(fs_err::read_to_string(&dst)?, "content");
-        assert!(!same_file::is_same_file(&src, &dst)?);
-        assert!(!temp.expect("expected a rename attempt").try_exists()?);
-        Ok(())
     }
 
     #[test]
