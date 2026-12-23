@@ -23,6 +23,9 @@ use super::{
 };
 use crate::archive_path::SanitizedArchivePath;
 
+#[cfg(test)]
+mod directory_tests;
+
 /// The reader and scratch space reused across ZIP entries in one Rayon job.
 struct ExtractionJob {
     hash_contents: bool,
@@ -202,8 +205,9 @@ fn create_directory_once(
     path: &Path,
 ) -> Result<(), Error> {
     let mut directories = directories.lock().map_err(|_| directory_lock_error())?;
-    if directories.insert(path.to_path_buf()) {
+    if !directories.contains(path) {
         fs_err::create_dir_all(path).map_err(Error::Io)?;
+        directories.insert(path.to_path_buf());
     }
 
     Ok(())
