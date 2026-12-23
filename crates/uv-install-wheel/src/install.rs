@@ -15,7 +15,7 @@ use crate::linker::{InstallState, LinkMode, link_wheel_files};
 use crate::record::{read_record, write_record};
 use crate::script::EntryPoints;
 use crate::wheel::{
-    DistInfoName, LibKind, ValidatedWheel, WheelFile, find_dist_info, install_data,
+    DistInfoName, ValidatedWheel, find_dist_info, install_data, wheel_site_packages,
     write_installer_metadata, write_script_entrypoints,
 };
 use crate::{Error, FormatError, Layout};
@@ -46,12 +46,7 @@ fn wheel_destination<'layout>(
     wheel: &Path,
 ) -> Result<(DistInfoName, &'layout Path), Error> {
     let dist_info_name = find_dist_info(wheel)?;
-    let wheel_file_path = wheel.join(dist_info_name.as_path()).join("WHEEL");
-    let wheel_text = fs_err::read_to_string(wheel_file_path)?;
-    let site_packages = match WheelFile::parse(&wheel_text)?.lib_kind() {
-        LibKind::Pure => &layout.scheme.purelib,
-        LibKind::Plat => &layout.scheme.platlib,
-    };
+    let site_packages = wheel_site_packages(&wheel.join(dist_info_name.as_path()), layout)?;
     Ok((dist_info_name, site_packages))
 }
 

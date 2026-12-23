@@ -1,16 +1,17 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Display;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
 use tracing::trace;
 
-use uv_fs::{normalize_path, write_atomic_sync};
+use uv_fs::{is_same_file_allow_missing, normalize_path, write_atomic_sync};
 use uv_pypi_types::Identifier;
 use uv_warnings::warn_user;
 
 use crate::record::read_record;
+use crate::wheel::wheel_site_packages;
 use crate::{Error, FormatError, Layout};
 
 /// Uninstall the wheel represented by the given `.dist-info` directory.
@@ -23,6 +24,18 @@ pub fn uninstall_wheel(
         return Err(Error::BrokenVenv(
             "dist-info directory is not in a site-packages directory".to_string(),
         ));
+    };
+
+    // Discovery visits only purelib when both libraries point to the same directory.
+    // RECORD entries are relative to the library chosen by the wheel, which may
+    // be at a different depth. Only read WHEEL when the paths are ambiguous.
+    let site_packages = if layout.scheme.purelib != layout.scheme.platlib
+        && (site_packages == layout.scheme.purelib || site_packages == layout.scheme.platlib)
+        && is_same_file_allow_missing(&layout.scheme.purelib, &layout.scheme.platlib) == Some(true)
+    {
+        wheel_site_packages(dist_info, layout).unwrap_or(site_packages)
+    } else {
+        site_packages
     };
 
     // Read the RECORD file.
@@ -86,14 +99,10 @@ pub fn uninstall_wheel(
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => match fs_err::remove_dir_all(&path) {
-                Ok(()) => {
-                    trace!("Removed directory: {}", path.display());
-                    dir_count += 1;
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return Err(err.into()),
-            },
+            // RECORD lists files. A directory at a recorded path can contain
+            // another package's files. Only clean up empty parents below.
+            Err(_) if path.is_dir() => {}
+            Err(err) => return Err(err.into()),
         }
     }
 
@@ -154,9 +163,18 @@ fn record_path_in_scheme(
     distribution: impl Display,
     layout: &Layout,
 ) -> Option<PathBuf> {
-    // An empty entry or one ending in `..` could normalize to an entire directory.
-    Path::new(path).file_name()?;
-    let normalized = normalize_path(site_packages.join(path)).into_owned();
+    // Paths outside site-packages start with `..`. Never collapse an interior
+    // `..` that could redirect a missing entry to another package's files.
+    let entry = Path::new(path);
+    entry.file_name()?;
+    if entry
+        .components()
+        .skip_while(|part| matches!(part, Component::CurDir | Component::ParentDir))
+        .any(|part| part == Component::ParentDir)
+    {
+        return None;
+    }
+    let normalized = normalize_path(site_packages.join(entry)).into_owned();
 
     // `purelib` or `platlib` are site-packages (depending on `Root-Is-Purelib`). As
     // `.data/*` goes into the directories of `scheme`, `.dist-info` goes into site-packages
@@ -433,6 +451,54 @@ mod tests {
         assert!(!is_valid("C:.."));
     }
 
+    /// A platform wheel can be discovered through a deeper purelib alias.
+    /// Its `RECORD` paths are relative to platlib, where it was installed.
+    #[cfg(unix)]
+    #[test]
+    fn test_uninstall_platlib_wheel_through_purelib_alias() -> anyhow::Result<()> {
+        let venv = assert_fs::TempDir::new()?;
+        let purelib = venv.child("lib/python3.12/site-packages");
+        let platlib = venv.child("lib64/site-packages");
+        platlib.create_dir_all()?;
+        venv.child("lib/python3.12").create_dir_all()?;
+        purelib.symlink_to_dir(&platlib)?;
+
+        let dist_info = platlib.child("demo-1.0.dist-info");
+        dist_info
+            .child("WHEEL")
+            .write_str("Wheel-Version: 1.0\nRoot-Is-Purelib: false\n")?;
+        dist_info.child("RECORD").write_str(
+            "../../bin/demo,,\ndemo-1.0.dist-info/WHEEL,,\ndemo-1.0.dist-info/RECORD,,\n",
+        )?;
+        let launcher = venv.child("bin/demo");
+        launcher.touch()?;
+        let unrelated = venv.child("lib/bin/demo");
+        unrelated.write_str("keep")?;
+
+        let layout = Layout {
+            sys_executable: venv.path().join("bin/python"),
+            python_version: (3, 12),
+            os_name: "posix".to_string(),
+            scheme: Scheme {
+                purelib: purelib.to_path_buf(),
+                platlib: platlib.to_path_buf(),
+                scripts: venv.path().join("bin"),
+                data: venv.path().to_path_buf(),
+                include: venv.path().join("include/python3.12"),
+            },
+        };
+        uninstall_wheel(
+            purelib.child("demo-1.0.dist-info").path(),
+            "demo 1.0",
+            &layout,
+        )?;
+
+        assert!(!launcher.exists());
+        assert_eq!(fs_err::read_to_string(&unrelated)?, "keep");
+        assert!(!dist_info.exists());
+        Ok(())
+    }
+
     /// Uninstall must not remove files outside the install scheme.
     #[test]
     fn test_uninstall_record_path_traversal() -> anyhow::Result<()> {
@@ -451,19 +517,22 @@ mod tests {
             .expect("test directories should be on the same drive");
         assert!(site_packages.join(&target_path).exists());
 
-        // Include a path outside the environment and one ending in `..`.
+        // Include an escaping path and malformed entries that refer to a sibling.
         let record_content = formatdoc! {"
             evilpkg/__init__.py,,0
             evilpkg-0.1.0.dist-info/METADATA,,0
             evilpkg-0.1.0.dist-info/RECORD,,
             sibling/missing/..,,
+            missing/../sibling,,
+            missing/../sibling/__init__.py,,
+            sibling,,
             {},,0
         ",
             target_path.display()
         };
         dist_info.child("RECORD").write_str(&record_content)?;
 
-        // Normalizing a malformed entry ending in `..` must not remove a sibling package.
+        // Normalizing a malformed entry must not remove a sibling package.
         let sibling = site_packages.child("sibling/__init__.py");
         sibling.touch()?;
         let init_py = site_packages.child("evilpkg/__init__.py");
