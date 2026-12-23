@@ -117,7 +117,7 @@ where
     blake3_copy_with_buffer(reader, writer, &mut Vec::new()).await
 }
 
-const HASH_BUFFER_SIZE: usize = 64 * 1024;
+pub(crate) const HASH_BUFFER_SIZE: usize = 64 * 1024;
 
 /// Copy and hash bytes with a reusable 64 KiB buffer, allocating it on the first call.
 pub(crate) async fn blake3_copy_with_buffer<R, W>(
