@@ -36670,7 +36670,11 @@ fn lock_group_index_platform() -> Result<()> {
     ))?;
     context.lock().assert().success();
 
+    // Outside Linux, the `cpu` group gets `torch` from the unnamed default index.
+    // Adding `--index` ahead of it shouldn't make uv infer that the group dropped
+    // an index pin.
     uv_snapshot!(context.filters(), context.lock()
+        .args(["--index", "https://example.com/simple"])
         .args(["--check", "--offline", "--no-cache"]), @"
     exit_code: 0 (success)
     ----- stderr -----
@@ -37372,6 +37376,128 @@ fn lock_group_index_outside_requires_python() -> Result<()> {
     Would download 1 package
     Would install 1 package
      + six==1.0.0
+    ");
+
+    Ok(())
+}
+
+/// With both group dependencies pinned, uv can omit the project's metadata.
+/// Both indexes provide `six`, so disabling sources should move it to the
+/// first. Only the second provides `other`, so its fallback must pass offline.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_metadata_free_disabled_index_pin() -> Result<()> {
+    let first = PackseServer::from_inline_toml(r#"[packages.six.versions."1.0.0"]"#)?;
+    let second = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.six.versions."2.0.0"]
+        [packages.other.versions."1.0.0"]
+    "#})?;
+    let context = uv_test::test_context!("3.13")
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "lock-without-metadata")
+        .with_env(EnvVars::UV_INDEX, first.index_url())
+        .with_env(
+            EnvVars::UV_DEFAULT_INDEX,
+            format!("second={}", second.index_url()),
+        );
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.13"
+
+        [dependency-groups]
+        dev = ["six", "other"]
+
+        [tool.uv.sources]
+        six = { index = "second", group = "dev" }
+        other = { index = "second", group = "dev" }
+        "#,
+    )?;
+
+    context.lock().assert().success();
+
+    uv_snapshot!(context.filters(), context.lock()
+        .args(["--no-sources", "--check", "--offline", "--no-cache"]), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: The lockfile at `uv.lock` needs to be updated, but `--check` was provided.
+      cause: Could not verify the index for a dependency group of `project`
+
+    hint: To update the lockfile, run `uv lock`.
+    ");
+
+    uv_snapshot!(context.filters(), context.lock().arg("--no-sources"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    Updated six v2.0.0 -> v1.0.0
+    ");
+
+    uv_snapshot!(context.filters(), context.lock()
+        .args(["--no-sources", "--check", "--offline", "--no-cache"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// Disabling only the pin for `six` moves it to the first index. `other`
+/// still uses the second index only on Linux, where its unpinned requirement
+/// never applies. So uv can rule out an unpinned fallback to the second index
+/// and check the lock offline without `[package.metadata]`.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_metadata_free_disabled_package_index_pin() -> Result<()> {
+    let first = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.six.versions."1.0.0"]
+        [packages.other.versions."1.0.0"]
+    "#})?;
+    let second = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.six.versions."2.0.0"]
+        [packages.other.versions."2.0.0"]
+    "#})?;
+    let context = uv_test::test_context!("3.13")
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "lock-without-metadata")
+        .with_env(EnvVars::UV_INDEX, first.index_url())
+        .with_env(
+            EnvVars::UV_DEFAULT_INDEX,
+            format!("second={}", second.index_url()),
+        );
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "1.0.0"
+        requires-python = ">=3.13"
+
+        [dependency-groups]
+        dev = ["six", "other"]
+
+        [tool.uv.sources]
+        six = { index = "second", group = "dev" }
+        other = { index = "second", group = "dev", marker = "sys_platform == 'linux'" }
+        "#,
+    )?;
+
+    context.lock().assert().success();
+
+    uv_snapshot!(context.filters(), context.lock().args(["--no-sources-package", "six"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    Updated six v2.0.0 -> v1.0.0
+    ");
+
+    assert!(!context.read("uv.lock").contains("[package.metadata]"));
+
+    uv_snapshot!(context.filters(), context.lock()
+        .args(["--no-sources-package", "six", "--check", "--offline", "--no-cache"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
     ");
 
     Ok(())
