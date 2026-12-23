@@ -13437,7 +13437,6 @@ fn mismatched_name_self_editable() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync(), @"
     exit_code: 1 (failure)
     ----- stderr -----
-    Resolved 2 packages in [TIME]
     error: Failed to build `foo @ file://[TEMP_DIR]/`
       cause: Package metadata name `project` does not match given name `foo`
 
@@ -13476,7 +13475,6 @@ fn mismatched_name_self_editable_package() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync(), @"
     exit_code: 1 (failure)
     ----- stderr -----
-    Resolved 2 packages in [TIME]
     error: Failed to build `foo @ file://[TEMP_DIR]/`
       cause: Package metadata name `project` does not match given name `foo`
 

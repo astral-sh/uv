@@ -89,12 +89,17 @@ impl RegisteredMetadata<'_> {
     ///
     /// A prefetch can register the distribution before the solver selects it.
     /// Validate the name when the solver uses the metadata so both paths agree.
-    pub(crate) fn wait(&self, name: &PackageName) -> Result<Arc<MetadataResponse>, ResolveError> {
+    pub(crate) fn wait(
+        &self,
+        name: &PackageName,
+        on_mismatch: impl FnOnce(&Version, uv_distribution::Error) -> ResolveError,
+    ) -> Result<Arc<MetadataResponse>, ResolveError> {
         let response = self.0.wait_blocking();
         if let MetadataResponse::Found(archive) = &*response
             && &archive.metadata.name != name
         {
-            return Err(ResolveError::from(
+            return Err(on_mismatch(
+                &archive.metadata.version,
                 uv_distribution::Error::WheelMetadataNameMismatch {
                     given: name.clone(),
                     metadata: archive.metadata.name.clone(),

@@ -1287,7 +1287,16 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
 
         let dist = Dist::from_url(name.clone(), url.clone())?;
         let registered = requests.metadata(&dist)?;
-        let response = registered.wait(name)?;
+        let response = registered.wait(name, |version, err| {
+            let chain =
+                DerivationChainBuilder::from_state(id, version, pubgrub).unwrap_or_default();
+            ResolveError::Dist(
+                DistErrorKind::from_dist(&dist, &err),
+                Box::new(RequestedDist::Installable(dist.clone())),
+                chain,
+                Arc::new(err),
+            )
+        })?;
 
         // If we failed to fetch the metadata for a URL, we can't proceed.
         let metadata = match &*response {
@@ -2131,7 +2140,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     return Err(ResolveError::PackageUnavailable(name.clone()));
                 }
 
-                let response = registered.wait(name)?;
+                let response = registered.wait(name, |_, err| ResolveError::from(err))?;
 
                 let metadata = match &*response {
                     MetadataResponse::Found(archive) => &archive.metadata,
