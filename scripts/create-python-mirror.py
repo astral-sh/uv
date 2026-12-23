@@ -171,38 +171,55 @@ async def download_file(
     dest.parent.mkdir(parents=True, exist_ok=True)
     logger.debug(f"Downloading {url} to {dest}")
 
-    try:
-        async with client.stream("GET", url) as response:
-            response.raise_for_status()
-            # ruff: ignore[ASYNC230]
-            with open(dest, "wb") as f:
-                async for chunk in response.aiter_bytes():
-                    f.write(chunk)
+    for attempt in range(3):
+        try:
+            async with client.stream("GET", url) as response:
+                response.raise_for_status()
+                # ruff: ignore[ASYNC230]
+                with open(dest, "wb") as f:
+                    async for chunk in response.aiter_bytes():
+                        f.write(chunk)
 
-        if expected_sha256 and sha256_checksum(dest) != expected_sha256:
-            error_msg = f"SHA-256 mismatch for {dest}. Deleting corrupted file."
-            logger.error(error_msg)
-            dest.unlink()
-            errors.append((url, "Checksum mismatch"))
+            if expected_sha256 and sha256_checksum(dest) != expected_sha256:
+                error_msg = f"SHA-256 mismatch for {dest}. Deleting corrupted file."
+                logger.error(error_msg)
+                dest.unlink()
+                errors.append((url, "Checksum mismatch"))
+                progress_bar.update(1)
+                return False
+
+            progress_bar.update(1)
+            return True
+
+        except httpx.HTTPStatusError as e:
+            retryable = e.response.status_code == 429 or e.response.status_code >= 500
+            if not retryable or attempt == 2:
+                logger.error(f"Failed to download {url}: {e!s}")
+                errors.append((url, str(e)))
+                progress_bar.update(1)
+                return False
+            logger.warning(f"Retrying {url} after {e!s}")
+            await asyncio.sleep(2**attempt)
+        except httpx.TransportError as e:
+            if attempt == 2:
+                logger.error(f"Failed to download {url}: {e!s}")
+                errors.append((url, str(e) or type(e).__name__))
+                progress_bar.update(1)
+                return False
+            logger.warning(f"Retrying {url} after {type(e).__name__}")
+            await asyncio.sleep(2**attempt)
+        except (httpx.HTTPError, OSError, ValueError) as e:
+            logger.error(f"Failed to download {url}: {e!s}")
+            errors.append((url, str(e)))
             progress_bar.update(1)
             return False
-
-    except (httpx.HTTPError, OSError, ValueError) as e:
-        error_msg = f"Failed to download {url}: {e!s}"
-        logger.error(error_msg)
-        errors.append((url, str(e)))
-        progress_bar.update(1)
-        return False
-
-    progress_bar.update(1)
-    return True
 
 
 async def download_files(
     urls: set[tuple[str, str | None]], target: Path, max_concurrent: int
 ):
     """Download files with a limit on concurrent downloads using httpx."""
-    async with httpx.AsyncClient(follow_redirects=True) as client:
+    async with httpx.AsyncClient(follow_redirects=True, timeout=30.0) as client:
         progress_bar = tqdm(total=len(urls), desc="Downloading", unit="file")
         sem = asyncio.Semaphore(max_concurrent)
         errors: list[tuple[str, str]] = []  # To collect errors
