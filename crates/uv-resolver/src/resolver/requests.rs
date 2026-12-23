@@ -10,12 +10,13 @@ use uv_normalize::PackageName;
 use uv_once_map::Registration;
 use uv_pep440::Version;
 
+use crate::preferences::PackagePreferences;
 use crate::prioritized_distribution::RegistryVariantsJson;
 use crate::pubgrub::Range;
 use crate::resolved::ResolvedDistRef;
 use crate::resolver::index::{FxRegisteredEntry, ParsedVariantsJsonResponse};
 use crate::resolver::{InMemoryIndex, MetadataResponse, Request, VersionsResponse};
-use crate::{PythonRequirement, ResolveError};
+use crate::{PythonRequirement, ResolveError, ResolverEnvironment};
 
 /// A blocking solver-side handle for requesting metadata from the asynchronous fetcher.
 #[derive(Clone)]
@@ -112,6 +113,12 @@ impl MetadataRequests {
             sender,
             recorder,
         }
+    }
+
+    /// Tell the fetcher that subsequent requests belong to a new resolver fork.
+    pub(crate) fn fork(&self) -> Result<(), ResolveError> {
+        self.sender.blocking_send(Request::Fork)?;
+        Ok(())
     }
 
     /// Schedule a package version request without retaining a handle.
@@ -249,11 +256,15 @@ impl MetadataRequests {
         name: &PackageName,
         range: &Range<Version>,
         python_requirement: &PythonRequirement,
+        preferences: Option<PackagePreferences>,
+        env: &ResolverEnvironment,
     ) -> Result<(), ResolveError> {
         self.sender.blocking_send(Request::Prefetch(
             name.clone(),
             range.clone(),
             python_requirement.clone(),
+            preferences,
+            env.clone(),
         ))?;
         Ok(())
     }

@@ -55,7 +55,7 @@ use crate::fork_indexes::ForkIndexes;
 use crate::fork_urls::ForkUrls;
 use crate::manifest::Manifest;
 use crate::pins::FilePins;
-use crate::preferences::Preferences;
+use crate::preferences::{PackagePreferences, Preferences};
 use crate::prioritized_distribution::{
     CompatibleDist, IncompatibleDist, IncompatibleSource, IncompatibleWheel, PrioritizedDist,
     PythonRequirementKind, RegistryVariantsJson, implied_markers,
@@ -82,6 +82,7 @@ pub use crate::resolver::index::InMemoryIndex;
 use crate::resolver::index::ParsedVariantsJsonResponse;
 use crate::resolver::indexes::Indexes;
 use crate::resolver::package_source::PackageSource;
+use crate::resolver::prefetch::{Prefetch, Prefetches};
 pub use crate::resolver::provider::{
     DefaultResolverProvider, MetadataResponse, PackageVersionsResult, ResolverProvider,
     VariantsJsonResponse, VersionsResponse, WheelMetadataResult,
@@ -112,6 +113,7 @@ mod fork_map;
 mod index;
 mod indexes;
 mod package_source;
+mod prefetch;
 mod provider;
 mod reporter;
 mod requests;
@@ -448,6 +450,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
 
         let mut expansions = ExpansionCache::default();
         'FORK: while let Some(fork) = forked_states.pop() {
+            requests.fork()?;
             if !forked_states.is_empty() {
                 expansions.enable();
             }
@@ -491,16 +494,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
 
                         // Pre-visit all candidate packages, to allow metadata to be fetched in parallel.
                         if self.dependency_mode.is_transitive() {
-                            Self::pre_visit(
-                                state.pubgrub.partial_solution.prioritized_packages().map(
-                                    |(id, range)| (id, &state.pubgrub.package_store[id], range),
-                                ),
-                                &mut state.pre_visited,
-                                &self.urls,
-                                &self.indexes,
-                                &state.python_requirement,
-                                requests,
-                            )?;
+                            self.pre_visit(&mut state, &preferences, requests)?;
                         }
 
                         state.reprioritize_conflicts();
@@ -547,10 +541,12 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                             //
                             // With `lowest-direct`, a transitive dependency in this fork could be a
                             // direct dependency in the next, where we'd prefer the lowest version.
-                            if matches!(
-                                self.options.resolution_mode,
-                                ResolutionMode::Lowest | ResolutionMode::Highest
-                            ) {
+                            if !forked_states.is_empty()
+                                && matches!(
+                                    self.options.resolution_mode,
+                                    ResolutionMode::Lowest | ResolutionMode::Highest
+                                )
+                            {
                                 let marker = resolution
                                     .env
                                     .try_universal_markers()
@@ -1141,23 +1137,16 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
 
     /// Visit the set of [`PubGrubPackage`] candidates prior to selection. This allows us to fetch
     /// metadata for all packages in parallel.
-    fn pre_visit<'data>(
-        packages: impl Iterator<
-            Item = (
-                Id<PubGrubPackage>,
-                &'data PubGrubPackage,
-                &'data Range<Version>,
-            ),
-        >,
-        pre_visited: &mut FxHashMap<Id<PubGrubPackage>, Range<Version>>,
-        urls: &Urls,
-        indexes: &Indexes,
-        python_requirement: &PythonRequirement,
+    fn pre_visit(
+        &self,
+        state: &mut ForkState<'_>,
+        preferences: &Preferences,
         requests: &MetadataRequests,
     ) -> Result<(), ResolveError> {
         // Iterate over the potential packages, and fetch file metadata for any of them. These
         // represent our current best guesses for the versions that we _might_ select.
-        for (id, package, range) in packages {
+        for (id, range) in state.pubgrub.partial_solution.prioritized_packages() {
+            let package = &state.pubgrub.package_store[id];
             let PubGrubPackageInner::Package {
                 name,
                 kind: PackageNodeKind::Base,
@@ -1168,20 +1157,26 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             };
             // Avoid pre-visiting packages that have any URLs in any fork. At this point we can't
             // tell whether they are registry distributions or which url they use.
-            if urls.any_url(name) {
+            if self.urls.any_url(name) {
                 continue;
             }
             // Avoid visiting packages that may use an explicit index.
-            if indexes.contains_key(name) {
+            if self.indexes.contains_key(name) {
                 continue;
             }
             // Unit propagation often leaves a package's range unchanged. Although prefetching the
             // same package and range is idempotent, selecting its candidate is not free.
-            if pre_visited.get(&id) == Some(range) {
+            if state.pre_visited.get(&id) == Some(range) {
                 continue;
             }
-            pre_visited.insert(id, range.clone());
-            requests.prefetch(name, range, python_requirement)?;
+            state.pre_visited.insert(id, range.clone());
+            requests.prefetch(
+                name,
+                range,
+                &state.python_requirement,
+                preferences.get(name).cloned(),
+                &state.env,
+            )?;
         }
         Ok(())
     }
@@ -1316,6 +1311,16 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         };
 
         let version = &metadata.version;
+        validate_metadata_name(name, metadata).map_err(|err| {
+            let chain =
+                DerivationChainBuilder::from_state(id, version, pubgrub).unwrap_or_default();
+            ResolveError::Dist(
+                DistErrorKind::from_dist(&dist, &err),
+                Box::new(RequestedDist::Installable(dist.clone())),
+                chain,
+                Arc::new(err),
+            )
+        })?;
 
         // The version is incompatible with the requirement.
         if !range.contains(version) {
@@ -1489,7 +1494,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             name,
             range,
             version_maps,
-            preferences,
+            preferences.get(name),
             &self.installed_packages,
             &self.exclusions,
             index,
@@ -1823,7 +1828,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             name,
             &range,
             version_maps,
-            preferences,
+            preferences.get(name),
             &self.installed_packages,
             &self.exclusions,
             index,
@@ -2136,7 +2141,6 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     return Err(ResolveError::PackageUnavailable(name.clone()));
                 }
 
-                // Wait for the metadata to be available.
                 let response = registered.wait();
 
                 let metadata = match &*response {
@@ -2157,6 +2161,8 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                         ));
                     }
                 };
+
+                validate_metadata_name(name, metadata)?;
 
                 return Ok(self.dependencies_from_metadata(
                     expansions,
@@ -2364,8 +2370,26 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         provider: Arc<Provider>,
         request_stream: Receiver<Request>,
     ) -> Result<(), ResolveError> {
+        let mut prefetches = Prefetches::default();
         let mut response_stream = ReceiverStream::new(request_stream)
-            .map(|request| self.process_request(request, &*provider).boxed_local())
+            .map(|request| {
+                // Process fork boundaries and prefetches in channel order before
+                // `buffer_unordered` polls the requests.
+                let prefetch = match &request {
+                    Request::Fork => {
+                        prefetches.clear();
+                        None
+                    }
+                    Request::Prefetch(name, ..) => Some(prefetches.schedule(name)),
+                    Request::Package(..)
+                    | Request::Dist(_)
+                    | Request::Installed(_)
+                    | Request::VariantsJson(_)
+                    | Request::WheelVariant { .. } => None,
+                };
+                self.process_request(request, &*provider, prefetch)
+                    .boxed_local()
+            })
             // Allow as many futures as possible to start in the background.
             // Backpressure is provided by at a more granular level by `DistributionDatabase`
             // and `SourceDispatch`, as well as the bounded request channel.
@@ -2429,8 +2453,11 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         &self,
         request: Request,
         provider: &Provider,
+        prefetch: Option<Prefetch>,
     ) -> Result<Option<Response>, ResolveError> {
         match request {
+            // The fetcher already handled the fork boundary when it received the request.
+            Request::Fork => Ok(None),
             // TODO(konsti): This read stands in for a request to evaluate arbitrary providers
             // off the resolver thread.
             Request::WheelVariant { wheel, response } => {
@@ -2557,37 +2584,17 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     .boxed_local()
                     .await?;
 
-                if let MetadataResponse::Found(metadata) = &metadata {
-                    if &metadata.metadata.name != dist.name() {
-                        return Err(ResolveError::MismatchedPackageName {
-                            request: "distribution metadata",
-                            expected: dist.name().clone(),
-                            actual: metadata.metadata.name.clone(),
-                        });
-                    }
-                }
-
                 Ok(Some(Response::Dist { dist, metadata }))
             }
 
             Request::Installed(dist) => {
                 let metadata = provider.get_installed_metadata(&dist).boxed_local().await?;
 
-                if let MetadataResponse::Found(metadata) = &metadata {
-                    if &metadata.metadata.name != dist.name() {
-                        return Err(ResolveError::MismatchedPackageName {
-                            request: "installed metadata",
-                            expected: dist.name().clone(),
-                            actual: metadata.metadata.name.clone(),
-                        });
-                    }
-                }
-
                 Ok(Some(Response::Installed { dist, metadata }))
             }
 
             // Pre-fetch the package and distribution metadata.
-            Request::Prefetch(package_name, range, python_requirement) => {
+            Request::Prefetch(package_name, range, python_requirement, preferences, env) => {
                 // Wait for the package metadata to become available.
                 let versions_response = self
                     .index
@@ -2623,16 +2630,13 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     }
                 };
 
-                // We don't have access to the fork state when prefetching.
-                let env = ResolverEnvironment::universal(vec![]);
-
                 // Try to find a compatible version. If there aren't any compatible versions,
                 // short-circuit.
                 let candidate = self.selector.select(
                     &package_name,
                     &range,
                     version_map,
-                    &self.preferences,
+                    preferences.as_ref(),
                     &self.installed_packages,
                     &self.exclusions,
                     None,
@@ -2718,8 +2722,19 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
 
                 // Emit a request to fetch the metadata for this version.
                 let dist = dist.for_resolution();
+                // A later range in this fork can supersede a guess while the index request is pending.
+                // Leave the archive unregistered so a solver decision can still fetch it.
+                if matches!(dist, ResolvedDistRef::InstallableRegistrySourceDist { .. })
+                    && prefetch.is_some_and(|prefetch| prefetch.is_superseded())
+                {
+                    return Ok(None);
+                }
                 if self.index.distributions().register(dist.distribution_id()) {
                     let dist = dist.to_owned();
+
+                    // Release the snapshot so later forks can update their pins in place.
+                    drop(preferences);
+
                     if &package_name != dist.name() {
                         return Err(ResolveError::MismatchedPackageName {
                             request: "distribution",
@@ -3731,10 +3746,11 @@ fn widen_to_gap(version: &Version, known_versions: Option<&[Version]>) -> Range<
     }
 }
 
-/// Fetch the metadata for an item
+/// A message from the solver to the metadata fetcher.
 #[derive(Debug)]
-#[expect(clippy::large_enum_variant)]
 pub(crate) enum Request {
+    /// Start a new resolver fork with an independent set of prefetches.
+    Fork,
     /// A request to fetch the metadata for a package.
     Package(PackageName, Option<IndexMetadata>),
     /// A request to fetch the metadata for a built or source distribution.
@@ -3748,8 +3764,14 @@ pub(crate) enum Request {
         wheel: BuiltDist,
         response: oneshot::Sender<Option<ParsedVariantsJsonResponse>>,
     },
-    /// A request to pre-fetch the metadata for a package and the best-guess distribution.
-    Prefetch(PackageName, Range<Version>, PythonRequirement),
+    /// Prefetch metadata for the candidate favored by the requesting fork's environment and pins.
+    Prefetch(
+        PackageName,
+        Range<Version>,
+        PythonRequirement,
+        Option<PackagePreferences>,
+        ResolverEnvironment,
+    ),
 }
 
 impl<'a> From<ResolvedDistRef<'a>> for Request {
@@ -3792,6 +3814,7 @@ impl<'a> From<ResolvedDistRef<'a>> for Request {
 impl Display for Request {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Fork => f.write_str("Fork"),
             Self::Package(package_name, _) => {
                 write!(f, "Versions {package_name}")
             }
@@ -3807,7 +3830,7 @@ impl Display for Request {
             Self::WheelVariant { wheel, .. } => {
                 write!(f, "Variant metadata `{}`", wheel.wheel_filename())
             }
-            Self::Prefetch(package_name, range, _) => {
+            Self::Prefetch(package_name, range, ..) => {
                 write!(f, "Prefetch {package_name} {range}")
             }
         }
@@ -4309,6 +4332,23 @@ pub(crate) struct VersionFork {
     id: Id<PubGrubPackage>,
     /// The initial version to set for the selected package in the fork.
     version: Option<Version>,
+}
+
+/// Verify that the metadata belongs to the selected package.
+///
+/// A prefetch or another requirement for the same URL may have registered the metadata
+/// before the solver selected this package.
+fn validate_metadata_name(
+    name: &PackageName,
+    metadata: &Metadata,
+) -> Result<(), uv_distribution::Error> {
+    if &metadata.name != name {
+        return Err(uv_distribution::Error::WheelMetadataNameMismatch {
+            given: name.clone(),
+            metadata: metadata.name.clone(),
+        });
+    }
+    Ok(())
 }
 
 /// Enrich a [`ResolveError`] with additional information about why a given package was included.
