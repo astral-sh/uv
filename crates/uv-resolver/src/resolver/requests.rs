@@ -94,11 +94,11 @@ impl RegisteredMetadata<'_> {
         if let MetadataResponse::Found(archive) = &*response
             && &archive.metadata.name != name
         {
-            return Err(ResolveError::MismatchedPackageName {
-                request: "distribution metadata",
-                expected: name.clone(),
-                actual: archive.metadata.name.clone(),
-            });
+            return Err(uv_distribution::Error::WheelMetadataNameMismatch {
+                given: name.clone(),
+                metadata: archive.metadata.name.clone(),
+            }
+            .into());
         }
         Ok(response)
     }
