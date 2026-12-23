@@ -2153,7 +2153,18 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                 let response = registered.wait();
 
                 let metadata = match &*response {
-                    MetadataResponse::Found(archive) => &archive.metadata,
+                    MetadataResponse::Found(archive) => {
+                        // A prefetch can register the wheel before the solver requests it.
+                        // Check its metadata against the package we actually selected.
+                        if &archive.metadata.name != name {
+                            return Err(ResolveError::MismatchedPackageName {
+                                request: "distribution metadata",
+                                expected: name.clone(),
+                                actual: archive.metadata.name.clone(),
+                            });
+                        }
+                        &archive.metadata
+                    }
                     MetadataResponse::Unavailable(reason) => {
                         return Ok(Dependencies::Unavailable(
                             self.record_unavailable_metadata(name, version, reason),
