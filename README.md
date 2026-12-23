@@ -1,7 +1,7 @@
 # uv
 
-<a href="https://pypi.python.org/pypi/uv"><img src="https://img.shields.io/pypi/v/uv.svg" alt="Latest PyPI version" /></a>
-<a href="https://pypi.python.org/pypi/uv"><img src="https://img.shields.io/pypi/pyversions/uv.svg" alt="Supported Python versions" /></a>
+<a href="https://pypi.org/project/uv/"><img src="https://img.shields.io/pypi/v/uv.svg" alt="Latest PyPI version" /></a>
+<a href="https://pypi.org/project/uv/"><img src="https://img.shields.io/pypi/pyversions/uv.svg" alt="Supported Python versions" /></a>
 <a href="https://discord.gg/astral-sh"><img src="https://img.shields.io/badge/Discord-%235865F2.svg?logo=discord&logoColor=white" alt="Discord" /></a>
 
 An extremely fast Python package and project manager, written in Rust.
