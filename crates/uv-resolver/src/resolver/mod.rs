@@ -552,10 +552,12 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                             //
                             // With `lowest-direct`, a transitive dependency in this fork could be a
                             // direct dependency in the next, where we'd prefer the lowest version.
-                            if matches!(
-                                self.options.resolution_mode,
-                                ResolutionMode::Lowest | ResolutionMode::Highest
-                            ) {
+                            if !forked_states.is_empty()
+                                && matches!(
+                                    self.options.resolution_mode,
+                                    ResolutionMode::Lowest | ResolutionMode::Highest
+                                )
+                            {
                                 let marker = resolution
                                     .env
                                     .try_universal_markers()
