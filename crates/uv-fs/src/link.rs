@@ -1005,7 +1005,10 @@ fn try_hardlink_file(src: &Path, dst: &Path) -> io::Result<()> {
             // Linking a copy before renaming avoids the unlikely race where another process could
             // exhaust the fresh inode's links between the rename and our link.
             fs_err::hard_link(temp.path(), dst)?;
-            fs_err::rename(temp.path(), src)?;
+            // The destination already links to the copy, even if Windows denies the rename.
+            if let Err(err) = fs_err::rename(temp.path(), src) {
+                debug!("Failed to replace the source after reaching the hardlink limit: {err}");
+            }
             Ok(())
         }
         Err(err) => Err(err),
