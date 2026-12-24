@@ -12,22 +12,14 @@ $ cargo add uv-netrc
 ```ignore
 use uv_netrc::Netrc;
 
-// ...
-
-let nrc = Netrc::new().unwrap();
-
-// ...
-println!(
-    "login = {}\naccount = {}\npassword = {}",
-    nrc.hosts["my.host"].login,
-    nrc.hosts["my.host"].account,
-    nrc.hosts["my.host"].password,
-);
+let netrc = Netrc::new()?;
+let password = netrc.hosts.get("my.host").map(|auth| auth.password.expose());
 ```
 
 */
 
 pub use netrc::{Authenticator, Netrc};
+use std::borrow::Cow;
 use std::fs;
 use std::io;
 use std::io::ErrorKind;
@@ -35,6 +27,8 @@ use std::io::ErrorKind;
 use std::iter::repeat;
 use std::path::{Path, PathBuf};
 use std::result;
+
+use uv_secret::Secret;
 
 mod lex;
 mod netrc;
@@ -76,12 +70,15 @@ impl Netrc {
         reason = "Preserve the upstream I/O error surface."
     )]
     pub fn from_file(file: &Path) -> Result<Self> {
-        String::from_utf8_lossy(&fs::read(file)?)
-            .parse()
-            .map_err(|e| Error::Parsing {
-                parser: e,
-                filename: file.display().to_string(),
-            })
+        let bytes = Secret::from(fs::read(file)?);
+        match String::from_utf8_lossy(bytes.expose()) {
+            Cow::Borrowed(content) => content.parse(),
+            Cow::Owned(content) => Secret::from(content).expose().parse(),
+        }
+        .map_err(|parser| Error::Parsing {
+            parser,
+            filename: file.display().to_string(),
+        })
     }
 
     /// Search a netrc file.

@@ -202,7 +202,7 @@ impl Credentials {
 
         Some(Self::Basic {
             username: Username::new(Some(entry.login.clone())),
-            password: Some(Password::new(entry.password.clone())),
+            password: Some(Password(entry.password.clone())),
         })
     }
 
