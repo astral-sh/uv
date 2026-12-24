@@ -55,6 +55,9 @@ pub(crate) struct PubGrubReportFormatter<'a> {
 
     /// The compatible tags for the resolution.
     pub(crate) tags: Option<&'a Tags>,
+
+    /// The package whose entire version range is ruled out by the report's final conclusion.
+    pub(crate) concluded_package: Option<&'a PubGrubPackage>,
 }
 
 /// Render a PubGrub report without recursive tree traversal.
@@ -68,8 +71,16 @@ pub(crate) fn report(
     match derivation_tree {
         DerivationTree::External(external) => formatter.format_external(external),
         DerivationTree::Derived(derived) => {
+            let concluded_package = match derived.terms.iter().exactly_one().ok() {
+                Some((package, Term::Positive(range))) if range == &Range::full() => Some(package),
+                _ => None,
+            };
+            let formatter = PubGrubReportFormatter {
+                concluded_package,
+                ..*formatter
+            };
             let mut reporter = IterativeReporter::default();
-            reporter.build(derived, formatter);
+            reporter.build(derived, &formatter);
             reporter.lines.join("\n")
         }
     }
@@ -272,6 +283,22 @@ impl ReportFormatter<PubGrubPackage, Range<Version>, UnavailableReason>
                     );
                 }
 
+                if let Some(member) = self.format_workspace_member(package)
+                    && let Some(included_versions) = package
+                        .name()
+                        .and_then(|name| self.included_versions.get(name))
+                    && let Some(version) = included_versions.first()
+                    && included_versions.len() == 1
+                {
+                    let range = Range::singleton(version.clone());
+                    let availability = self.availability_range(package, &range);
+                    return if self.is_single_project_workspace() {
+                        format!("only {member} ({availability}) is available")
+                    } else {
+                        format!("only {availability} is available")
+                    };
+                }
+
                 if set == &Range::full() {
                     format!("there are no versions of {package}")
                 } else if set.as_singleton().is_some() {
@@ -291,10 +318,14 @@ impl ReportFormatter<PubGrubPackage, Range<Version>, UnavailableReason>
                         return format!("there are no versions of {package}");
                     }
                     if range.iter().count() == 1 {
-                        format!(
-                            "only {} is available",
-                            self.availability_range(package, &range)
-                        )
+                        let availability = self.availability_range(package, &range);
+                        if let Some(member) = self.format_workspace_member(package)
+                            && self.is_single_project_workspace()
+                        {
+                            format!("only {member} ({availability}) is available")
+                        } else {
+                            format!("only {availability} is available")
+                        }
                     } else {
                         format!(
                             "only the following versions of {} {}",
@@ -396,10 +427,18 @@ impl ReportFormatter<PubGrubPackage, Range<Version>, UnavailableReason>
             [(package, Term::Positive(range))]
                 if matches!(&**(*package), PubGrubPackageInner::Package { .. }) =>
             {
-                if let Some(member) = self.format_workspace_member(package) {
-                    format!("{member}'s requirements are unsatisfiable")
-                } else {
-                    format!("{} cannot be used", self.compatible_range(package, range))
+                match self.format_workspace_member(package) {
+                    Some(_)
+                        if self.concluded_package == Some(*package)
+                            && range.as_singleton().is_some() =>
+                    {
+                        format!(
+                            "{} cannot be used",
+                            PackageRange::compatibility(package, range, None)
+                        )
+                    }
+                    Some(member) => format!("{member}'s requirements are unsatisfiable"),
+                    None => format!("{} cannot be used", self.compatible_range(package, range)),
                 }
             }
             [(package, Term::Negative(range))]
@@ -660,13 +699,13 @@ impl PubGrubReportFormatter<'_> {
         PackageRange::compatibility(package, range, Some(self))
     }
 
-    /// Create a [`PackageRange::dependency`] display with this formatter attached.
+    /// Create a [`PackageRange::root_dependency`] display with this formatter attached.
     fn dependency_range<'a>(
         &'a self,
         package: &'a PubGrubPackage,
         range: &'a Range<Version>,
     ) -> PackageRange<'a> {
-        PackageRange::dependency(package, range, Some(self))
+        PackageRange::root_dependency(package, range, Some(self))
     }
 
     /// Create a [`PackageRange::availability`] display with this formatter attached.
@@ -2581,6 +2620,7 @@ impl PackageTerm<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PackageRangeKind {
     Dependency,
+    RootDependency,
     Compatibility,
     Available,
 }
@@ -2617,6 +2657,19 @@ impl PackageRange<'_> {
             package,
             range,
             kind: PackageRangeKind::Dependency,
+            formatter,
+        }
+    }
+
+    fn root_dependency<'a>(
+        package: &'a PubGrubPackage,
+        range: &'a Range<Version>,
+        formatter: Option<&'a PubGrubReportFormatter<'a>>,
+    ) -> PackageRange<'a> {
+        PackageRange {
+            package,
+            range,
+            kind: PackageRangeKind::RootDependency,
             formatter,
         }
     }
@@ -2768,8 +2821,13 @@ impl std::fmt::Display for PackageRange<'_> {
         {
             return write!(f, "{root}");
         }
-        // Exit early for workspace members, only a single version is available
-        if let Some(member) = self
+        // Exit early for workspace members in compatibility and root-dependency ranges, since only
+        // a single version is available. Preserve the version range for non-root dependency and
+        // availability ranges.
+        if matches!(
+            self.kind,
+            PackageRangeKind::Compatibility | PackageRangeKind::RootDependency
+        ) && let Some(member) = self
             .formatter
             .and_then(|formatter| formatter.format_workspace_member(self.package))
         {
@@ -2798,7 +2856,9 @@ impl std::fmt::Display for PackageRange<'_> {
 
         if segments.len() > 1 {
             match self.kind {
-                PackageRangeKind::Dependency => write!(f, "one of:")?,
+                PackageRangeKind::Dependency | PackageRangeKind::RootDependency => {
+                    write!(f, "one of:")?;
+                }
                 PackageRangeKind::Compatibility => write!(f, "all of:")?,
                 PackageRangeKind::Available => write!(f, "are available:")?,
             }
@@ -2809,7 +2869,9 @@ impl std::fmt::Display for PackageRange<'_> {
             }
             match (lower_bound, upper_bound) {
                 (Bound::Unbounded, Bound::Unbounded) => match self.kind {
-                    PackageRangeKind::Dependency => write!(f, "{package}")?,
+                    PackageRangeKind::Dependency | PackageRangeKind::RootDependency => {
+                        write!(f, "{package}")?;
+                    }
                     PackageRangeKind::Compatibility => write!(f, "all versions of {package}")?,
                     PackageRangeKind::Available => write!(f, "{package}")?,
                 },
@@ -3021,6 +3083,7 @@ mod tests {
                 python_requirement: &self.python_requirement,
                 workspace_members: &self.workspace_members,
                 tags: None,
+                concluded_package: None,
             }
         }
     }

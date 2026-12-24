@@ -40534,6 +40534,46 @@ fn lock_no_build_dynamic_metadata() -> Result<()> {
     Ok(())
 }
 
+/// A registry dependency brings the project back into the graph with a conflicting version
+/// requirement. Two releases exercise the combined dependency range in the diagnostic.
+#[cfg(feature = "test-universal")]
+#[test]
+fn project_cycle_version_mismatch() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.bar.versions."0.1.0"]
+        requires = ["foo>=1.0.0"]
+        sdist = false
+
+        [packages.bar.versions."0.2.0"]
+        requires = ["foo>=1.0.0"]
+        sdist = false
+    "#})?;
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "foo"
+        version = "0.0.0"
+        requires-python = ">=3.12"
+        dependencies = ["bar"]
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--index-url")
+        .arg(server.index_url()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because all versions of bar depend on foo>=1.0.0 and your project depends on bar, we can conclude that foo==0.0.0 cannot be used.
+             And because only your project (foo==0.0.0) is available, we can conclude that your project's requirements are unsatisfiable.
+
+    hint: The package `bar` depends on the package `foo` but the name is shadowed by your project. Consider changing the name of the project.
+    ");
+
+    Ok(())
+}
+
 #[cfg(feature = "test-universal")]
 #[test]
 fn lock_self_compatible() -> Result<()> {

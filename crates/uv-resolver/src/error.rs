@@ -778,6 +778,7 @@ impl NoSolutionError {
             python_requirement: &self.python_requirement,
             workspace_members: &self.workspace_members,
             tags: self.tags.as_ref(),
+            concluded_package: None,
         };
 
         // Transform the error tree for reporting
@@ -1472,23 +1473,57 @@ fn is_workspace_member(
     workspace_members.contains(name)
 }
 
-/// Given a [`DerivationTree`], collapse any `NoVersion` incompatibilities for workspace members
-/// to avoid saying things like "only <workspace-member>==0.1.0 is available".
+/// Keep workspace member availability when it explains a dependency on that member.
+/// A workspace member's own dependency already applies to its only version, so pairing it
+/// with the member's availability would just repeat the dependency as a conclusion.
 fn collapse_no_versions_of_workspace_members(
     tree: ErrorTree,
     workspace_members: &BTreeSet<PackageName>,
 ) -> ErrorTree {
+    // Collect workspace members that are depended on by a non-root package.
+    let mut external_dependencies = FxHashSet::default();
+    let mut stack = vec![&tree];
+    while let Some(node) = stack.pop() {
+        match node {
+            DerivationTree::External(External::FromDependencyOf(package, _, dependency, _)) => {
+                if !matches!(&**package, PubGrubPackageInner::Root(_))
+                    && package.name_no_root() != dependency.name_no_root()
+                    && is_workspace_member(dependency, workspace_members)
+                    && let Some(name) = dependency.name()
+                {
+                    external_dependencies.insert(name.clone());
+                }
+            }
+            DerivationTree::External(_) => {}
+            DerivationTree::Derived(derived) => {
+                stack.push(&derived.cause1);
+                stack.push(&derived.cause2);
+            }
+        }
+    }
+
+    let should_collapse = |member: &PubGrubPackage, other: &ErrorTree| {
+        is_workspace_member(member, workspace_members)
+            && (matches!(
+                other,
+                DerivationTree::External(External::FromDependencyOf(package, _, dependency, _))
+                    if package == member || package.name_no_root() == dependency.name_no_root()
+            ) || member
+                .name()
+                .is_some_and(|name| !external_dependencies.contains(name)))
+    };
+
     map_derivation_tree(
         tree,
         DerivationTree::External,
         |metadata, cause1, cause2| {
             if let DerivationTree::External(External::NoVersions(package, _)) = &cause1
-                && is_workspace_member(package, workspace_members)
+                && should_collapse(package, &cause2)
             {
                 return cause2;
             }
             if let DerivationTree::External(External::NoVersions(package, _)) = &cause2
-                && is_workspace_member(package, workspace_members)
+                && should_collapse(package, &cause1)
             {
                 return cause1;
             }
