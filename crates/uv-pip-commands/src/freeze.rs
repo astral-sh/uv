@@ -17,6 +17,7 @@ use uv_python_types::{
     EnvironmentPreference, Prefix, PythonArchitecture, PythonPreference, PythonRequest,
     SystemPythonRequest, Target,
 };
+use uv_redacted::policy::Stripped;
 
 use crate::reporters::report_target_environment;
 use uv_command_support::ExitStatus;
@@ -101,10 +102,12 @@ pub fn pip_freeze(
                 format!("{}=={}", dist.name().bold(), dist.version)
             }
             InstalledDistKind::Url(dist) => {
+                // Requirement output needs signed query values to fetch the source again.
+                let url = dist.url.with_policy_ref(Stripped).to_serialized_string();
                 if dist.editable {
-                    format!("-e {}", dist.url)
+                    format!("-e {url}")
                 } else {
-                    format!("{} @ {}", dist.name().bold(), dist.url)
+                    format!("{} @ {url}", dist.name().bold())
                 }
             }
             InstalledDistKind::EggInfoFile(dist) => {
