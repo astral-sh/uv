@@ -129,7 +129,7 @@ fn get() -> Preview {
     }
 }
 
-/// The implementation used for asynchronous ZIP reads.
+/// The implementation used for asynchronous ZIP reads and writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZipBackend {
     AsyncZip,
@@ -509,8 +509,10 @@ pub enum PreviewFeature {
     /// Editing a hardlinked file in place also changes the cached file. An explicit
     /// [`link-mode`](../reference/settings.md#link-mode) takes precedence.
     HardlinkBinaries,
-    /// Use `zip-codec` for ZIP extraction and zipapp detection.
+    /// Use `zip-codec` for ZIP extraction, zipapp detection, and wheel builds.
     /// The decoder checks ZIP framing and supports stored and DEFLATE entries.
+    /// The encoder writes ZIP64 archives. Windows launchers use this encoder on Python 3.13
+    /// and later, where `zipimport` supports ZIP64.
     ZipCodec,
 }
 

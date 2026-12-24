@@ -54,6 +54,7 @@ toml = { workspace = true }
 tracing = { workspace = true }
 version-ranges = { workspace = true }
 walkdir = { workspace = true }
+zip-codec = { workspace = true }
 
 [lints]
 workspace = true
