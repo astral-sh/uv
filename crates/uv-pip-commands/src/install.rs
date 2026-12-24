@@ -472,7 +472,11 @@ pub async fn pip_install(
     };
 
     let build_hasher = if let Some(build_hash_checking) = build_hash_checking {
-        HashStrategy::from_constraints(&build_constraints, Some(&marker_env), build_hash_checking)?
+        HashStrategy::from_constraints(
+            &build_constraints,
+            Some(&interpreter.to_resolver_marker_environment()),
+            build_hash_checking,
+        )?
     } else {
         HashStrategy::default()
     };
