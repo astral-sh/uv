@@ -2,6 +2,8 @@
 use std::fs::Permissions;
 #[cfg(target_os = "macos")]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::time::Duration;
 
 use anyhow::Result;
 use assert_cmd::prelude::*;
@@ -95,6 +97,29 @@ fn clean_symlinked_tag() -> Result<()> {
 
     hint: Use `--force` to skip the cache tag check
     ");
+    assert_eq!(fs_err::read_to_string(&sentinel)?, "keep");
+    Ok(())
+}
+
+/// A FIFO at the tag path must be rejected without waiting for a writer.
+#[cfg(unix)]
+#[test]
+fn clean_fifo_tag() -> Result<()> {
+    let mut context = uv_test::test_context!("3.12");
+    context.cache_dir = context.temp_dir.child("unrelated");
+    let sentinel = context.cache_dir.child("keep.txt");
+    sentinel.write_str("keep")?;
+    context
+        .assert_command("import os; os.mkfifo('unrelated/CACHEDIR.TAG')")
+        .success();
+
+    assert_cmd::Command::from_std(context.clean())
+        .timeout(Duration::from_secs(10))
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains(
+            "does not have a valid `CACHEDIR.TAG` file",
+        ));
     assert_eq!(fs_err::read_to_string(&sentinel)?, "keep");
     Ok(())
 }
