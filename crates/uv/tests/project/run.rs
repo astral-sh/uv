@@ -3055,6 +3055,34 @@ fn run_no_sync_env_var() -> Result<()> {
 }
 
 #[test]
+fn run_uv_lock_requirements() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("action.py").write_str(indoc! {r#"
+        # /// script
+        # requires-python = ">=3.12"
+        # dependencies = []
+        # ///
+        print("ok")
+    "#})?;
+    context
+        .lock()
+        .args(["--script", "action.py", "--offline"])
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.run().args([
+        "--no-project", "--offline", "--with-requirements", "action.py.lock",
+        "python", "-c", "print('should not run')",
+    ]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Expected `requirements.txt` format, but `action.py.lock` appears to be a uv lockfile. Run `uv export -o requirements.txt` in the project directory or `uv export --script <script> -o requirements.txt` for a script.
+    ");
+
+    Ok(())
+}
+
+#[test]
 fn run_empty_requirements_txt() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 

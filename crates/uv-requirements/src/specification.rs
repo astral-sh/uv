@@ -46,9 +46,12 @@ use uv_distribution_types::{
     UnresolvedRequirementSpecification,
 };
 use uv_fs::{CWD, Simplified};
+use uv_lock::Lock;
 use uv_normalize::{ExtraName, PackageName, PipGroupName};
 use uv_pypi_types::PyProjectToml;
-use uv_requirements_txt::{RequirementsTxt, RequirementsTxtRequirement, SourceCache};
+use uv_requirements_txt::{
+    RequirementsTxt, RequirementsTxtFileError, RequirementsTxtRequirement, SourceCache,
+};
 use uv_scripts::{OverrideDependency, Pep723Metadata};
 use uv_warnings::warn_user;
 
@@ -274,7 +277,8 @@ impl RequirementsSpecification {
 
                 let requirements_txt =
                     RequirementsTxt::parse_with_cache(input.clone(), &*CWD, client_builder, cache)
-                        .await?;
+                        .await
+                        .map_err(|error| diagnose_uv_lockfile(input, cache, error))?;
 
                 if requirements_txt == RequirementsTxt::default() {
                     warn_user!(
@@ -395,7 +399,8 @@ impl RequirementsSpecification {
                         client_builder,
                         cache,
                     )
-                    .await?;
+                    .await
+                    .map_err(|error| diagnose_uv_lockfile(input, cache, error))?;
 
                     if requirements_txt == RequirementsTxt::default() {
                         match input {
@@ -750,6 +755,32 @@ pub struct GroupsSpecification {
     pub root: PathBuf,
     /// The enabled groups.
     pub groups: Vec<PipGroupName>,
+}
+
+fn diagnose_uv_lockfile(
+    input: &RequirementsInput,
+    cache: &SourceCache,
+    error: RequirementsTxtFileError,
+) -> anyhow::Error {
+    // Inspect only the top-level input so errors in included files retain their context.
+    if cache
+        .get(input)
+        .is_some_and(|content| Lock::from_toml_for_inspection(content).is_ok())
+    {
+        let source = match input {
+            RequirementsInput::Stdin => "stdin (`-`)".to_owned(),
+            RequirementsInput::Local(_) | RequirementsInput::Remote(_) => {
+                format!("`{}`", input.user_display())
+            }
+        };
+        anyhow::anyhow!(
+            "Expected `requirements.txt` format, but {source} appears to be a uv lockfile. \
+             Run `uv export -o requirements.txt` in the project directory or \
+             `uv export --script <script> -o requirements.txt` for a script."
+        )
+    } else {
+        error.into()
+    }
 }
 
 /// Read the contents of a requirements input.

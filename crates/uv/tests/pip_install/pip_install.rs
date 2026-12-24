@@ -33,6 +33,7 @@ use uv_cache::CacheBucket;
 use uv_extract::dirhash::{ArchiveDigest, dirhash_path};
 use uv_fs::{PortablePath, Simplified};
 use uv_install_wheel::validate_and_heal_record;
+use uv_lock::Lock;
 use uv_python_interpreter::PyVenvConfiguration;
 use uv_redacted::SafeUrl;
 use uv_static::EnvVars;
@@ -493,6 +494,386 @@ fn requirement_file_paths_from_environment() -> Result<()> {
     Checked in [TIME]
     "
     );
+
+    Ok(())
+}
+
+const SCRIPT_LOCK: &str = indoc! {r#"
+    version = 1
+    revision = 5
+    requires-python = ">=3.12"
+"#};
+
+/// A script with no dependencies has a lockfile without any package entries.
+#[test]
+fn uv_lock_requirements_script() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("action.py").write_str(indoc! {r#"
+        # /// script
+        # requires-python = ">=3.12"
+        # dependencies = []
+        # ///
+        print("ok")
+    "#})?;
+    context
+        .lock()
+        .args(["--script", "action.py", "--offline"])
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .assert()
+        .success();
+    let lock_content = context.read("action.py.lock");
+    assert_eq!(lock_content, SCRIPT_LOCK);
+    Lock::from_toml(&lock_content)?;
+
+    uv_snapshot!(context.pip_install().args(["--offline", "-r", "action.py.lock"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Expected `requirements.txt` format, but `action.py.lock` appears to be a uv lockfile. Run `uv export -o requirements.txt` in the project directory or `uv export --script <script> -o requirements.txt` for a script.
+    ");
+
+    context
+        .temp_dir
+        .child("renamed lock.txt")
+        .write_str(&lock_content)?;
+    uv_snapshot!(context.pip_install().args(["--offline", "-r", "renamed lock.txt"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Expected `requirements.txt` format, but `renamed lock.txt` appears to be a uv lockfile. Run `uv export -o requirements.txt` in the project directory or `uv export --script <script> -o requirements.txt` for a script.
+    ");
+
+    Ok(())
+}
+
+/// Extensionless inputs go through PEP 723 detection before requirements parsing.
+#[test]
+fn uv_lock_requirements_extensionless() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let reordered = indoc! {r#"
+        # Script dependencies
+        requires-python = ">=3.12"
+        revision = 5
+        version = 1
+    "#}
+    .replace('\n', "\r\n");
+    Lock::from_toml(&reordered)?;
+    context.temp_dir.child("input").write_str(&reordered)?;
+    uv_snapshot!(context.pip_install().args(["--offline", "-r", "input"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Expected `requirements.txt` format, but `input` appears to be a uv lockfile. Run `uv export -o requirements.txt` in the project directory or `uv export --script <script> -o requirements.txt` for a script.
+    ");
+
+    Ok(())
+}
+
+#[test]
+fn uv_lock_requirements_stdin() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheel = context
+        .workspace_root
+        .join("test/links/ok-1.0.0-py3-none-any.whl");
+    context
+        .pip_install()
+        .arg("--offline")
+        .arg(wheel)
+        .assert()
+        .success();
+
+    let input = context.temp_dir.child("stdin");
+    input.write_str("ok==1.0.0\n")?;
+    uv_snapshot!(context.pip_install()
+        .args(["--offline", "-r", "-"])
+        .stdin(File::open(input.path())?.into_file()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Checked 1 package in [TIME]
+    ");
+
+    input.write_str("requests=>2\n")?;
+    uv_snapshot!(context.pip_install()
+        .args(["--offline", "-r", "-"])
+        .stdin(File::open(input.path())?.into_file()), @r#"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Couldn't parse requirement in `-` at position 0
+      cause: no such comparison operator "=>", must be one of ~= == != <= >= < > ===
+             requests=>2
+                     ^^^
+    "#);
+
+    input.write_str(SCRIPT_LOCK)?;
+    uv_snapshot!(context.pip_install()
+        .args(["--offline", "-r", "-"])
+        .stdin(File::open(input.path())?.into_file()), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Expected `requirements.txt` format, but stdin (`-`) appears to be a uv lockfile. Run `uv export -o requirements.txt` in the project directory or `uv export --script <script> -o requirements.txt` for a script.
+    ");
+
+    Ok(())
+}
+
+#[test]
+fn uv_lock_requirements_project() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+    "#})?;
+    context.lock().arg("--offline").assert().success();
+    let lock = context.read("uv.lock");
+    Lock::from_toml(&lock)?;
+
+    uv_snapshot!(context.pip_install().args(["--offline", "-r", "uv.lock"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Expected `requirements.txt` format, but `uv.lock` appears to be a uv lockfile. Run `uv export -o requirements.txt` in the project directory or `uv export --script <script> -o requirements.txt` for a script.
+    ");
+
+    // Recognizing the format doesn't require enabling the lockfile's preview features.
+    context
+        .temp_dir
+        .child("preview.lock")
+        .write_str(&formatdoc! {r#"
+        requires-preview-features = ["future-feature"]
+        {lock}"#})?;
+    uv_snapshot!(context.pip_install().args(["--offline", "-r", "preview.lock"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Expected `requirements.txt` format, but `preview.lock` appears to be a uv lockfile. Run `uv export -o requirements.txt` in the project directory or `uv export --script <script> -o requirements.txt` for a script.
+    ");
+
+    Ok(())
+}
+
+#[test]
+fn uv_lock_requirements_auxiliary() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("action.py.lock")
+        .write_str(SCRIPT_LOCK)?;
+    let wheel = context
+        .workspace_root
+        .join("test/links/ok-1.0.0-py3-none-any.whl");
+    context
+        .pip_install()
+        .arg("--offline")
+        .arg(wheel)
+        .assert()
+        .success();
+    context
+        .temp_dir
+        .child("invalid.txt")
+        .write_str("requests=>2\n")?;
+    uv_snapshot!(context.pip_install()
+        .args(["--offline", "ok==1.0.0", "-c", "invalid.txt"]), @r#"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Couldn't parse requirement in `invalid.txt` at position 0
+      cause: no such comparison operator "=>", must be one of ~= == != <= >= < > ===
+             requests=>2
+                     ^^^
+    "#);
+
+    uv_snapshot!(context.pip_install()
+        .args(["--offline", "ok==1.0.0", "--override", "invalid.txt"]), @r#"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Couldn't parse requirement in `invalid.txt` at position 0
+      cause: no such comparison operator "=>", must be one of ~= == != <= >= < > ===
+             requests=>2
+                     ^^^
+    "#);
+
+    uv_snapshot!(context.pip_install()
+        .args(["--offline", "ok==1.0.0", "-c", "action.py.lock"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Expected `requirements.txt` format, but `action.py.lock` appears to be a uv lockfile. Run `uv export -o requirements.txt` in the project directory or `uv export --script <script> -o requirements.txt` for a script.
+    ");
+
+    uv_snapshot!(context.pip_install()
+        .args(["--offline", "ok==1.0.0", "--override", "action.py.lock"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Expected `requirements.txt` format, but `action.py.lock` appears to be a uv lockfile. Run `uv export -o requirements.txt` in the project directory or `uv export --script <script> -o requirements.txt` for a script.
+    ");
+
+    uv_snapshot!(context.pip_install()
+        .args(["--offline", "ok==1.0.0", "--exclude", "action.py.lock"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Expected `requirements.txt` format, but `action.py.lock` appears to be a uv lockfile. Run `uv export -o requirements.txt` in the project directory or `uv export --script <script> -o requirements.txt` for a script.
+    ");
+
+    uv_snapshot!(context.pip_install()
+        .args(["--offline", "ok==1.0.0", "--build-constraint", "action.py.lock"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Expected `requirements.txt` format, but `action.py.lock` appears to be a uv lockfile. Run `uv export -o requirements.txt` in the project directory or `uv export --script <script> -o requirements.txt` for a script.
+    ");
+
+    Ok(())
+}
+
+#[test]
+fn uv_lock_requirements_fallback() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("action.py.lock")
+        .write_str(SCRIPT_LOCK)?;
+
+    // The outer requirements file identifies the include that led to the lockfile.
+    context
+        .temp_dir
+        .child("requirements.txt")
+        .write_str("-r action.py.lock\n")?;
+    uv_snapshot!(context.pip_install().args(["--offline", "-r", "requirements.txt"]), @r#"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Error parsing included file in `requirements.txt` at position 0
+      cause: Couldn't parse requirement in `action.py.lock` at position 0
+      cause: no such comparison operator "=", must be one of ~= == != <= >= < > ===
+             version = 1
+                     ^^^
+    "#);
+
+    context
+        .temp_dir
+        .child("damaged.lock")
+        .write_str(&format!("{SCRIPT_LOCK}broken = [\n"))?;
+    uv_snapshot!(context.pip_install().args(["--offline", "-r", "damaged.lock"]), @r#"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Couldn't parse requirement in `damaged.lock` at position 0
+      cause: no such comparison operator "=", must be one of ~= == != <= >= < > ===
+             version = 1
+                     ^^^
+    "#);
+
+    context
+        .temp_dir
+        .child("future.lock")
+        .write_str(&SCRIPT_LOCK.replacen("version = 1", "version = 999", 1))?;
+    uv_snapshot!(context.pip_install().args(["--offline", "-r", "future.lock"]), @r#"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Couldn't parse requirement in `future.lock` at position 0
+      cause: no such comparison operator "=", must be one of ~= == != <= >= < > ===
+             version = 999
+                     ^^^^^
+    "#);
+
+    context
+        .temp_dir
+        .child("version-only.lock")
+        .write_str("version = 1\n")?;
+    uv_snapshot!(context.pip_install().args(["--offline", "-r", "version-only.lock"]), @r#"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Couldn't parse requirement in `version-only.lock` at position 0
+      cause: no such comparison operator "=", must be one of ~= == != <= >= < > ===
+             version = 1
+                     ^^^
+    "#);
+
+    context
+        .temp_dir
+        .child("foreign.lock")
+        .write_str(indoc! {r#"
+            version = 1
+            [[package]]
+            name = "foreign"
+        "#})?;
+    uv_snapshot!(context.pip_install().args(["--offline", "-r", "foreign.lock"]), @r#"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Couldn't parse requirement in `foreign.lock` at position 0
+      cause: no such comparison operator "=", must be one of ~= == != <= >= < > ===
+             version = 1
+                     ^^^
+    "#);
+
+    context
+        .temp_dir
+        .child("invalid.txt")
+        .write_str("requests=>2\n")?;
+    uv_snapshot!(context.pip_install().args(["--offline", "-r", "invalid.txt"]), @r#"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Couldn't parse requirement in `invalid.txt` at position 0
+      cause: no such comparison operator "=>", must be one of ~= == != <= >= < > ===
+             requests=>2
+                     ^^^
+    "#);
+
+    Ok(())
+}
+
+#[test]
+fn uv_lock_requirements_valid_names() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheel = context
+        .workspace_root
+        .join("test/links/ok-1.0.0-py3-none-any.whl");
+    context
+        .pip_install()
+        .arg("--offline")
+        .arg(wheel)
+        .assert()
+        .success();
+
+    let ordinary = "ok==1.0.0\n";
+    context
+        .temp_dir
+        .child("requirements.txt")
+        .write_str(ordinary)?;
+    uv_snapshot!(context.pip_install().args(["--offline", "-r", "requirements.txt"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Checked 1 package in [TIME]
+    ");
+
+    context.temp_dir.child("uv.lock").write_str(ordinary)?;
+    uv_snapshot!(context.pip_install().args(["--offline", "-r", "uv.lock"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Checked 1 package in [TIME]
+    ");
+
+    context
+        .temp_dir
+        .child("action.py.lock")
+        .write_str(ordinary)?;
+    uv_snapshot!(context.pip_install().args(["--offline", "-r", "action.py.lock"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Checked 1 package in [TIME]
+    ");
+
+    context.temp_dir.child("empty.lock").write_str("")?;
+    uv_snapshot!(context.pip_install().args(["--offline", "-r", "empty.lock"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    warning: Requirements file `empty.lock` does not contain any dependencies
+    Checked in [TIME]
+    ");
+
+    context
+        .temp_dir
+        .child("empty.lock")
+        .write_str("# No dependencies\n")?;
+    uv_snapshot!(context.pip_install().args(["--offline", "-r", "empty.lock"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    warning: Requirements file `empty.lock` does not contain any dependencies
+    Checked in [TIME]
+    ");
 
     Ok(())
 }
