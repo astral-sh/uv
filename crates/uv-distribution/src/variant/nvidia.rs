@@ -45,7 +45,7 @@ const MIN_COMPUTE_CAPABILITY: (u8, u8) = (5, 0);
 const MAX_CUDA_VERSION_VALUES: usize = 1_024;
 
 // TODO(konsti): Move the NVIDIA variant provider into its own crate.
-/// The vendored implementation of `nvidia-variant-provider` 0.0.1.
+/// The vendored implementation of `nvidia-variant-provider` 0.0.2.
 ///
 /// # Variant properties
 ///
@@ -145,9 +145,9 @@ impl NvidiaVariantProvider {
         )?))
     }
 
-    /// Implement the ordered properties of `nvidia-variant-provider` 0.0.1.
+    /// Implement the ordered properties of `nvidia-variant-provider` 0.0.2.
     ///
-    /// See <https://github.com/wheelnext/nvidia-variant-provider/blob/v0.0.1/nvidia_variant_provider/plugin.py>.
+    /// See <https://github.com/wheelnext/nvidia-variant-provider/blob/v0.0.2/nvidia_variant_provider/plugin.py>.
     fn properties_for_capabilities(
         cuda_version: &Version,
         compute_capability: Option<(u8, u8)>,
@@ -238,7 +238,7 @@ impl VendoredVariantProvider for NvidiaVariantProvider {
     }
 
     fn package_version(&self) -> Version {
-        Version::new([0, 0, 1])
+        Version::new([0, 0, 2])
     }
 
     fn properties(&self, _target: &Platform) -> Option<&[SupportedVariantFeature]> {
