@@ -54,6 +54,15 @@
     {
       "caller": "uv",
       "environment": "automations",
+      "caller_ref": "refs/heads/main",
+      "caller_workflow": "publish-test-inventory.yml",
+      "on": ["workflow_dispatch"],
+      "permissions": { "pull_requests": "write" },
+      "target": "uv"
+    },
+    {
+      "caller": "uv",
+      "environment": "automations",
       "caller_workflow": "release-prepare.yml",
       "on": ["workflow_dispatch"],
       "permissions": { "contents": "write", "pull_requests": "write" },

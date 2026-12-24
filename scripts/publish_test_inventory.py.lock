@@ -1,0 +1,26 @@
+version = 1
+revision = 5
+requires-python = ">=3.10"
+
+[options]
+exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for backwards compatibility when using relative exclude-newer values.
+exclude-newer-span = "P7D"
+
+[manifest]
+requirements = [{ name = "juwunit" }]
+
+[[package]]
+name = "juwunit"
+version = "0.1.4"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/d0/5f/d49fbde56e95d50d79a5805c9239e2bad1902fb9d3a797c5905a95149eb3/juwunit-0.1.4.tar.gz", hash = "sha256:b2410c8f67ac6dae996f46fa5ce6eea68f80a56f68f5f563ea0db9963dfb7936", size = 35534, upload-time = "2026-08-11T20:40:43.574Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/c3/f4/9784114b2ea1f3eca4010079af3cada42171f7be6b8b7643018e30b4bd2e/juwunit-0.1.4-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:ab76ff2e7b1c8e39a99027279dac21eef488137a6bd60ef03e09f375a3831ca9", size = 465923, upload-time = "2026-08-11T20:40:31.401Z" },
+    { url = "https://files.pythonhosted.org/packages/ba/c4/fae92ee2c2875e54dd4c2032d86aebfcdef707e6d24a4297af26daa84286/juwunit-0.1.4-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:92b04cfe682f632ed5126787d24ab1f47a123d4c9666a515220eeb31b4545ba2", size = 471993, upload-time = "2026-08-11T20:40:33.053Z" },
+    { url = "https://files.pythonhosted.org/packages/11/21/7354f762c62d3674f1ae0b906007df443c8d00fcb07b00ca0df294ece297/juwunit-0.1.4-cp310-abi3-manylinux_2_34_aarch64.whl", hash = "sha256:78e89a055d0b7891c5a757d361676babb5e54d034d6c4db84c0ac4622b752e31", size = 511836, upload-time = "2026-08-11T20:40:34.648Z" },
+    { url = "https://files.pythonhosted.org/packages/3b/73/0d962a2a87725103978400755a2ff6175f0558c513abe886bd3e28730588/juwunit-0.1.4-cp310-abi3-manylinux_2_34_x86_64.whl", hash = "sha256:8522ffddc9cc653288481eb5c1a8c52d3d6d8d8d65fcf13406a72c6dbb8794a2", size = 513847, upload-time = "2026-08-11T20:40:36.112Z" },
+    { url = "https://files.pythonhosted.org/packages/b0/cc/a755f6c4a1d12479048cc2391fcbf8f13a5daa3bb21328ec19140f8fa387/juwunit-0.1.4-cp310-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:f26740f3189a01056b94f34f74b5aac1dca344cd5fd0f982db01b224db0452dc", size = 579485, upload-time = "2026-08-11T20:40:37.536Z" },
+    { url = "https://files.pythonhosted.org/packages/92/00/4835d411bc9c781548fa443c97dca90743afbb87a7050f5bd733896a7786/juwunit-0.1.4-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:e22f40ba3954bcc7f8c65278eed829f13dd4ed3db637c3873ff7b4d4a00b682d", size = 598874, upload-time = "2026-08-11T20:40:39.154Z" },
+    { url = "https://files.pythonhosted.org/packages/2c/52/cf35d12cdb16332e95a94db02cf14c31d872df222a79af9d7551db05d857/juwunit-0.1.4-cp310-abi3-win_amd64.whl", hash = "sha256:e1fa696f5095a8aebb5147b208290c4324ae2b79e2489cbd9c060342393fa32d", size = 716032, upload-time = "2026-08-11T20:40:40.808Z" },
+    { url = "https://files.pythonhosted.org/packages/83/c2/46f95e12bf1240eebb3c0a8ea7b977cdd0cf57349dbb30a09cfc42e6abc3/juwunit-0.1.4-cp310-abi3-win_arm64.whl", hash = "sha256:e001d98d6681743434b2fb769ecf008c4eb49ec524b6c11d06aa38317fb316ae", size = 672655, upload-time = "2026-08-11T20:40:42.327Z" },
+]
