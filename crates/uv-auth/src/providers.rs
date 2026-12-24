@@ -25,12 +25,12 @@ static HUGGING_FACE_REALM: LazyLock<Realm> = LazyLock::new(|| {
 });
 
 /// The authentication token for the Hugging Face platform, if set.
-static HUGGING_FACE_TOKEN: LazyLock<Option<Vec<u8>>> = LazyLock::new(|| {
+static HUGGING_FACE_TOKEN: LazyLock<Option<Token>> = LazyLock::new(|| {
     // Extract the Hugging Face token from the environment variable, if it exists.
     let hf_token = std::env::var(EnvVars::HF_TOKEN)
         .ok()
-        .map(String::into_bytes)
-        .filter(|token| !token.is_empty())?;
+        .filter(|token| !token.is_empty())
+        .map(Token::new)?;
 
     if std::env::var_os(EnvVars::UV_NO_HF_TOKEN).is_some() {
         debug!("Ignoring Hugging Face token from environment due to `UV_NO_HF_TOKEN`");
@@ -51,7 +51,7 @@ impl HuggingFaceProvider {
         if RealmRef::from(url) == *HUGGING_FACE_REALM {
             if let Some(token) = HUGGING_FACE_TOKEN.as_ref() {
                 return Some(Credentials::Bearer {
-                    token: Token::new(token.clone()),
+                    token: token.clone(),
                 });
             }
         }

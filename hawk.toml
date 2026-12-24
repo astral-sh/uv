@@ -337,22 +337,6 @@ reason = "retained as part of the PyVenvConfiguration accessors"
 [[override]]
 lint = "hawk::unnecessary_public"
 crate = "uv_secret"
-item = "Secret::<T>::new"
-kind = "inherent_method"
-level = "expect"
-reason = "used by uv-auth to construct bearer tokens (#23719)"
-
-[[override]]
-lint = "hawk::unnecessary_public"
-crate = "uv_secret"
-item = "Secret::<T>::expose"
-kind = "inherent_method"
-level = "expect"
-reason = "used by uv-auth to borrow passwords and bearer tokens (#23719)"
-
-[[override]]
-lint = "hawk::unnecessary_public"
-crate = "uv_secret"
 item = "Secret::<T>::expose_mut"
 kind = "inherent_method"
 level = "expect"
