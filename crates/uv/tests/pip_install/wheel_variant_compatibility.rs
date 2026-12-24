@@ -31,7 +31,7 @@ fn gpu_variant() -> Value {
         "default-priorities": { "namespace": ["nvidia"] },
         "providers": {
             "nvidia": {
-                "requires": ["nvidia-variant-provider==0.0.1"],
+                "requires": ["nvidia-variant-provider==0.0.2"],
                 "plugin-api": "nvidia_variant_provider.plugin:NvidiaVariantPlugin"
             }
         },
@@ -954,7 +954,7 @@ fn skip_excessive_nvidia_cuda_override() -> Result<()> {
         "default-priorities": { "namespace": ["nvidia"] },
         "providers": {
             "nvidia": {
-                "requires": ["nvidia-variant-provider==0.0.1"],
+                "requires": ["nvidia-variant-provider==0.0.2"],
                 "plugin-api": "nvidia_variant_provider.plugin:NvidiaVariantPlugin"
             }
         },
