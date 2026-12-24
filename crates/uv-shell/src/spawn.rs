@@ -150,6 +150,9 @@ mod tests {
         );
     }
 
+    // `which_in` resolves through `PATHEXT` on Windows, so a script without a
+    // Windows extension is not found there at all.
+    #[cfg(unix)]
     #[test]
     fn test_env_interpreter_resolved_through_path() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -166,6 +169,7 @@ mod tests {
         // part is that a missing name is detected via `PATH`, not the script.
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_env_interpreter_with_flags() {
         let temp_dir = tempfile::tempdir().unwrap();
