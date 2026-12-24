@@ -198,12 +198,9 @@ impl Error {
             | ErrorKind::InvalidContentTypeHeader(..)
             | ErrorKind::UnsupportedMediaType(..)
             | ErrorKind::Offline(_) => true,
-            ErrorKind::Metadata(
-                _,
-                uv_metadata::Error::Io(error)
-                | uv_metadata::Error::AsyncZip(ZipError::UpstreamReadError(error)),
-            )
-            | ErrorKind::Zip(_, ZipError::UpstreamReadError(error)) => {
+            ErrorKind::Metadata(..) | ErrorKind::Zip(..)
+                if let Some(error) = self.zip_io_error() =>
+            {
                 // The range reader shares the I/O error across reads, so `source()`
                 // skips the middleware error that carries the HTTP status.
                 if let Some(AsyncHttpRangeReaderError::IoError(io)) = range_reader_error(error) {
@@ -214,6 +211,7 @@ impl Error {
                     !uv_extract::is_transport_error(error)
                 }
             }
+            ErrorKind::Metadata(_, uv_metadata::Error::Stage(_)) => false,
             kind @ (ErrorKind::Metadata(..) | ErrorKind::Zip(..)) => {
                 !uv_extract::is_transport_error(kind)
             }
@@ -328,6 +326,21 @@ impl Error {
         )
     }
 
+    fn zip_io_error(&self) -> Option<&std::io::Error> {
+        match self.kind() {
+            ErrorKind::Metadata(
+                _,
+                uv_metadata::Error::Io(error)
+                | uv_metadata::Error::AsyncZip(ZipError::UpstreamReadError(error)),
+            )
+            | ErrorKind::Zip(_, ZipError::UpstreamReadError(error)) => Some(error),
+            ErrorKind::Metadata(_, uv_metadata::Error::ZipCodec(error)) => {
+                std::error::Error::source(error)?.downcast_ref()
+            }
+            _ => None,
+        }
+    }
+
     /// Returns `true` if the error is due to the server not supporting HTTP range requests.
     pub(crate) fn is_http_range_requests_unsupported(
         &self,
@@ -402,8 +415,8 @@ impl Error {
 
             // The server doesn't support range requests, but we only discovered this while
             // unzipping due to erroneous server behavior.
-            ErrorKind::Zip(_, ZipError::UpstreamReadError(err))
-                if let Some(error) = range_reader_error(err) =>
+            ErrorKind::Zip(..) | ErrorKind::Metadata(_, uv_metadata::Error::ZipCodec(_))
+                if let Some(error) = self.zip_io_error().and_then(range_reader_error) =>
             {
                 match error {
                     AsyncHttpRangeReaderError::HttpRangeRequestUnsupported
