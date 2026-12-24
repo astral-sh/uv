@@ -47,7 +47,6 @@ MAX_XML_BYTES = 8 * 1024 * 1024
 MAX_TOTAL_XML_BYTES = 32 * 1024 * 1024
 MAX_DETAILS_BYTES = 52_000
 
-TITLE = "## uv test inventory changes"
 Inventory = set[tuple[str, str, str]]  # suite, class, test
 
 
@@ -275,7 +274,7 @@ def by_suite(tests: Inventory) -> defaultdict[str, list[str]]:
 
 def render(baseline: Inventory, current: Inventory) -> str:
     if baseline == current:
-        return f"{TITLE}\n\nNo tests were added or removed."
+        return "No tests were added or removed."
 
     added = current - baseline
     removed = baseline - current
@@ -283,7 +282,6 @@ def render(baseline: Inventory, current: Inventory) -> str:
     removed_by_suite = by_suite(removed)
     suites = added_by_suite.keys() | removed_by_suite.keys()
     summary = (
-        f"{TITLE}\n\n"
         f"- Added tests: **{len(added)}**\n"
         f"- Removed tests: **{len(removed)}**\n"
         f"- Changed suites: **{len(suites)}**"
@@ -318,14 +316,6 @@ def render(baseline: Inventory, current: Inventory) -> str:
     return "\n\n".join(blocks)
 
 
-def revision_link(label: str, run: dict | None, sha: str) -> str:
-    repo = f"https://github.com/{REPOSITORY}"
-    if run is None:
-        return f"[{label} {sha[:8]}]({repo}/commit/{sha})"
-    url = f"{repo}/actions/runs/{run['id']}/attempts/{run['run_attempt']}"
-    return f"[{label} `{sha[:8]}`]({url})"
-
-
 def prepare(run: dict, revision: dict) -> str | None:
     current = reports(run)
     if current is None:
@@ -336,32 +326,31 @@ def prepare(run: dict, revision: dict) -> str | None:
         raise ValueError("The tested commit does not merge the pull request head.")
     base_sha = parents[0]["sha"]
     branch = revision["base_ref"]
+    url = f"https://github.com/{REPOSITORY}/commit/{base_sha}"
+    base = f"`{urllib.parse.quote(branch)}@{base_sha[:8]}`"
+    title = f"## Test changes relative to [{base}]({url})"
+
     baseline = baseline_run(branch, base_sha)
-    pr_link = revision_link("PR", run, run["head_sha"])
-    base_link = revision_link(
-        f"Base ({urllib.parse.quote(branch)})", baseline, base_sha
-    )
-    links = f"{pr_link} · {base_link}"
     if baseline is None:
         reason = "No CI run was found for the tested base revision."
-        return f"{TITLE}\n\nComparison unavailable. {reason}\n\n{links}"
+        return f"{title}\n\nComparison unavailable. {reason}"
 
     before = reports(baseline) or {}
     shared = current.keys() & before.keys()
     if not REQUIRED <= shared:
         reason = "One or more Linux or Windows reports are missing, expired, or from unsuccessful jobs."
-        return f"{TITLE}\n\nComparison unavailable. {reason}\n\n{links}"
+        return f"{title}\n\nComparison unavailable. {reason}"
 
-    platforms = "Linux, Windows, macOS" if MACOS in shared else "Linux, Windows"
     names = sorted(shared)
     body = render(
         read_inventory(before[name] for name in names),
         read_inventory(current[name] for name in names),
     )
-    return f"{body}\n\n{links} · {platforms}"
+    return f"{title}\n\n{body}"
 
 
 def publish(number: int, head_sha: str, body: str) -> None:
+    name = urllib.parse.quote("Test inventory")
     subprocess.run(
         [
             "gh",
@@ -370,7 +359,7 @@ def publish(number: int, head_sha: str, body: str) -> None:
             "PUT",
             "-H",
             "X-GitHub-Api-Version: 2026-03-10",
-            f"repos/{REPOSITORY}/pulls/{number}/artifacts/uv-test-inventory",
+            f"repos/{REPOSITORY}/pulls/{number}/artifacts/{name}",
             "--input",
             "-",
             "--silent",
