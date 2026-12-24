@@ -16,9 +16,11 @@ use tokio::io::{AsyncRead, AsyncReadExt as TokioAsyncReadExt, AsyncWriteExt};
 use tokio_util::compat::{
     FuturesAsyncReadCompatExt, FuturesAsyncWriteCompatExt, TokioAsyncReadCompatExt,
 };
+use tokio_util::io::SyncIoBridge;
 use tracing::{debug, warn};
 
 use uv_distribution_filename::{LegacySourceDistExtension, SourceDistExtension};
+use uv_preview::ZipBackend;
 
 use crate::archive_path::SanitizedArchivePath;
 use crate::dirhash::{
@@ -116,7 +118,20 @@ async fn unzip_streaming_inner<R: tokio::io::AsyncRead + Unpin>(
 
     // Allow the download to get ahead while the worker decompresses and writes files.
     let (sender, receiver) = tokio::io::duplex(PIPE_BUFFER_SIZE);
+    let backend = crate::zip_reader_backend();
     let mut extraction = tokio::task::spawn_blocking(move || {
+        if backend == ZipBackend::ZipCodec {
+            // The decoder needs a seekable archive to read the central directory.
+            let parent = target
+                .path()
+                .parent()
+                .ok_or_else(|| Error::Io(io::Error::other("missing temporary directory parent")))?;
+            let mut file = tempfile::tempfile_in(parent).map_err(Error::Io)?;
+            io::copy(&mut SyncIoBridge::new(receiver), &mut file).map_err(Error::Io)?;
+            let file = fs_err::File::from_parts(file, parent);
+            let output = crate::dirhash::unzip_codec(file, target.path(), hash_contents)?;
+            return Ok((target, output));
+        }
         let extracted = block_on(Box::pin(unzip_inner(
             receiver,
             target.path(),

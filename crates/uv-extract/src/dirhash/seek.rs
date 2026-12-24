@@ -15,6 +15,7 @@ use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use tokio_util::compat::{FuturesAsyncReadCompatExt, FuturesAsyncWriteCompatExt};
 use tracing::warn;
+use uv_preview::ZipBackend;
 use uv_threads::initialize_rayon_once;
 
 use super::{
@@ -63,6 +64,9 @@ fn unzip_inner(
     target: &Path,
     hash_contents: bool,
 ) -> Result<UnzipOutput, Error> {
+    if crate::zip_reader_backend() == ZipBackend::ZipCodec {
+        return super::unzip_codec(reader, target, hash_contents);
+    }
     // Parse the central directory once, then clone the archive reader per Rayon job so
     // extraction stays parallel for already-downloaded wheels. AllowStdIo adapts synchronous
     // file I/O to async_zip; extraction itself runs on blocking and Rayon threads.

@@ -234,7 +234,7 @@ fn hash_executable_paths(files: &[HashedFile]) -> blake3::Hash {
 }
 
 /// Format a sanitized archive path with platform-independent separators.
-fn digest_path(path: &SanitizedArchivePath) -> String {
+pub(super) fn digest_path(path: &SanitizedArchivePath) -> String {
     let mut normalized = String::new();
     for component in path.as_path() {
         if !normalized.is_empty() {

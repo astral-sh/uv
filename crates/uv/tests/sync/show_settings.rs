@@ -4184,6 +4184,7 @@ fn preview_features() {
     +            LocalDateExcludeNewer,
     +            SystemCertsDefault,
     +            HardlinkBinaries,
+    +            ZipCodec,
     +        ],
          },
          python_preference: Managed,
