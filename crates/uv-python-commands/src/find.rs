@@ -6,8 +6,10 @@ use uv_cache::Cache;
 use uv_client::BaseClientBuilder;
 use uv_configuration::{ActiveEnvironment, DependencyGroupsWithDefaults};
 use uv_fs::Simplified;
-use uv_preview::PreviewFeature;
-use uv_python_discovery::{ConfigDiscovery, ProjectEnvironmentDiscovery, PythonInstallation};
+use uv_python_discovery::{
+    ConfigDiscovery, ProjectEnvironmentDiscovery, PythonInstallation,
+    centralized_environments_enabled,
+};
 use uv_python_types::{
     EnvironmentPreference, PythonArchitecture, PythonDownloads, PythonPreference, PythonRequest,
     SystemPythonRequest,
@@ -84,9 +86,7 @@ pub async fn find(
         .unwrap_or(&PythonRequest::Default);
     let project_environment = if let Some(project) = &project
         && !system.is_enabled()
-        && !cache.is_temporary()
-        && uv_preview::is_enabled(PreviewFeature::CentralizedProjectEnvs)
-        && project.workspace().environment_selection().is_default()
+        && centralized_environments_enabled(&project.workspace().environment_selection(), cache)
     {
         Some(ProjectEnvironmentDiscovery {
             start: project_dir,

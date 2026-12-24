@@ -707,6 +707,7 @@ fn virtual_dependency_group() {
 #[test]
 fn python_find_centralized_project_environment() -> Result<()> {
     let context = uv_test::test_context_with_versions!(&["3.11", "3.12"])
+        .with_user_config("centralized-project-envs = true")
         .with_filtered_python_names()
         .with_filtered_virtualenv_bin();
     let workspace = context.temp_dir.child("project");
@@ -739,11 +740,14 @@ fn python_find_centralized_project_environment() -> Result<()> {
     uv_fs::replace_symlink(member.child(".venv"), workspace.child(".venv"))?;
 
     uv_snapshot!(context.filters(), context.python_find()
-        .args(["--preview-features", "centralized-project-envs", "--project"])
+        .arg("--project")
         .arg(member.path()), @r#"
     exit_code: 0 (success)
     ----- stdout -----
     [CACHE_DIR]/environments-[VERSION]/project-cp3.12.[X]-[HASH]/[BIN]/[PYTHON]
+
+    ----- stderr -----
+    warning: The `centralized-project-envs` setting is experimental and may change without warning. Pass `--preview-features centralized-project-envs` to disable this warning.
     "#);
     // An explicit request still filters the selected interpreter.
     uv_snapshot!(context.filters(), context.python_find().current_dir(&workspace)
@@ -752,6 +756,16 @@ fn python_find_centralized_project_environment() -> Result<()> {
     ----- stdout -----
     [PYTHON-3.11]
     "#);
+
+    // Exclude the other Python 3.11 on PATH so only the member's `.venv` can supply it.
+    let context = context.with_user_config("centralized-project-envs = false");
+    uv_snapshot!(context.filters(), context.python_find().current_dir(&member)
+        .env(EnvVars::UV_PYTHON_SEARCH_PATH, "")
+        .args(["--preview-features", "centralized-project-envs", "--show-version"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    3.11.[X]
+    ");
     Ok(())
 }
 

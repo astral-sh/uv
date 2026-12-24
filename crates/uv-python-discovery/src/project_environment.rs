@@ -5,11 +5,36 @@ use std::path::{Path, PathBuf};
 
 use uv_cache::{Cache, CacheBucket, CacheEntry};
 use uv_cache_key::{cache_digest, cache_name};
+use uv_preview::PreviewFeature;
 use uv_python_interpreter::{Interpreter, PythonEnvironment, virtualenv_python_executable};
 use uv_python_managed::{PythonMinorVersionLink, UpgradePolicy};
 use uv_python_types::LenientImplementationName;
+use uv_warnings::warn_user_once;
+use uv_workspace::ProjectEnvironmentSelection;
 
 use crate::Error;
+
+/// Return whether to use centralized project environments for this invocation.
+pub fn centralized_environments_enabled(
+    selection: &ProjectEnvironmentSelection,
+    cache: &Cache,
+) -> bool {
+    if !selection.is_default() || !cache.centralized_project_envs() {
+        return false;
+    }
+    if cache.is_temporary() {
+        warn_user_once!(
+            "The `centralized-project-envs` setting has no effect when `--no-cache` is enabled"
+        );
+        return false;
+    }
+    if !uv_preview::is_enabled(PreviewFeature::CentralizedProjectEnvs) {
+        warn_user_once!(
+            "The `centralized-project-envs` setting is experimental and may change without warning. Pass `--preview-features centralized-project-envs` to disable this warning."
+        );
+    }
+    true
+}
 
 /// The cache entries for a project's centralized environments.
 pub struct ProjectEnvironmentCache<'a> {

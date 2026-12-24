@@ -56,6 +56,7 @@ use uv_python_discovery::EnvironmentKind;
 use uv_python_discovery::ProjectPythonRequest;
 use uv_python_discovery::PythonDownloadReporter;
 use uv_python_discovery::ScriptInterpreter;
+use uv_python_discovery::centralized_environments_enabled;
 use uv_python_discovery::check_environment_compatibility;
 use uv_resolve_operations::locked_requirements::{LockedRequirements, read_lock_requirements};
 use uv_resolve_operations::loggers::ResolveLogger;
@@ -334,23 +335,6 @@ fn discover_project_environment(
             Ok(None)
         }
     }
-}
-
-/// Return whether to use centralized project environments for this invocation.
-pub fn centralized_environments_enabled(
-    selection: &ProjectEnvironmentSelection,
-    cache: &Cache,
-) -> bool {
-    if !selection.is_default() || !uv_preview::is_enabled(PreviewFeature::CentralizedProjectEnvs) {
-        return false;
-    }
-    if cache.is_temporary() {
-        warn_user_once!(
-            "The `centralized-project-envs` feature has no effect when `--no-cache` is enabled"
-        );
-        return false;
-    }
-    true
 }
 
 /// Return whether `path` is lexically within `base`.

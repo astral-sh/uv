@@ -39,7 +39,7 @@ pub use project::{
     PythonRequirementConflicts, PythonRequirementSource, find_requires_python,
     format_requires_python_sources,
 };
-pub use project_environment::ProjectEnvironmentCache;
+pub use project_environment::{ProjectEnvironmentCache, centralized_environments_enabled};
 pub use reporter::{PythonDownloadReporter, report_interpreter};
 pub use script::{
     EnvironmentIncompatibilityError, EnvironmentKind, ScriptInterpreter,
