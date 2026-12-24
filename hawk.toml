@@ -332,16 +332,6 @@ kind = "inherent_method"
 level = "expect"
 reason = "retained as part of the PyVenvConfiguration accessors"
 
-# Remove each expectation when uv-auth starts using the method.
-
-[[override]]
-lint = "hawk::unnecessary_public"
-crate = "uv_secret"
-item = "Secret::<T>::expose_mut"
-kind = "inherent_method"
-level = "expect"
-reason = "used by uv-auth to encode and decode Basic authentication headers (#23723)"
-
 [[exclude]]
 crate = "uv_extract"
 module = "dirhash"
