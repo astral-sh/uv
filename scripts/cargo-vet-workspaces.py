@@ -47,7 +47,7 @@ def main() -> int:
         base_sha = os.environ["BASE_SHA"] or "origin/main"
         comparison_base = git("merge-base", base_sha, "HEAD").decode().strip()
 
-    changed = lockfiles(
+    diff = (
         "diff",
         "--no-ext-diff",
         "--no-textconv",
@@ -57,11 +57,15 @@ def main() -> int:
         comparison_base,
         "HEAD",
     )
-    if not changed:
+    changed_lockfiles = lockfiles(*diff)
+    # Exercise the workflow when its pin changes to catch STS authorization failures.
+    if not changed_lockfiles and not git(
+        *diff, r"-G/cargo-vet\.yml@", "--", ".github/workflows/ci.yml"
+    ):
         print("workspaces=[]")
         return 0
 
-    for lockfile in changed:
+    for lockfile in changed_lockfiles:
         if not lockfile.is_file() and lockfile.with_name("Cargo.toml").is_file():
             print(
                 f"::error::Cannot vet a Cargo workspace without its lockfile: {lockfile}",
