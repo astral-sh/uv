@@ -722,8 +722,9 @@ impl CachedClient {
 
     /// Perform a [`CachedClient::get_serde`] request with a default retry strategy.
     ///
-    /// The callback shares the request's [`RetryState`]. It must use that state for any retries
-    /// it performs and send subsequent requests through [`RetryState::send`].
+    /// The callback shares the request's [`RetryState`]. Send subsequent requests through
+    /// [`RetryState::send`] to count retries, or [`crate::RequestBuilder::send_without_retries`]
+    /// for optional requests that can fall back immediately.
     #[instrument(skip_all)]
     pub async fn get_serde_with_retry<
         Payload: Serialize + DeserializeOwned + Send + 'static,
