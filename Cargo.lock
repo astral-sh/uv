@@ -7908,10 +7908,13 @@ dependencies = [
  "same-file",
  "temp-env",
  "tempfile",
+ "thiserror",
  "tokio",
  "tracing",
+ "uv-errors",
  "uv-fs",
  "uv-static",
+ "which",
  "windows",
  "windows-registry",
 ]

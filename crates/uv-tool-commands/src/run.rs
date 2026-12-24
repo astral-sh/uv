@@ -1,4 +1,4 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write;
 use std::path::Path;
 use std::path::PathBuf;
@@ -41,7 +41,7 @@ use uv_python_types::{
 };
 use uv_requirements::{RequirementsSource, RequirementsSpecification};
 use uv_settings::{PythonInstallMirrors, ResolverInstallerOptions, ToolOptions};
-use uv_shell::WindowsRunnable;
+use uv_shell::{MissingInterpreterError, WindowsRunnable, missing_spawn_interpreter};
 use uv_static::EnvVars;
 use uv_tool::{InstalledTools, entrypoint_paths};
 use uv_warnings::{warn_user_once, warn_user_once_with_chain};
@@ -437,7 +437,7 @@ pub async fn run(
         ),
     )
     .context("Failed to build new PATH variable")?;
-    process.env(EnvVars::PATH, new_path);
+    process.env(EnvVars::PATH, &new_path);
 
     // Spawn and wait for completion
     // Standard input, output, and error streams are all inherited
@@ -459,6 +459,17 @@ pub async fn run(
                     writeln!(printer.stderr(), "{provider_hints}")?;
                     return Ok(ExitStatus::Failure);
                 }
+            }
+            // The command may exist on the `PATH` while the interpreter its
+            // entry point refers to no longer does, which surfaces as the same
+            // `NotFound` error.
+            if let Some(interpreter) = missing_spawn_interpreter(OsStr::new(executable), &new_path)
+            {
+                return Err(anyhow::Error::new(MissingInterpreterError::new(
+                    executable,
+                    interpreter,
+                    err,
+                )));
             }
             Err(err)
         }

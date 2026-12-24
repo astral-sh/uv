@@ -6216,6 +6216,36 @@ fn detect_infinite_recursion() -> Result<()> {
     Ok(())
 }
 
+/// See: <https://github.com/astral-sh/uv/issues/13992>
+#[cfg(unix)]
+#[test]
+fn run_missing_interpreter_hint() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let context = uv_test::test_context!("3.12");
+
+    // An entry point whose shebang interpreter was removed spawns like any
+    // other `NotFound`, but the real problem is the interpreter, not the
+    // command itself.
+    let script = context.temp_dir.child("broken");
+    script.write_str(&format!(
+        "#!{}/missing-python\nprint(\"Hello\")\n",
+        context.temp_dir.display()
+    ))?;
+    fs_err::set_permissions(script.path(), PermissionsExt::from_mode(0o0755))?;
+
+    uv_snapshot!(context.filters(), context.run().arg("./broken"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to spawn: ./broken
+      cause: No such file or directory (os error 2)
+
+    hint: `./broken` uses a Python interpreter at `[TEMP_DIR]/missing-python` which no longer exists; the environment that installed it may need to be recreated (e.g., with `uv sync` or `uv tool upgrade --reinstall`)
+    ");
+
+    Ok(())
+}
+
 #[test]
 fn run_recursion_depth() {
     let context = uv_test::test_context!("3.12");

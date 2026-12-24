@@ -1,12 +1,14 @@
 mod configuration;
 mod runnable;
 mod shlex;
+mod spawn;
 #[cfg(windows)]
 mod windows;
 
 pub use configuration::{ConfigurationUpdate, update_configuration_file};
 pub use runnable::WindowsRunnable;
 pub use shlex::{escape_posix_for_single_quotes, shlex_posix, shlex_windows};
+pub use spawn::{MissingInterpreterError, missing_spawn_interpreter};
 #[cfg(windows)]
 pub use windows::prepend_path;
 
