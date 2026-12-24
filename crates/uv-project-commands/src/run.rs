@@ -43,7 +43,8 @@ use uv_install_operations::loggers::{DefaultInstallLogger, SummaryInstallLogger}
 use uv_installer::{InstallationStrategy, SatisfiesResult, SitePackages};
 use uv_lock::{Installable, Lock};
 use uv_lock_operations::{
-    LockError, LockMode, LockOperation, LockTarget, LockfileDowngrade, MissingLockfileSource,
+    LockError, LockMode, LockOperation, LockTarget, LockfileCreationHint, LockfileDowngrade,
+    MissingLockfileSource,
 };
 use uv_normalize::{DefaultExtras, DefaultGroups, PackageName};
 use uv_preview::Preview;
@@ -268,7 +269,7 @@ pub async fn run(
                     preview,
                 )
                 .with_lockfile_downgrade(lockfile_downgrade)
-                .execute(target),
+                .execute(target, project_dir),
             )
             .await
             {
@@ -334,7 +335,14 @@ pub async fn run(
                 LockCheck::Disabled => frozen.map(MissingLockfileSource::Frozen),
             };
             if let Some(source) = source {
-                return Err(UvError::from(LockError::MissingScriptLockfile(source)).into());
+                let error = match script.as_script() {
+                    Some(script) => LockTarget::from(script).missing_lockfile(source, project_dir),
+                    None => LockError::MissingScriptLockfile(
+                        source,
+                        LockfileCreationHint::new(None, project_dir),
+                    ),
+                };
+                return Err(UvError::from(error).into());
             }
 
             // Preserve constraints for `--with` even when the script omits `dependencies`.
@@ -724,7 +732,7 @@ pub async fn run(
                         preview,
                     )
                     .with_lockfile_downgrade(lockfile_downgrade)
-                    .execute(project.workspace().into()),
+                    .execute(project.workspace().into(), project_dir),
                 )
                 .await
                 {

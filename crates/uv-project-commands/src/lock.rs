@@ -181,7 +181,7 @@ pub async fn lock(
             matches!(&refresh, Refresh::All(..))
                 && preview.is_enabled(PreviewFeature::LockfileFormatCheck),
         )
-        .execute(target),
+        .execute(target, project_dir),
     )
     .await
     {
