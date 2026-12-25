@@ -8,9 +8,9 @@ use crate::commands::project::add::AddDependencyError;
 use crate::commands::project::remove::DependencyNotFoundError;
 use crate::commands::project::run::RecursionLimitError;
 use crate::commands::python::install::InvalidUpgradeRequestError;
-use crate::commands::tool::NoExecutablesError;
 use crate::commands::tool::run::{ToolRunScriptError, ToolRunUsageError};
 use crate::commands::tool::upgrade::ToolUpgradeError;
+use crate::commands::tool::{ExecutableConflictError, NoExecutablesError};
 use uv_build_commands::Error as BuildError;
 use uv_command_support::UvError;
 use uv_errors::{Hinted, Hints};
@@ -82,6 +82,7 @@ pub(crate) fn hints_for_error(err: &anyhow::Error) -> Hints<'static> {
         collect_hint::<uv_environment_operations::EnvironmentError>(cause, &mut hints);
         collect_hint::<uv_python_discovery::PythonSelectionError>(cause, &mut hints);
         collect_hint::<NoExecutablesError>(cause, &mut hints);
+        collect_hint::<ExecutableConflictError>(cause, &mut hints);
         collect_hint::<ExternallyManagedError>(cause, &mut hints);
         collect_hint::<InvalidUpgradeRequestError>(cause, &mut hints);
         collect_hint::<BuildError>(cause, &mut hints);

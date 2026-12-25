@@ -18,7 +18,7 @@ pub mod uninstall;
 pub mod update_shell;
 pub mod upgrade;
 
-pub use common::NoExecutablesError;
+pub use common::{ExecutableConflictError, NoExecutablesError};
 
 /// A request to run or install a tool (e.g., `uvx ruff@latest`).
 #[derive(Debug, Clone, PartialEq, Eq)]
