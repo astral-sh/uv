@@ -360,6 +360,9 @@ fn pip_compile_baseline() {
             annotation_style: Split,
             link_mode: None,
             compile_bytecode: false,
+            compile_bytecode_timeout: Some(
+                [TIME],
+            ),
             sources: None,
             hash_checking: Some(
                 Verify,
@@ -773,6 +776,9 @@ fn pip_install_baseline() {
             annotation_style: Split,
             link_mode: None,
             compile_bytecode: false,
+            compile_bytecode_timeout: Some(
+                [TIME],
+            ),
             sources: None,
             hash_checking: Some(
                 Verify,
@@ -801,8 +807,8 @@ fn pip_install_baseline() {
     +            Clone,
     +        ),
              compile_bytecode: false,
-             sources: None,
-             hash_checking: Some(
+             compile_bytecode_timeout: Some(
+                 [TIME],
     ...
     ");
 }
@@ -1079,6 +1085,9 @@ fn version_baseline() {
                 },
             },
             compile_bytecode: false,
+            compile_bytecode_timeout: Some(
+                [TIME],
+            ),
             reinstall: None,
         },
         malware_settings: MalwareCheckSettings {
@@ -1260,6 +1269,9 @@ fn tool_install_baseline() {
                 },
             },
             compile_bytecode: false,
+            compile_bytecode_timeout: Some(
+                [TIME],
+            ),
             reinstall: None,
         },
         force: false,
@@ -4014,8 +4026,8 @@ fn verify_hashes() -> anyhow::Result<()> {
             .arg("--no-verify-hashes")
             .arg("--show-settings"), @"
     ...
-             link_mode: None,
-             compile_bytecode: false,
+                 [TIME],
+             ),
              sources: None,
     -        hash_checking: Some(
     -            Verify,
@@ -4035,7 +4047,7 @@ fn verify_hashes() -> anyhow::Result<()> {
             .arg("--require-hashes")
             .arg("--show-settings"), @"
     ...
-             compile_bytecode: false,
+             ),
              sources: None,
              hash_checking: Some(
     -            Verify,
@@ -4062,8 +4074,8 @@ fn verify_hashes() -> anyhow::Result<()> {
             .env(EnvVars::UV_NO_VERIFY_HASHES, "1")
             .arg("--show-settings"), @"
     ...
-             link_mode: None,
-             compile_bytecode: false,
+                 [TIME],
+             ),
              sources: None,
     -        hash_checking: Some(
     -            Verify,

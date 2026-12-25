@@ -258,6 +258,7 @@ pub async fn install(
     python_downloads: PythonDownloads,
     config_discovery: ConfigDiscovery,
     compile_bytecode: CompileBytecodeRequest,
+    compile_bytecode_timeout: Option<std::time::Duration>,
     concurrency: &Concurrency,
     cache: &Cache,
     preview: Preview,
@@ -270,7 +271,14 @@ pub async fn install(
         let mut total_elapsed = std::time::Duration::default();
         let mut total_skipped = 0;
         while let Some(installation) = receiver.recv().await {
-            match compile_stdlib_bytecode(&installation, concurrency, cache).await {
+            match compile_stdlib_bytecode(
+                &installation,
+                concurrency,
+                cache,
+                compile_bytecode_timeout,
+            )
+            .await
+            {
                 Ok(Some((files, elapsed))) => {
                     total_files += files;
                     total_elapsed += elapsed;
@@ -1227,6 +1235,7 @@ async fn compile_stdlib_bytecode(
     installation: &ManagedPythonInstallation,
     concurrency: &Concurrency,
     cache: &Cache,
+    timeout: Option<std::time::Duration>,
 ) -> Result<Option<(usize, std::time::Duration)>> {
     let start = std::time::Instant::now();
 
@@ -1260,6 +1269,7 @@ async fn compile_stdlib_bytecode(
         &installation.executable(false),
         concurrency,
         cache.root(),
+        timeout,
     )
     .await
     .with_context(|| format!("Error compiling bytecode in: {}", stdlib_path.display()))?;

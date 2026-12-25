@@ -86,7 +86,7 @@ pub async fn run() -> Result<()> {
     match cli {
         Cli::WheelMetadata(args) => wheel_metadata::wheel_metadata(args, environment).await?,
         Cli::ValidateZip(args) => validate_zip::validate_zip(args, environment).await?,
-        Cli::Compile(args) => compile::compile(args).await?,
+        Cli::Compile(args) => compile::compile(args, environment).await?,
         Cli::ClearCompile(args) => clear_compile::clear_compile(&args)?,
         Cli::ListPackages(args) => list_packages::list_packages(args, environment).await?,
         Cli::GenerateAll(args) => generate_all::main(&args).await?,

@@ -138,6 +138,7 @@ pub struct InstallerSettingsRef<'a> {
     pub exclude_newer: &'a ExcludeNewer,
     pub link_mode: Option<LinkMode>,
     pub compile_bytecode: CompileBytecodeRequest,
+    pub compile_bytecode_timeout: Option<std::time::Duration>,
     pub reinstall: &'a Reinstall,
     pub build_options: &'a BuildOptions,
     pub sources: NoSources,
@@ -204,6 +205,7 @@ pub fn resolve_prerelease(global: PrereleaseMode, mut package: PrereleasePackage
 pub struct ResolverInstallerSettings {
     pub resolver: ResolverSettings,
     pub compile_bytecode: CompileBytecodeRequest,
+    pub compile_bytecode_timeout: Option<std::time::Duration>,
     pub reinstall: Reinstall,
 }
 
@@ -263,6 +265,7 @@ impl TryFrom<ResolverInstallerOptions> for ResolverInstallerSettings {
                 upgrade: value.upgrade.unwrap_or_default(),
             },
             compile_bytecode: value.compile_bytecode.unwrap_or_default(),
+            compile_bytecode_timeout: None,
             reinstall: value.reinstall.unwrap_or_default(),
         })
     }
@@ -285,6 +288,7 @@ impl<'a> From<&'a ResolverInstallerSettings> for InstallerSettingsRef<'a> {
             exclude_newer: &settings.resolver.exclude_newer,
             link_mode: settings.resolver.link_mode,
             compile_bytecode: settings.compile_bytecode,
+            compile_bytecode_timeout: settings.compile_bytecode_timeout,
             reinstall: &settings.reinstall,
             build_options: &settings.resolver.build_options,
             sources: settings.resolver.sources.clone(),

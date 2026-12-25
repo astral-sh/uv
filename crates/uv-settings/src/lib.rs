@@ -1011,6 +1011,7 @@ pub struct EnvironmentOptions {
     pub amd_gpu_architecture: Option<AmdGpuArchitecture>,
     pub http_connect_timeout: Duration,
     pub http_read_timeout: Duration,
+    pub compile_bytecode_timeout: Option<Duration>,
     /// There's no upload timeout in reqwest, instead we have to use a read timeout as upload
     /// timeout.
     pub http_read_timeout_upload: Duration,
@@ -1081,6 +1082,18 @@ impl EnvironmentOptions {
         )?)
         .map(Duration::from_secs);
 
+        let compile_bytecode_timeout = parse_integer_environment_variable::<u64>(
+            EnvVars::UV_COMPILE_BYTECODE_TIMEOUT,
+            Some("value should be an integer number of seconds"),
+        )?
+        .map(|seconds| {
+            if seconds == 0 {
+                None
+            } else {
+                Some(Duration::from_secs(seconds))
+            }
+        })
+        .unwrap_or(Some(Duration::from_secs(60)));
         // Ignore a malformed `UV_SYSTEM_CERTS` when `UV_TLS_CA_STORE` takes precedence.
         let tls_ca_store = parse_string_environment_variable(EnvVars::UV_TLS_CA_STORE)?;
         let system_certs = if tls_ca_store.is_none() {
@@ -1163,6 +1176,7 @@ impl EnvironmentOptions {
             .or(http_read_timeout)
             .unwrap_or(DEFAULT_READ_TIMEOUT_UPLOAD),
             http_read_timeout: http_read_timeout.unwrap_or(DEFAULT_READ_TIMEOUT),
+            compile_bytecode_timeout,
             http_connect_timeout: parse_integer_environment_variable(
                 EnvVars::UV_HTTP_CONNECT_TIMEOUT,
                 Some("value should be an integer number of seconds"),
@@ -1459,5 +1473,77 @@ impl From<&EnvironmentOptions> for EnvironmentFlags {
             flags.insert(Self::HIDE_BUILD_OUTPUT);
         }
         flags
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use uv_static::EnvVars;
+
+    use crate::{EnvironmentOptions, Error};
+
+    #[test]
+    fn compile_bytecode_timeout_unset_defaults_to_60s() -> Result<(), Error> {
+        let options = temp_env::with_var(
+            EnvVars::UV_COMPILE_BYTECODE_TIMEOUT,
+            None::<&str>,
+            EnvironmentOptions::new,
+        )?;
+        assert_eq!(
+            options.compile_bytecode_timeout,
+            Some(Duration::from_secs(60))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compile_bytecode_timeout_zero_disables_timeout() -> Result<(), Error> {
+        let options = temp_env::with_var(
+            EnvVars::UV_COMPILE_BYTECODE_TIMEOUT,
+            Some("0"),
+            EnvironmentOptions::new,
+        )?;
+        assert_eq!(options.compile_bytecode_timeout, None);
+        Ok(())
+    }
+
+    #[test]
+    fn compile_bytecode_timeout_positive_value() -> Result<(), Error> {
+        let options = temp_env::with_var(
+            EnvVars::UV_COMPILE_BYTECODE_TIMEOUT,
+            Some("120"),
+            EnvironmentOptions::new,
+        )?;
+        assert_eq!(
+            options.compile_bytecode_timeout,
+            Some(Duration::from_secs(120))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compile_bytecode_timeout_invalid_value_returns_error() {
+        let result = temp_env::with_var(
+            EnvVars::UV_COMPILE_BYTECODE_TIMEOUT,
+            Some("abc"),
+            EnvironmentOptions::new,
+        );
+        let err = match result {
+            Err(Error::InvalidEnvironmentVariable(err)) => Some(err),
+            Err(_) | Ok(_) => None,
+        };
+        assert!(err.is_some(), "expected InvalidEnvironmentVariable error");
+        if let Some(err) = err {
+            assert_eq!(err.name, EnvVars::UV_COMPILE_BYTECODE_TIMEOUT);
+            assert_eq!(err.value, "abc");
+            assert!(
+                err.err
+                    .contains("value should be an integer number of seconds"),
+                "unexpected error message: {}",
+                err.err
+            );
+        }
     }
 }

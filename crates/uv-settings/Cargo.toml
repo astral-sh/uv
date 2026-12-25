@@ -11,7 +11,6 @@ license = { workspace = true }
 
 [lib]
 doctest = false
-test = false
 
 [lints]
 workspace = true
@@ -50,6 +49,9 @@ thiserror = { workspace = true }
 toml = { workspace = true }
 toml_writer = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+temp-env = { workspace = true }
 
 [features]
 schemars = [

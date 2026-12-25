@@ -66,6 +66,7 @@ pub async fn pip_sync(
     reinstall: Reinstall,
     link_mode: Option<LinkMode>,
     compile_bytecode: CompileBytecodeRequest,
+    compile_bytecode_timeout: Option<std::time::Duration>,
     hash_checking: Option<HashCheckingMode>,
     build_hash_checking: HashCheckingMode,
     index_options: PipIndexOptions,
@@ -523,6 +524,7 @@ pub async fn pip_sync(
         compile_bytecode
             .is_enabled()
             .then_some(uv_install_operations::BytecodeCompilation::All),
+        compile_bytecode_timeout,
         &hasher,
         &tags,
         &client,
