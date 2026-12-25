@@ -123,6 +123,30 @@ use uv_settings::ResolverSettings;
 
 use crate::error::ToolLockError;
 
+/// An error raised when installing a tool would overwrite existing executables.
+///
+/// The tool's environment is removed before this error is raised, so the tool is not installed.
+#[derive(Debug, Error)]
+#[error(
+    "Executable{} already {}: {} (use `--force` to overwrite)",
+    if executables.len() == 1 { "" } else { "s" },
+    if executables.len() == 1 { "exists" } else { "exist" },
+    executables.iter().map(|name| name.bold()).join(", ")
+)]
+pub struct ExecutableConflictError {
+    tool: PackageName,
+    executables: Vec<String>,
+}
+
+impl Hinted for ExecutableConflictError {
+    fn hints(&self) -> Hints<'_> {
+        Hints::from(format!(
+            "`{}` was not installed because its executables conflict with existing files",
+            self.tool.cyan()
+        ))
+    }
+}
+
 /// Return all packages which contain an executable with the given name.
 pub(super) fn matching_packages(name: &str, site_packages: &SitePackages) -> Vec<InstalledDist> {
     site_packages
@@ -881,22 +905,17 @@ pub(super) fn finalize_tool_install(
                 );
                 installed_tools.remove_environment(name)?;
 
-                let existing_entrypoints = existing_entrypoints
+                let executables = existing_entrypoints
                     // SAFETY: We know the target has a filename because we just constructed it above
-                    .map(|(_, _, target)| target.file_name().unwrap().to_string_lossy())
-                    .collect::<Vec<_>>();
-                let (s, exists) = if existing_entrypoints.len() == 1 {
-                    ("", "exists")
-                } else {
-                    ("s", "exist")
-                };
-                bail!(
-                    "Executable{s} already {exists}: {} (use `--force` to overwrite)",
-                    existing_entrypoints
-                        .iter()
-                        .map(|name| name.bold())
-                        .join(", ")
-                )
+                    .map(|(_, _, target)| {
+                        target.file_name().unwrap().to_string_lossy().into_owned()
+                    })
+                    .collect();
+                return Err(ExecutableConflictError {
+                    tool: name.clone(),
+                    executables,
+                }
+                .into());
             }
         }
 
