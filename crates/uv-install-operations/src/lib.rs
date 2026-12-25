@@ -378,6 +378,7 @@ pub async fn install(
     build_options: &BuildOptions,
     link_mode: Option<LinkMode>,
     compile: Option<BytecodeCompilation>,
+    compile_bytecode_timeout: Option<Duration>,
     hasher: &HashStrategy,
     tags: &Tags,
     client: &RegistryClient,
@@ -417,6 +418,7 @@ pub async fn install(
         build_options,
         link_mode,
         compile,
+        compile_bytecode_timeout,
         hasher,
         tags,
         client,
@@ -441,6 +443,7 @@ impl InstallationPlan {
         build_options: &BuildOptions,
         link_mode: Option<LinkMode>,
         compile: Option<BytecodeCompilation>,
+        compile_bytecode_timeout: Option<Duration>,
         hasher: &HashStrategy,
         tags: &Tags,
         client: &RegistryClient,
@@ -540,11 +543,20 @@ impl InstallationPlan {
         if let Some(compile) = compile {
             match compile {
                 BytecodeCompilation::All => {
-                    compile_bytecode(venv, concurrency, cache, printer).await?;
+                    compile_bytecode(venv, concurrency, cache, compile_bytecode_timeout, printer)
+                        .await?;
                 }
                 BytecodeCompilation::Installed => {
                     let files = python_source_files_for_installs(venv, &installs);
-                    compile_bytecode_files(files, venv, concurrency, cache, printer).await?;
+                    compile_bytecode_files(
+                        files,
+                        venv,
+                        concurrency,
+                        cache,
+                        compile_bytecode_timeout,
+                        printer,
+                    )
+                    .await?;
                 }
             }
         }

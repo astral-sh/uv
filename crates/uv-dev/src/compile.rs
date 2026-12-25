@@ -7,6 +7,7 @@ use uv_cache::{Cache, CacheArgs};
 use uv_configuration::Concurrency;
 use uv_python_discovery::find_environment;
 use uv_python_types::{EnvironmentPreference, PythonPreference, PythonRequest};
+use uv_settings::EnvironmentOptions;
 
 #[derive(Parser)]
 pub(crate) struct CompileArgs {
@@ -17,7 +18,10 @@ pub(crate) struct CompileArgs {
     cache_args: CacheArgs,
 }
 
-pub(crate) async fn compile(args: CompileArgs) -> anyhow::Result<()> {
+pub(crate) async fn compile(
+    args: CompileArgs,
+    environment: EnvironmentOptions,
+) -> anyhow::Result<()> {
     let cache = Cache::try_from(args.cache_args)?.init().await?;
 
     let interpreter = if let Some(python) = args.python {
@@ -39,6 +43,7 @@ pub(crate) async fn compile(args: CompileArgs) -> anyhow::Result<()> {
         &interpreter,
         &Concurrency::default(),
         cache.root(),
+        environment.compile_bytecode_timeout,
     )
     .await?;
     info!("Compiled {files} files");

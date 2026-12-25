@@ -7869,6 +7869,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_ignored",
+ "temp-env",
  "textwrap",
  "thiserror",
  "toml",

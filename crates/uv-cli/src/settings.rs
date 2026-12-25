@@ -989,6 +989,7 @@ impl ToolRunSettings {
         if torch_backend.is_some() {
             settings.resolver.torch_backend = torch_backend;
         }
+        settings.compile_bytecode_timeout = environment.compile_bytecode_timeout;
         let lfs = GitLfsSetting::new(lfs.then_some(true), environment.lfs);
 
         // Resolve flags from CLI and environment variables.
@@ -1102,6 +1103,7 @@ impl ToolInstallSettings {
         if torch_backend.is_some() {
             settings.resolver.torch_backend = torch_backend;
         }
+        settings.compile_bytecode_timeout = environment.compile_bytecode_timeout;
         let lfs = GitLfsSetting::new(lfs.then_some(true), environment.lfs);
 
         Ok(Self {
@@ -1154,6 +1156,7 @@ pub struct ToolUpgradeSettings {
     pub install_mirrors: PythonInstallMirrors,
     pub args: ResolverInstallerOptions,
     pub filesystem: ResolverInstallerOptions,
+    pub compile_bytecode_timeout: Option<Duration>,
 }
 impl ToolUpgradeSettings {
     /// Resolve the [`ToolUpgradeSettings`] from the CLI and filesystem configuration.
@@ -1225,6 +1228,7 @@ impl ToolUpgradeSettings {
             python_platform,
             args,
             filesystem: configured_resolver_installer_options(filesystem, environment),
+            compile_bytecode_timeout: environment.compile_bytecode_timeout,
             install_mirrors: environment
                 .install_mirrors
                 .clone()
@@ -1484,6 +1488,7 @@ pub struct PythonInstallSettings {
     pub install_mirrors: PythonInstallMirrors,
     pub default: bool,
     pub compile_bytecode: CompileBytecodeRequest,
+    pub compile_bytecode_timeout: Option<Duration>,
 }
 
 impl PythonInstallSettings {
@@ -1545,6 +1550,7 @@ impl PythonInstallSettings {
             compile_bytecode: CompileBytecodeArgs::from(compile_bytecode)
                 .resolve()?
                 .unwrap_or_default(),
+            compile_bytecode_timeout: environment.compile_bytecode_timeout,
         })
     }
 }
@@ -1561,6 +1567,7 @@ pub struct PythonUpgradeSettings {
     pub default: bool,
     pub bin: Option<bool>,
     pub compile_bytecode: CompileBytecodeRequest,
+    pub compile_bytecode_timeout: Option<Duration>,
 }
 
 impl PythonUpgradeSettings {
@@ -1612,6 +1619,7 @@ impl PythonUpgradeSettings {
             compile_bytecode: CompileBytecodeArgs::from(compile_bytecode)
                 .resolve()?
                 .unwrap_or_default(),
+            compile_bytecode_timeout: environment.compile_bytecode_timeout,
         })
     }
 }
@@ -4474,6 +4482,7 @@ fn combine_resolver_installer_settings(
             amd_gpu_architecture: environment.amd_gpu_architecture,
             ..base.resolver
         },
+        compile_bytecode_timeout: environment.compile_bytecode_timeout,
         ..base
     })
 }
@@ -4580,6 +4589,7 @@ pub struct PipSettings {
     pub annotation_style: AnnotationStyle,
     pub link_mode: Option<LinkMode>,
     pub compile_bytecode: CompileBytecodeRequest,
+    pub compile_bytecode_timeout: Option<Duration>,
     pub sources: NoSources,
     pub hash_checking: Option<HashCheckingMode>,
     pub upgrade: Upgrade,
@@ -4931,6 +4941,7 @@ impl PipSettings {
                 .compile_bytecode
                 .combine(compile_bytecode)
                 .unwrap_or_default(),
+            compile_bytecode_timeout: environment.compile_bytecode_timeout,
             sources: NoSources::from_args(
                 args.no_sources.combine(no_sources),
                 args_no_sources_package
