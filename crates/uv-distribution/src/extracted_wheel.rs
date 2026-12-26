@@ -157,8 +157,13 @@ impl ExtractedWheel {
 /// Return the path in the shared file store for eligible wheel files.
 pub(crate) fn shared_file_path(objects: &ArchiveFiles, file: &HashedFile) -> Option<PathBuf> {
     // Sharing tiny files like empty `__init__.py` files saves little space and can
-    // exhaust the filesystem's hardlink limit.
-    const MIN_FILE_SIZE: u64 = 1024;
+    // exhaust the filesystem's hardlink limit. Creating a hard link is much slower on macOS,
+    // so only share files large enough for the space savings to outweigh the per-file cost.
+    const MIN_FILE_SIZE: u64 = if cfg!(target_os = "macos") {
+        4096
+    } else {
+        1024
+    };
     if file.size() < MIN_FILE_SIZE {
         return None;
     }

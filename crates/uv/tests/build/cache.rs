@@ -726,9 +726,9 @@ fn only_payload_files_use_archive_file_store_local_serial() -> Result<()> {
         writeln!(snapshot, "{}", object.display())?;
     }
     assert_snapshot!(apply_filters(snapshot, context.filters()), @"
-    [CACHE_DIR]/files-[VERSION]/10/10f68be043e443de704e6996792fdf16470115530f3bc499f6dc27b6995e76ae
-    [CACHE_DIR]/files-[VERSION]/52/52d121637d6c43b5bf24a8e30067a3eb13542b73d4d583d23de25d33cb61be21
+    [CACHE_DIR]/files-[VERSION]/b1/b15f56e4e9dd70ec5bb8188b217cda716624ac5272cab4878586bd1f993b58a6
     [CACHE_DIR]/files-[VERSION]/bf/bf13d7b1c373edcb8588b94aae048664a6684f665fa4a7e8cd814360e537a049
+    [CACHE_DIR]/files-[VERSION]/f3/f31c76515cd3f65228a8be74f1bae2133fac329a751118b5cfbc2a0ef3cb96f5
     ");
     assert_private_archive_files(&context, &objects)
 }
@@ -753,9 +753,9 @@ fn only_payload_files_use_archive_file_store_local_concurrent() -> Result<()> {
         writeln!(snapshot, "{}", object.display())?;
     }
     assert_snapshot!(apply_filters(snapshot, context.filters()), @"
-    [CACHE_DIR]/files-[VERSION]/10/10f68be043e443de704e6996792fdf16470115530f3bc499f6dc27b6995e76ae
-    [CACHE_DIR]/files-[VERSION]/52/52d121637d6c43b5bf24a8e30067a3eb13542b73d4d583d23de25d33cb61be21
+    [CACHE_DIR]/files-[VERSION]/b1/b15f56e4e9dd70ec5bb8188b217cda716624ac5272cab4878586bd1f993b58a6
     [CACHE_DIR]/files-[VERSION]/bf/bf13d7b1c373edcb8588b94aae048664a6684f665fa4a7e8cd814360e537a049
+    [CACHE_DIR]/files-[VERSION]/f3/f31c76515cd3f65228a8be74f1bae2133fac329a751118b5cfbc2a0ef3cb96f5
     ");
     assert_private_archive_files(&context, &objects)
 }
@@ -785,9 +785,9 @@ async fn only_payload_files_use_archive_file_store_streaming_serial() -> Result<
         writeln!(snapshot, "{}", object.display())?;
     }
     assert_snapshot!(apply_filters(snapshot, context.filters()), @"
-    [CACHE_DIR]/files-[VERSION]/10/10f68be043e443de704e6996792fdf16470115530f3bc499f6dc27b6995e76ae
-    [CACHE_DIR]/files-[VERSION]/52/52d121637d6c43b5bf24a8e30067a3eb13542b73d4d583d23de25d33cb61be21
+    [CACHE_DIR]/files-[VERSION]/b1/b15f56e4e9dd70ec5bb8188b217cda716624ac5272cab4878586bd1f993b58a6
     [CACHE_DIR]/files-[VERSION]/bf/bf13d7b1c373edcb8588b94aae048664a6684f665fa4a7e8cd814360e537a049
+    [CACHE_DIR]/files-[VERSION]/f3/f31c76515cd3f65228a8be74f1bae2133fac329a751118b5cfbc2a0ef3cb96f5
     ");
     assert_private_archive_files(&context, &objects)
 }
@@ -817,11 +817,32 @@ async fn only_payload_files_use_archive_file_store_streaming_concurrent() -> Res
         writeln!(snapshot, "{}", object.display())?;
     }
     assert_snapshot!(apply_filters(snapshot, context.filters()), @"
-    [CACHE_DIR]/files-[VERSION]/10/10f68be043e443de704e6996792fdf16470115530f3bc499f6dc27b6995e76ae
-    [CACHE_DIR]/files-[VERSION]/52/52d121637d6c43b5bf24a8e30067a3eb13542b73d4d583d23de25d33cb61be21
+    [CACHE_DIR]/files-[VERSION]/b1/b15f56e4e9dd70ec5bb8188b217cda716624ac5272cab4878586bd1f993b58a6
     [CACHE_DIR]/files-[VERSION]/bf/bf13d7b1c373edcb8588b94aae048664a6684f665fa4a7e8cd814360e537a049
+    [CACHE_DIR]/files-[VERSION]/f3/f31c76515cd3f65228a8be74f1bae2133fac329a751118b5cfbc2a0ef3cb96f5
     ");
     assert_private_archive_files(&context, &objects)
+}
+
+/// A 1 KiB payload is shared on other platforms, but macOS keeps it in the archive because its
+/// file-store threshold is 4 KiB.
+#[test]
+fn shared_file_threshold_is_higher_on_macos() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let payload = "x".repeat(1024);
+    let (filename, wheel) = WheelBuilder::new(&"threshold".parse()?, &"1.0".parse()?)
+        .files(&[("threshold/payload.py", payload.as_str())])
+        .build();
+    let path = context.temp_dir.child(filename);
+    path.write_binary(&wheel)?;
+    context.pip_install().arg(path.path()).assert().success();
+
+    if cfg!(target_os = "macos") {
+        assert!(!context.cache_bucket(CacheBucket::Files).exists());
+    } else {
+        assert_eq!(context.cache_files(CacheBucket::Files)?.len(), 1);
+    }
+    Ok(())
 }
 
 /// A new wheel URL needs a fresh extraction, but a complete archive with the same
@@ -1267,9 +1288,9 @@ fn assert_private_archive_files(context: &TestContext, objects: &[PathBuf]) -> R
     Ok(())
 }
 
-// Exercise the file store's 1 KiB threshold on both sides.
+// Exercise the file store's thresholds on both sides (1 KiB, and 4 KiB on macOS).
 const MODULE_CONTENTS: &[u8] = &[b' '; 1023];
-const BINARY_PAYLOAD_CONTENTS: &[u8] = &[b'x'; 1024];
+const BINARY_PAYLOAD_CONTENTS: &[u8] = &[b'x'; 4096];
 
 fn binary_payload_wheel(context: &TestContext) -> Result<PathBuf> {
     binary_payload_wheel_in(context.temp_dir.path(), "binary_payload/native.so")
