@@ -89,14 +89,15 @@ fn show_settings_returns_before_running_commands() {
         cache_dir: Some(
             "[CACHE_DIR]/",
         ),
+        tracking: true,
     }
     "#);
 
     diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.cache_size())
         .arg("--show-settings"), @"
     ...
-             \"[CACHE_DIR]/\",
          ),
+         tracking: true,
      }
     +SizeArgs {
     +    output_format: Auto,
@@ -123,8 +124,8 @@ fn show_settings_returns_before_running_commands() {
         .arg("--show-settings")
         .arg("3.12"), @r#"
     ...
-             "[CACHE_DIR]/",
          ),
+         tracking: true,
      }
     +PythonPinSettings {
     +    request: Some(
@@ -150,8 +151,8 @@ fn show_settings_returns_before_running_commands() {
     diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.workspace_dir())
         .arg("--show-settings"), @"
     ...
-             \"[CACHE_DIR]/\",
          ),
+         tracking: true,
      }
     +WorkspaceDirArgs {
     +    package: None,
@@ -162,8 +163,8 @@ fn show_settings_returns_before_running_commands() {
     diff_uv_snapshot!(context.filters(), &baseline, add_shared_args(context.workspace_list())
         .arg("--show-settings"), @"
     ...
-             \"[CACHE_DIR]/\",
          ),
+         tracking: true,
      }
     +WorkspaceListArgs {
     +    paths: false,
@@ -228,6 +229,7 @@ fn pip_compile_baseline() {
         cache_dir: Some(
             "[CACHE_DIR]/",
         ),
+        tracking: true,
     }
     PipCompileSettings {
         format: None,
@@ -447,6 +449,7 @@ fn publish_resolved_settings() -> anyhow::Result<()> {
         cache_dir: Some(
             "[CACHE_DIR]/",
         ),
+        tracking: true,
     }
     PublishSettings {
         files: [
@@ -643,6 +646,7 @@ fn pip_install_baseline() {
         cache_dir: Some(
             "[CACHE_DIR]/",
         ),
+        tracking: true,
     }
     PipInstallSettings {
         package: [],
@@ -861,6 +865,7 @@ fn lock_baseline() {
         cache_dir: Some(
             "[CACHE_DIR]/",
         ),
+        tracking: true,
     }
     LockSettings {
         lock_check: Disabled,
@@ -995,6 +1000,7 @@ fn version_baseline() {
         cache_dir: Some(
             "[CACHE_DIR]/",
         ),
+        tracking: true,
     }
     VersionSettings {
         value: None,
@@ -1144,6 +1150,7 @@ fn tool_install_baseline() {
         cache_dir: Some(
             "[CACHE_DIR]/",
         ),
+        tracking: true,
     }
     ToolInstallSettings {
         package: "anyio",
