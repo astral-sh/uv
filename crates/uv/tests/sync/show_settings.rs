@@ -2891,6 +2891,10 @@ fn unknown_uv_toml_settings() -> anyhow::Result<()> {
             [future]
             nested = { enabled = true }
 
+            [[index]]
+            url = "https://example.com/simple"
+            python-install-mirror = "https://example.com/python"
+
             [pip]
             index-url = "https://example.org/simple"
             unknown = true
@@ -2909,6 +2913,7 @@ fn unknown_uv_toml_settings() -> anyhow::Result<()> {
     warning: Ignoring unknown setting `"pip.index-url"` in `uv.toml`
     warning: Ignoring unknown setting `audit.unknown` in `uv.toml`
     warning: Ignoring unknown setting `future` in `uv.toml`
+    warning: Ignoring unknown setting `index.python-install-mirror` in `uv.toml`
     warning: Ignoring unknown setting `pip.unknown` in `uv.toml`
     warning: Ignoring unknown setting `pip."unknown\"\\.field\u202E"` in `uv.toml`
     "#);

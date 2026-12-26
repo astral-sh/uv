@@ -148,6 +148,18 @@ impl ParsedOptions {
                     group: Some(group),
                     key,
                 });
+            } else if let IgnoredPath::Seq { parent, .. } = parent
+                && let IgnoredPath::Some { parent } = parent
+                && let IgnoredPath::Map {
+                    parent: IgnoredPath::Root,
+                    key: group,
+                } = parent
+                && group == "index"
+            {
+                unknown.push(UnknownSetting {
+                    group: Some("index"),
+                    key,
+                });
             }
         }
     }
