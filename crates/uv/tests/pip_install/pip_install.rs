@@ -3080,6 +3080,49 @@ fn install_extra_index_url_has_priority() {
     context.assert_command("import flask").failure();
 }
 
+/// The first index can publish the requested version without a wheel usable by the interpreter.
+#[test]
+fn install_first_index_incompatible_wheel_hint() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let primary = context.temp_dir.child("primary");
+    let primary_package = primary.child("index-hint-demo");
+    primary_package.create_dir_all()?;
+    primary_package.child("index.html").write_str(
+        r#"<a href="index_hint_demo-1.0-cp39-cp39-any.whl">index_hint_demo-1.0-cp39-cp39-any.whl</a>"#,
+    )?;
+
+    let secondary = context.temp_dir.child("secondary");
+    let secondary_package = secondary.child("index-hint-demo");
+    secondary_package.create_dir_all()?;
+    secondary_package.child("index.html").write_str(
+        r#"<a href="index_hint_demo-1.0-py3-none-any.whl">index_hint_demo-1.0-py3-none-any.whl</a>"#,
+    )?;
+
+    let primary_url = SafeUrl::from_directory_path(primary.path())
+        .map_err(|()| anyhow!("failed to convert primary index path to a file URL"))?;
+    let secondary_url = SafeUrl::from_directory_path(secondary.path())
+        .map_err(|()| anyhow!("failed to convert secondary index path to a file URL"))?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .arg("--index")
+        .arg(primary_url.as_str().trim_end_matches('/'))
+        .arg("--default-index")
+        .arg(secondary_url.as_str().trim_end_matches('/'))
+        .arg("index-hint-demo==1.0"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because index-hint-demo==1.0 has no wheels with a matching Python ABI tag (e.g., `cp312`) and you require index-hint-demo==1.0, we can conclude that your requirements are unsatisfiable.
+
+    hint: `index-hint-demo` was found on file://[TEMP_DIR]/primary, but none of its distributions satisfied the requirement (index-hint-demo==1.0). A compatible version may be available on a subsequent index (e.g., file://[TEMP_DIR]/secondary). By default, uv will only consider versions that are published on the first index that contains a given package, to avoid dependency confusion attacks. If all indexes are equally trusted, use `--index-strategy unsafe-best-match` to consider all versions from all indexes, regardless of the order in which they were defined.
+    hint: You require CPython 3.12 (`cp312`), but we only found wheels for `index-hint-demo` (v1.0) with the following Python ABI tag: `cp39`
+    ");
+
+    Ok(())
+}
+
 /// Ensure that the index is fetched only once when duplicate indices are specified
 #[tokio::test]
 async fn install_deduplicated_indices() {
