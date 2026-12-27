@@ -152,7 +152,8 @@ fn reformat_env_annotations(help: &str) -> String {
         let line = lines[i];
 
         // Classify the line type based on clap's help formatting:
-        // - Argument lines: 6 spaces + `-` or `<` (e.g., "      --offline", "      <PACKAGE>")
+        // - Argument lines: 6 spaces + `-` or `<` (e.g., "      --offline", "      <PACKAGE>"), or
+        //   2 spaces + `-` if there's a short flag (e.g., "  -s, --script")
         // - Description lines: 10 spaces + text (e.g., "          Disable network access")
         // - Section headers: no leading spaces, ends with `:` (e.g., "Options:")
         //
@@ -160,7 +161,7 @@ fn reformat_env_annotations(help: &str) -> String {
         // so we skip ANSI sequences when checking the first content character.
         let indent = line.len() - line.trim_start().len();
         let first_char = first_non_ansi_char(line, indent);
-        let is_arg_line = indent == 6 && matches!(first_char, Some('-' | '<'));
+        let is_arg_line = matches!((indent, first_char), (6, Some('-' | '<')) | (2, Some('-')));
         let is_section_header = indent == 0 && line.ends_with(':');
         let is_description_line = indent == 10;
 
@@ -403,5 +404,40 @@ impl Pager {
             PagerKind::More => false,
             PagerKind::Other(_) => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reformat_env_annotations;
+
+    #[test]
+    fn env_annotation_before_short_option() {
+        let help = "\
+Options:
+      --frozen
+          Run without updating the `uv.lock` file [env: UV_FROZEN=]
+
+  -s, --script
+          Run the given path as a Python script
+
+      --offline
+          Disable network access [env: UV_OFFLINE=]";
+
+        insta::assert_snapshot!(reformat_env_annotations(help), @"
+        Options:
+              --frozen
+                  Run without updating the `uv.lock` file.
+
+                  [env: UV_FROZEN=]
+
+          -s, --script
+                  Run the given path as a Python script
+
+              --offline
+                  Disable network access.
+
+                  [env: UV_OFFLINE=]
+        ");
     }
 }
