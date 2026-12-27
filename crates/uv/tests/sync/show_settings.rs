@@ -69,7 +69,7 @@ fn show_settings_returns_before_running_commands() {
             metadata_range_request: Fallback,
         },
         compile_bytecode_timeout: Some(
-            60s,
+            [TIME],
         ),
         concurrency: Concurrency {
             downloads: 50,
@@ -211,7 +211,7 @@ fn pip_compile_baseline() {
             metadata_range_request: Fallback,
         },
         compile_bytecode_timeout: Some(
-            60s,
+            [TIME],
         ),
         concurrency: Concurrency {
             downloads: 50,
@@ -431,7 +431,7 @@ fn publish_resolved_settings() -> anyhow::Result<()> {
             metadata_range_request: Fallback,
         },
         compile_bytecode_timeout: Some(
-            60s,
+            [TIME],
         ),
         concurrency: Concurrency {
             downloads: 50,
@@ -632,7 +632,7 @@ fn pip_install_baseline() {
             metadata_range_request: Fallback,
         },
         compile_bytecode_timeout: Some(
-            60s,
+            [TIME],
         ),
         concurrency: Concurrency {
             downloads: 50,
@@ -853,7 +853,7 @@ fn lock_baseline() {
             metadata_range_request: Fallback,
         },
         compile_bytecode_timeout: Some(
-            60s,
+            [TIME],
         ),
         concurrency: Concurrency {
             downloads: 50,
@@ -990,7 +990,7 @@ fn version_baseline() {
             metadata_range_request: Fallback,
         },
         compile_bytecode_timeout: Some(
-            60s,
+            [TIME],
         ),
         concurrency: Concurrency {
             downloads: 50,
@@ -1098,7 +1098,7 @@ fn version_baseline() {
             },
             compile_bytecode: false,
             compile_bytecode_timeout: Some(
-                60s,
+                [TIME],
             ),
             reinstall: None,
         },
@@ -1145,7 +1145,7 @@ fn tool_install_baseline() {
             metadata_range_request: Fallback,
         },
         compile_bytecode_timeout: Some(
-            60s,
+            [TIME],
         ),
         concurrency: Concurrency {
             downloads: 50,
@@ -1285,7 +1285,7 @@ fn tool_install_baseline() {
             },
             compile_bytecode: false,
             compile_bytecode_timeout: Some(
-                60s,
+                [TIME],
             ),
             reinstall: None,
         },
