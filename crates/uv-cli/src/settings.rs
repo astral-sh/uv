@@ -90,6 +90,7 @@ pub struct GlobalSettings {
     pub verbose: u8,
     pub color: ColorChoice,
     pub network_settings: NetworkSettings,
+    pub compile_bytecode_timeout: Option<Duration>,
     pub concurrency: Concurrency,
     pub show_settings: bool,
     pub preview: Preview,
@@ -125,6 +126,7 @@ impl GlobalSettings {
             verbose: args.verbose,
             color,
             network_settings,
+            compile_bytecode_timeout: environment.compile_bytecode_timeout,
             concurrency: Concurrency::new(
                 environment
                     .concurrency
@@ -4474,6 +4476,7 @@ fn combine_resolver_installer_settings(
             amd_gpu_architecture: environment.amd_gpu_architecture,
             ..base.resolver
         },
+        compile_bytecode_timeout: environment.compile_bytecode_timeout,
         ..base
     })
 }

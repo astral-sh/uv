@@ -1,5 +1,6 @@
 use std::fmt::Write;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use owo_colors::OwoColorize;
 use tracing::debug;
@@ -19,6 +20,7 @@ use crate::Error;
 pub(super) async fn compile_bytecode(
     venv: &PythonEnvironment,
     concurrency: &Concurrency,
+    timeout: Option<Duration>,
     cache: &Cache,
     printer: Printer,
 ) -> Result<(), Error> {
@@ -37,6 +39,7 @@ pub(super) async fn compile_bytecode(
             &site_packages,
             venv.python_executable(),
             concurrency,
+            timeout,
             cache.root(),
         )
         .await
@@ -54,13 +57,20 @@ pub(super) async fn compile_bytecode_files(
     files: impl IntoIterator<Item = anyhow::Result<PathBuf>>,
     venv: &PythonEnvironment,
     concurrency: &Concurrency,
+    timeout: Option<Duration>,
     cache: &Cache,
     printer: Printer,
 ) -> Result<(), Error> {
     let start = std::time::Instant::now();
-    let files = compile_files(files, venv.python_executable(), concurrency, cache.root())
-        .await
-        .map_err(Error::CompileFiles)?;
+    let files = compile_files(
+        files,
+        venv.python_executable(),
+        concurrency,
+        timeout,
+        cache.root(),
+    )
+    .await
+    .map_err(Error::CompileFiles)?;
     if files == 0 {
         return Ok(());
     }

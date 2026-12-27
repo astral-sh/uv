@@ -258,6 +258,7 @@ pub async fn install(
     python_downloads: PythonDownloads,
     config_discovery: ConfigDiscovery,
     compile_bytecode: CompileBytecodeRequest,
+    compile_bytecode_timeout: Option<std::time::Duration>,
     concurrency: &Concurrency,
     cache: &Cache,
     preview: Preview,
@@ -270,7 +271,14 @@ pub async fn install(
         let mut total_elapsed = std::time::Duration::default();
         let mut total_skipped = 0;
         while let Some(installation) = receiver.recv().await {
-            match compile_stdlib_bytecode(&installation, concurrency, cache).await {
+            match compile_stdlib_bytecode(
+                &installation,
+                concurrency,
+                compile_bytecode_timeout,
+                cache,
+            )
+            .await
+            {
                 Ok(Some((files, elapsed))) => {
                     total_files += files;
                     total_elapsed += elapsed;
@@ -1226,6 +1234,7 @@ fn create_bin_links(
 async fn compile_stdlib_bytecode(
     installation: &ManagedPythonInstallation,
     concurrency: &Concurrency,
+    timeout: Option<std::time::Duration>,
     cache: &Cache,
 ) -> Result<Option<(usize, std::time::Duration)>> {
     let start = std::time::Instant::now();
@@ -1259,6 +1268,7 @@ async fn compile_stdlib_bytecode(
         &stdlib_path,
         &installation.executable(false),
         concurrency,
+        timeout,
         cache.root(),
     )
     .await

@@ -72,6 +72,7 @@ pub async fn sync_from_lock(
         exclude_newer,
         link_mode,
         compile_bytecode,
+        compile_bytecode_timeout,
         reinstall,
         build_options,
         sources,
@@ -227,7 +228,9 @@ pub async fn sync_from_lock(
 
     let bytecode_compilation = compile_bytecode
         .is_enabled()
-        .then_some(BytecodeCompilation::All);
+        .then_some(BytecodeCompilation::All {
+            timeout: compile_bytecode_timeout,
+        });
     let site_packages = SitePackages::from_environment(venv)?;
     let installation_plan = InstallationPlan::build(
         &resolution,

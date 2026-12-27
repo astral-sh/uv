@@ -497,6 +497,22 @@ fn requirement_file_paths_from_environment() -> Result<()> {
     Ok(())
 }
 
+/// An invalid `UV_COMPILE_BYTECODE_TIMEOUT` is rejected up front, before installation.
+#[test]
+fn compile_bytecode_timeout_invalid() {
+    let context = uv_test::test_context!("3.12");
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("anyio==3.7.1")
+        .arg("--compile-bytecode")
+        .env(EnvVars::UV_COMPILE_BYTECODE_TIMEOUT, "foo"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse environment variable `UV_COMPILE_BYTECODE_TIMEOUT` with invalid value `foo`: invalid digit found in string; value should be an integer number of seconds
+    "
+    );
+}
+
 /// Compile only distributions installed by the current operation.
 #[test]
 fn compile_bytecode_for_installed_distributions() -> Result<()> {
