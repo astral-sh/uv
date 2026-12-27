@@ -34,10 +34,12 @@ pub(crate) async fn compile(args: CompileArgs) -> anyhow::Result<()> {
         interpreter.sys_executable().to_path_buf()
     };
 
+    let environment = uv_settings::EnvironmentOptions::new()?;
     let files = uv_installer::compile_tree(
         &fs_err::canonicalize(args.root)?,
         &interpreter,
         &Concurrency::default(),
+        environment.compile_bytecode_timeout,
         cache.root(),
     )
     .await?;

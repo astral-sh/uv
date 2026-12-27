@@ -68,6 +68,9 @@ fn show_settings_returns_before_running_commands() {
             retries: 3,
             metadata_range_request: Fallback,
         },
+        compile_bytecode_timeout: Some(
+            [TIME],
+        ),
         concurrency: Concurrency {
             downloads: 50,
             builds: 16,
@@ -207,6 +210,9 @@ fn pip_compile_baseline() {
             retries: 3,
             metadata_range_request: Fallback,
         },
+        compile_bytecode_timeout: Some(
+            [TIME],
+        ),
         concurrency: Concurrency {
             downloads: 50,
             builds: 16,
@@ -424,6 +430,9 @@ fn publish_resolved_settings() -> anyhow::Result<()> {
             retries: 3,
             metadata_range_request: Fallback,
         },
+        compile_bytecode_timeout: Some(
+            [TIME],
+        ),
         concurrency: Concurrency {
             downloads: 50,
             builds: 16,
@@ -622,6 +631,9 @@ fn pip_install_baseline() {
             retries: 3,
             metadata_range_request: Fallback,
         },
+        compile_bytecode_timeout: Some(
+            [TIME],
+        ),
         concurrency: Concurrency {
             downloads: 50,
             builds: 16,
@@ -840,6 +852,9 @@ fn lock_baseline() {
             retries: 3,
             metadata_range_request: Fallback,
         },
+        compile_bytecode_timeout: Some(
+            [TIME],
+        ),
         concurrency: Concurrency {
             downloads: 50,
             builds: 16,
@@ -974,6 +989,9 @@ fn version_baseline() {
             retries: 3,
             metadata_range_request: Fallback,
         },
+        compile_bytecode_timeout: Some(
+            [TIME],
+        ),
         concurrency: Concurrency {
             downloads: 50,
             builds: 16,
@@ -1079,6 +1097,9 @@ fn version_baseline() {
                 },
             },
             compile_bytecode: false,
+            compile_bytecode_timeout: Some(
+                [TIME],
+            ),
             reinstall: None,
         },
         malware_settings: MalwareCheckSettings {
@@ -1123,6 +1144,9 @@ fn tool_install_baseline() {
             retries: 3,
             metadata_range_request: Fallback,
         },
+        compile_bytecode_timeout: Some(
+            [TIME],
+        ),
         concurrency: Concurrency {
             downloads: 50,
             builds: 16,
@@ -1260,6 +1284,9 @@ fn tool_install_baseline() {
                 },
             },
             compile_bytecode: false,
+            compile_bytecode_timeout: Some(
+                [TIME],
+            ),
             reinstall: None,
         },
         force: false,

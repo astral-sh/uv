@@ -986,6 +986,12 @@ impl TlsCaStore {
     }
 }
 
+/// The default timeout for bytecode compilation, in seconds.
+///
+/// This is longer than any compilation should ever take. It can be configured with
+/// `UV_COMPILE_BYTECODE_TIMEOUT`; a value of `0` disables the timeout.
+pub const DEFAULT_COMPILE_BYTECODE_TIMEOUT: Duration = Duration::from_mins(1);
+
 /// Options loaded from environment variables.
 ///
 /// This is currently a subset of all respected environment variables, most are parsed via Clap at
@@ -1015,6 +1021,7 @@ pub struct EnvironmentOptions {
     /// timeout.
     pub http_read_timeout_upload: Duration,
     pub http_retries: u32,
+    pub compile_bytecode_timeout: Option<Duration>,
     pub concurrency: Concurrency,
     #[cfg(feature = "tracing-durations-export")]
     pub tracing_durations_file: Option<PathBuf>,
@@ -1171,6 +1178,15 @@ impl EnvironmentOptions {
             .unwrap_or(DEFAULT_CONNECT_TIMEOUT),
             http_retries: parse_integer_environment_variable(EnvVars::UV_HTTP_RETRIES, None)?
                 .unwrap_or(uv_client::DEFAULT_RETRIES),
+            compile_bytecode_timeout: match parse_integer_environment_variable(
+                EnvVars::UV_COMPILE_BYTECODE_TIMEOUT,
+                Some("value should be an integer number of seconds"),
+            )? {
+                // A value of `0` disables the timeout.
+                Some(0) => None,
+                Some(timeout) => Some(Duration::from_secs(timeout)),
+                None => Some(DEFAULT_COMPILE_BYTECODE_TIMEOUT),
+            },
             #[cfg(feature = "tracing-durations-export")]
             tracing_durations_file: parse_path_environment_variable(
                 EnvVars::TRACING_DURATIONS_FILE,
