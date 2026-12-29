@@ -1836,6 +1836,7 @@ pub async fn run(cli: Cli, global_initialization: GlobalInitialization) -> Resul
                 args.all_versions,
                 args.all_platforms,
                 args.all_arches,
+                args.all_variants,
                 args.show_urls,
                 args.output_format,
                 args.install_mirrors,

@@ -1949,7 +1949,8 @@ mod tests {
                 os: None,
                 libc: None,
                 build: None,
-                prereleases: None
+                prereleases: None,
+                all_variants: false
             })
         );
         assert_eq!(
@@ -1969,7 +1970,8 @@ mod tests {
                 os: Some(Os::new(target_lexicon::OperatingSystem::Darwin(None))),
                 libc: Some(Libc::None),
                 build: None,
-                prereleases: None
+                prereleases: None,
+                all_variants: false
             })
         );
         assert_eq!(
@@ -1986,7 +1988,8 @@ mod tests {
                 os: None,
                 libc: None,
                 build: None,
-                prereleases: None
+                prereleases: None,
+                all_variants: false
             })
         );
         assert_eq!(
@@ -2006,7 +2009,8 @@ mod tests {
                 os: None,
                 libc: None,
                 build: None,
-                prereleases: None
+                prereleases: None,
+                all_variants: false
             })
         );
 

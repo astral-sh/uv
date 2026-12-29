@@ -41,6 +41,9 @@ pub struct PythonDownloadRequest {
     /// Whether to allow pre-releases or not. If not set, defaults to true if [`Self::version`] is
     /// not None, and false otherwise.
     pub prereleases: Option<bool>,
+
+    /// Whether to ignore the variant constraint in the version request.
+    pub all_variants: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -152,6 +155,7 @@ impl PythonDownloadRequest {
             libc,
             build: None,
             prereleases,
+            all_variants: false,
         }
     }
 
@@ -213,6 +217,12 @@ impl PythonDownloadRequest {
     #[must_use]
     pub fn with_prereleases(mut self, prereleases: bool) -> Self {
         self.prereleases = Some(prereleases);
+        self
+    }
+
+    #[must_use]
+    pub fn with_all_variants(mut self, all_variants: bool) -> Self {
+        self.all_variants = all_variants;
         self
     }
 
@@ -418,7 +428,8 @@ impl PythonDownloadRequest {
             ) {
                 return false;
             }
-            if let Some(variant) = version.variant()
+            if !self.all_variants
+                && let Some(variant) = version.variant()
                 && variant != key.variant
             {
                 return false;
@@ -437,7 +448,7 @@ impl PythonDownloadRequest {
     }
 
     /// Whether this download request opts-in to a debug Python version.
-    pub(crate) fn allows_debug(&self) -> bool {
+    pub fn allows_debug(&self) -> bool {
         self.version.as_ref().is_some_and(VersionRequest::is_debug)
     }
 
