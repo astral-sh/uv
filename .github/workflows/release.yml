@@ -247,6 +247,9 @@ jobs:
           cp dist-manifest.json "$BUILD_MANIFEST_NAME"
         env:
           DIST_TAG_FLAG: ${{ needs.plan.outputs.tag-flag }}
+      - name: "Patch shell installer"
+        shell: bash
+        run: python3 scripts/patch-shell-installer.py target/distrib/uv-installer.sh
       - name: "Check planned GitHub release files"
         shell: bash
         run: |
