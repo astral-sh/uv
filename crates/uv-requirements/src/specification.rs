@@ -30,7 +30,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::Context;
 use rustc_hash::FxHashSet;
 use tracing::instrument;
 
@@ -52,7 +52,7 @@ use uv_requirements_txt::{RequirementsTxt, RequirementsTxtRequirement, SourceCac
 use uv_scripts::{OverrideDependency, Pep723Metadata};
 use uv_warnings::warn_user;
 
-use crate::{RequirementsSource, SourceTree};
+use crate::{Error, RequirementsSource, SourceTree};
 
 #[derive(Debug, Default, Clone)]
 pub struct RequirementsSpecification {
@@ -100,7 +100,7 @@ impl RequirementsSpecification {
     pub async fn from_source(
         source: &RequirementsSource,
         client_builder: &BaseClientBuilder<'_>,
-    ) -> Result<Self> {
+    ) -> Result<Self, Error> {
         Self::from_source_with_cache(source, client_builder, &mut SourceCache::default()).await
     }
 
@@ -247,7 +247,7 @@ impl RequirementsSpecification {
         source: &RequirementsSource,
         client_builder: &BaseClientBuilder<'_>,
         cache: &mut SourceCache,
-    ) -> Result<Self> {
+    ) -> Result<Self, Error> {
         Ok(match source {
             RequirementsSource::Package(requirement) => Self {
                 requirements: vec![UnresolvedRequirementSpecification::from(
@@ -269,7 +269,7 @@ impl RequirementsSpecification {
                 if let RequirementsInput::Local(path) = input
                     && !path.exists()
                 {
-                    return Err(anyhow::anyhow!("File not found: {}", path.user_display()));
+                    return Err(anyhow::anyhow!("File not found: {}", path.user_display()).into());
                 }
 
                 let requirements_txt =
@@ -289,14 +289,17 @@ impl RequirementsSpecification {
                 let content = match fs_err::tokio::read_to_string(&path).await {
                     Ok(content) => content,
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        return Err(anyhow::anyhow!("File not found: {}", path.user_display()));
+                        return Err(
+                            anyhow::anyhow!("File not found: {}", path.user_display()).into()
+                        );
                     }
                     Err(err) => {
                         return Err(anyhow::anyhow!(
                             "Failed to read `{}`: {}",
                             path.user_display(),
                             err
-                        ));
+                        )
+                        .into());
                     }
                 };
                 let pyproject_toml = PyProjectToml::from_toml(&content, path.user_display())
@@ -322,16 +325,17 @@ impl RequirementsSpecification {
                         return Err(anyhow::anyhow!(
                             "`{}` does not contain inline script metadata",
                             input.user_display(),
-                        ));
+                        )
+                        .into());
                     }
-                    Err(err) => return Err(err.into()),
+                    Err(err) => return Err(anyhow::Error::from(err).into()),
                 };
 
                 Self::from_pep723_metadata(&metadata)
             }
             RequirementsSource::SetupPy(path) => {
                 if !path.is_file() {
-                    return Err(anyhow::anyhow!("File not found: {}", path.user_display()));
+                    return Err(anyhow::anyhow!("File not found: {}", path.user_display()).into());
                 }
 
                 Self {
@@ -341,7 +345,7 @@ impl RequirementsSpecification {
             }
             RequirementsSource::SetupCfg(path) => {
                 if !path.is_file() {
-                    return Err(anyhow::anyhow!("File not found: {}", path.user_display()));
+                    return Err(anyhow::anyhow!("File not found: {}", path.user_display()).into());
                 }
 
                 Self {
@@ -353,7 +357,7 @@ impl RequirementsSpecification {
                 if let RequirementsInput::Local(path) = input
                     && !path.exists()
                 {
-                    return Err(anyhow::anyhow!("File not found: {}", path.user_display()));
+                    return Err(anyhow::anyhow!("File not found: {}", path.user_display()).into());
                 }
 
                 Self {
@@ -365,7 +369,8 @@ impl RequirementsSpecification {
                 return Err(anyhow::anyhow!(
                     "Conda environment files (i.e., `{}`) are not supported",
                     input.user_display()
-                ));
+                )
+                .into());
             }
             RequirementsSource::Extensionless(input) => {
                 let content = if let Some(content) = cache.get(input) {
@@ -377,7 +382,9 @@ impl RequirementsSpecification {
                 };
 
                 // Detect if it's a PEP 723 script.
-                if let Some(metadata) = Pep723Metadata::parse(content.as_bytes())? {
+                if let Some(metadata) =
+                    Pep723Metadata::parse(content.as_bytes()).map_err(anyhow::Error::from)?
+                {
                     Self::from_pep723_metadata(&metadata)
                 } else {
                     // If it's not a PEP 723 script, assume it's a `requirements.txt` file.
@@ -418,7 +425,7 @@ impl RequirementsSpecification {
         excludes: &[RequirementsSource],
         groups: Option<&GroupsSpecification>,
         client_builder: &BaseClientBuilder<'_>,
-    ) -> Result<Self> {
+    ) -> Result<Self, Error> {
         let mut spec = Self::default();
         let mut cache = SourceCache::default();
 
@@ -433,7 +440,8 @@ impl RequirementsSpecification {
             return Err(anyhow::anyhow!(
                 "Cannot use `{}` as a constraint file",
                 pylock_toml.user_display()
-            ));
+            )
+            .into());
         }
 
         // Disallow `pylock.toml` files as overrides.
@@ -447,7 +455,8 @@ impl RequirementsSpecification {
             return Err(anyhow::anyhow!(
                 "Cannot use `{}` as an override file",
                 pylock_toml.user_display()
-            ));
+            )
+            .into());
         }
 
         // Disallow `pylock.toml` files as excludes.
@@ -461,7 +470,8 @@ impl RequirementsSpecification {
             return Err(anyhow::anyhow!(
                 "Cannot use `{}` as an exclude file",
                 pylock_toml.user_display()
-            ));
+            )
+            .into());
         }
 
         // If we have a `pylock.toml`, don't allow additional requirements, constraints, or
@@ -476,17 +486,19 @@ impl RequirementsSpecification {
             {
                 return Err(anyhow::anyhow!(
                     "Cannot specify additional requirements alongside a `pylock.toml` file",
-                ));
+                )
+                .into());
             }
             if !constraints.is_empty() {
                 return Err(anyhow::anyhow!(
                     "Cannot specify constraints with a `pylock.toml` file"
-                ));
+                )
+                .into());
             }
             if !overrides.is_empty() {
-                return Err(anyhow::anyhow!(
-                    "Cannot specify overrides with a `pylock.toml` file"
-                ));
+                return Err(
+                    anyhow::anyhow!("Cannot specify overrides with a `pylock.toml` file").into(),
+                );
             }
 
             // If we have a `pylock.toml`, disallow specifying paths for groups; instead, require
@@ -497,7 +509,7 @@ impl RequirementsSpecification {
                     if group.path.is_some() {
                         return Err(anyhow::anyhow!(
                             "Cannot specify paths for groups with a `pylock.toml` file; all groups must refer to the `pylock.toml` file"
-                        ));
+                        ).into());
                     }
                     names.push(group.name.clone());
                 }
@@ -566,7 +578,8 @@ impl RequirementsSpecification {
                         "Multiple `pylock.toml` files specified: `{}` vs. `{}`",
                         existing.user_display(),
                         pylock.user_display(),
-                    ));
+                    )
+                    .into());
                 }
                 spec.pylock = Some(pylock);
             }
@@ -583,7 +596,8 @@ impl RequirementsSpecification {
                 {
                     return Err(anyhow::anyhow!(
                         "Multiple index URLs specified: `{existing}` vs. `{index_url}`",
-                    ));
+                    )
+                    .into());
                 }
                 spec.index_url = Some(index_url);
             }
@@ -610,7 +624,7 @@ impl RequirementsSpecification {
                     UnresolvedRequirement::Unnamed(requirement) => {
                         return Err(anyhow::anyhow!(
                             "Unnamed requirements are not allowed as constraints (found: `{requirement}`)"
-                        ));
+                        ).into());
                     }
                 }
             }
@@ -623,7 +637,8 @@ impl RequirementsSpecification {
                 {
                     return Err(anyhow::anyhow!(
                         "Multiple index URLs specified: `{existing}` vs. `{index_url}`",
-                    ));
+                    )
+                    .into());
                 }
                 spec.index_url = Some(index_url);
             }
@@ -651,7 +666,8 @@ impl RequirementsSpecification {
                 {
                     return Err(anyhow::anyhow!(
                         "Multiple index URLs specified: `{existing}` vs. `{index_url}`",
-                    ));
+                    )
+                    .into());
                 }
                 spec.index_url = Some(index_url);
             }
@@ -675,7 +691,7 @@ impl RequirementsSpecification {
                     UnresolvedRequirement::Unnamed(requirement) => {
                         return Err(anyhow::anyhow!(
                             "Unnamed requirements are not allowed as exclusions (found: `{requirement}`)"
-                        ));
+                        ).into());
                     }
                 }
             }
@@ -686,7 +702,7 @@ impl RequirementsSpecification {
     }
 
     /// Parse an individual package requirement.
-    pub fn parse_package(name: &str) -> Result<UnresolvedRequirementSpecification> {
+    pub fn parse_package(name: &str) -> anyhow::Result<UnresolvedRequirementSpecification> {
         let requirement = RequirementsTxtRequirement::parse(name, &*CWD, false)
             .with_context(|| format!("Failed to parse: `{name}`"))?;
         Ok(UnresolvedRequirementSpecification::from(requirement))
@@ -696,7 +712,7 @@ impl RequirementsSpecification {
     pub async fn from_simple_sources(
         requirements: &[RequirementsSource],
         client_builder: &BaseClientBuilder<'_>,
-    ) -> Result<Self> {
+    ) -> Result<Self, Error> {
         Self::from_sources(requirements, &[], &[], &[], None, client_builder).await
     }
 
@@ -740,17 +756,28 @@ pub struct GroupsSpecification {
 async fn read_file(
     input: &RequirementsInput,
     client_builder: &BaseClientBuilder<'_>,
-) -> Result<String> {
+) -> Result<String, Error> {
     match input {
-        RequirementsInput::Stdin => Ok(uv_fs::read_stdin_to_string_transcode()?),
+        RequirementsInput::Stdin => {
+            Ok(uv_fs::read_stdin_to_string_transcode().map_err(anyhow::Error::from)?)
+        }
         RequirementsInput::Remote(url) => {
             let client = client_builder.build()?;
-            let response = client.for_host(url).get(url.clone()).send().await?;
+            let response = client
+                .for_host(url)
+                .get(url.clone())
+                .send()
+                .await
+                .map_err(anyhow::Error::from)?;
 
-            response.error_for_status_ref()?;
+            response
+                .error_for_status_ref()
+                .map_err(anyhow::Error::from)?;
 
-            Ok(response.text().await?)
+            Ok(response.text().await.map_err(anyhow::Error::from)?)
         }
-        RequirementsInput::Local(path) => Ok(uv_fs::read_to_string_transcode(path).await?),
+        RequirementsInput::Local(path) => Ok(uv_fs::read_to_string_transcode(path)
+            .await
+            .map_err(anyhow::Error::from)?),
     }
 }

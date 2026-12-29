@@ -19,10 +19,12 @@ use policy::{InternalSerializationPolicy, Raw, SerializationPolicy, Unserializab
 
 const SENSITIVE_QUERY_PARAMETERS: &[&str] = &[
     "sig",
+    "Signature",
     "X-Amz-Credential",
     "X-Amz-Security-Token",
     "X-Amz-Signature",
-    "sig",
+    "X-Goog-Credential",
+    "X-Goog-Signature",
 ];
 
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
@@ -404,6 +406,11 @@ impl<P: SerializationPolicy> SafeUrl<P> {
         self.0.path_segments()
     }
 
+    /// Return the percent-encoded query, without the leading question mark, if present.
+    pub fn query(&self) -> Option<&str> {
+        self.0.query()
+    }
+
     /// Return the decoded query name/value pairs.
     pub fn query_pairs(&self) -> url::form_urlencoded::Parse<'_> {
         self.0.query_pairs()
@@ -719,6 +726,7 @@ fn display_with_redacted_credentials(
 mod tests {
     use indoc::{formatdoc, indoc};
     use insta::assert_debug_snapshot;
+    use test_case::test_case;
 
     use super::*;
 
@@ -898,6 +906,30 @@ mod tests {
     }
 
     #[test]
+    fn redact_cloudfront_signed_url() -> Result<(), SafeUrlError> {
+        let url = SafeUrl::parse(
+            "https://example.cloudfront.net/dist.whl?Expires=1767290400&Signature=signature&Key-Pair-Id=key",
+        )?;
+        assert_eq!(
+            url.to_string(),
+            "https://example.cloudfront.net/dist.whl?Expires=1767290400&Signature=****&Key-Pair-Id=key"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn redact_google_cloud_storage_signed_url() -> Result<(), SafeUrlError> {
+        let url = SafeUrl::parse(
+            "https://storage.googleapis.com/bucket/dist.whl?X-Goog-Credential=credential&X-Goog-Expires=900&X-Goog-Signature=signature",
+        )?;
+        assert_eq!(
+            url.to_string(),
+            "https://storage.googleapis.com/bucket/dist.whl?X-Goog-Credential=****&X-Goog-Expires=900&X-Goog-Signature=****"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn redact_azure_shared_access_signature() -> Result<(), SafeUrlError> {
         let url = SafeUrl::parse(
             "https://example.blob.core.windows.net/dist.whl?sv=2026-01-01&sig=signature&sp=r",
@@ -1035,43 +1067,36 @@ mod tests {
         );
     }
 
-    #[test]
-    fn parse_url_ambiguous() {
-        for url in &[
-            "https://user/name:password@domain/a/b/c",
-            "https://user\\name:password@domain/a/b/c",
-            "https://user#name:password@domain/a/b/c",
-            "https://user.com/name:password@domain/a/b/c",
-        ] {
-            let err = SafeUrl::parse(url).unwrap_err();
-            match err {
-                SafeUrlError::AmbiguousAuthority(redacted) => {
-                    assert!(redacted.starts_with("https:***@domain/a/b/c"));
-                }
-                SafeUrlError::Url(_) => panic!("expected AmbiguousAuthority error"),
+    #[test_case("https://user/name:password@domain/a/b/c"; "slash")]
+    #[test_case("https://user\\name:password@domain/a/b/c"; "backslash")]
+    #[test_case("https://user#name:password@domain/a/b/c"; "fragment")]
+    #[test_case("https://user.com/name:password@domain/a/b/c"; "host_like_username")]
+    fn parse_url_ambiguous(url: &str) {
+        let err = SafeUrl::parse(url).unwrap_err();
+        match err {
+            SafeUrlError::AmbiguousAuthority(redacted) => {
+                assert!(redacted.starts_with("https:***@domain/a/b/c"));
             }
+            SafeUrlError::Url(_) => panic!("expected AmbiguousAuthority error"),
         }
     }
 
-    #[test]
-    fn parse_url_not_ambiguous() {
-        for url in &[
-            // https://github.com/astral-sh/uv/issues/16756
-            "file:///C:/jenkins/ython_Environment_Manager_PR-251@2/venv%201/workspace",
-            // https://github.com/astral-sh/uv/issues/17214
-            // Git proxy URLs with nested schemes should not trigger the ambiguity check
-            "git+https://githubproxy.cc/https://github.com/user/repo.git@branch",
-            "git+https://proxy.example.com/https://github.com/org/project@v1.0.0",
-            "git+https://proxy.example.com/https://github.com/org/project@refs/heads/main",
-            // https://github.com/astral-sh/uv/issues/19887
-            // Windows `git+file://` URLs pair a drive-letter `:` with an `@` revision, but use a
-            // file transport and so carry no credentials.
-            "git+file:///C:/Users/ferris/repo.git@v1.0",
-            "git+file:///C:/Users/ferris/repo.git@10c049896212932ad5f7b19456d90bc604eeca53",
-            "hg+file:///C:/Users/ferris/repo@default",
-        ] {
-            SafeUrl::parse(url).unwrap();
-        }
+    // https://github.com/astral-sh/uv/issues/16756
+    #[test_case("file:///C:/jenkins/python_Environment_Manager_PR-251@2/venv%201/workspace"; "file_path_with_at_sign")]
+    // https://github.com/astral-sh/uv/issues/17214
+    // Git proxy URLs with nested schemes should not trigger the ambiguity check
+    #[test_case("git+https://githubproxy.cc/https://github.com/user/repo.git@branch"; "git_proxy_branch")]
+    #[test_case("git+https://proxy.example.com/https://github.com/org/project@v1.0.0"; "git_proxy_tag")]
+    #[test_case("git+https://proxy.example.com/https://github.com/org/project@refs/heads/main"; "git_proxy_ref")]
+    // https://github.com/astral-sh/uv/issues/19887
+    // Windows `git+file://` URLs pair a drive-letter `:` with an `@` revision, but use a
+    // file transport and so carry no credentials.
+    #[test_case("git+file:///C:/Users/ferris/repo.git@v1.0"; "git_file_tag")]
+    #[test_case("git+file:///C:/Users/ferris/repo.git@10c049896212932ad5f7b19456d90bc604eeca53"; "git_file_commit")]
+    #[test_case("hg+file:///C:/Users/ferris/repo@default"; "mercurial_file_branch")]
+    fn parse_url_not_ambiguous(url: &str) -> Result<(), SafeUrlError> {
+        SafeUrl::parse(url)?;
+        Ok(())
     }
 
     #[test]

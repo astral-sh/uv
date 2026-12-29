@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use uv_cache::Cache;
 use uv_client::{BaseClientBuilder, RegistryClientBuilder};
-use uv_command_support::{ExitStatus, OutputWriter, Printer, UvError};
+use uv_command_support::{ExitStatus, OutputStyle, OutputWriter, Printer, UvError};
 use uv_configuration::{
     ActiveEnvironment, Concurrency, DependencyGroups, DependencyGroupsWithDefaults, EditableMode,
     ExportFormat, ExtrasSpecification, ExtrasSpecificationWithDefaults, InstallOptions,
@@ -38,6 +38,8 @@ use uv_scripts::Pep723Script;
 use uv_settings::{FrozenSource, LockCheck, PythonInstallMirrors, ResolverSettings};
 use uv_warnings::warn_user;
 use uv_workspace::{DiscoveryOptions, MemberDiscovery, VirtualProject, WorkspaceCache};
+
+use crate::ProjectError;
 
 #[derive(Debug, Clone)]
 #[expect(clippy::large_enum_variant)]
@@ -287,7 +289,8 @@ pub async fn export(
                         cache,
                         printer,
                     )
-                    .await?
+                    .await
+                    .map_err(UvError::from)?
                     .into_interpreter(),
                     ExportTarget::Project(project) => {
                         // Selected groups can impose additional Python requirements on a single export.
@@ -320,7 +323,8 @@ pub async fn export(
                             cache,
                             printer,
                         )
-                        .await?
+                        .await
+                        .map_err(UvError::from)?
                         .into_interpreter()
                     }
                 })
@@ -438,7 +442,12 @@ pub async fn export(
                     preview,
                 )
                 .await
-                .with_context(|| format!("Failed to export `{}`", entry.output_file.display()))?,
+                .map_err(|error| {
+                    UvError::from(error).context(format!(
+                        "Failed to export `{}`",
+                        entry.output_file.display()
+                    ))
+                })?,
             );
         }
         // Render every selection before replacing any output, so invalid selections leave files intact.
@@ -489,7 +498,8 @@ pub async fn export(
         cache,
         preview,
     )
-    .await?
+    .await
+    .map_err(UvError::from)?
     .commit()
     .await?;
 
@@ -521,7 +531,7 @@ async fn render_export<'output>(
     quiet: bool,
     cache: &Cache,
     preview: Preview,
-) -> Result<OutputWriter<'output>> {
+) -> Result<OutputWriter<'output>, ProjectError> {
     // Identify the installation target.
     let target = match source {
         ExportSource::Manifest(ExportTarget::Project(project)) => InstallTarget::from_project(
@@ -559,11 +569,9 @@ async fn render_export<'output>(
                 .filter_map(clap::ValueEnum::to_possible_value)
                 .map(|value| value.get_name().to_string())
                 .join(", ")
-        ));
+        )
+        .into());
     }
-
-    // Write the resolved dependencies to the output channel.
-    let mut writer = OutputWriter::new(!quiet || output_file.is_none(), output_file);
 
     // Determine the output format.
     let format = format.unwrap_or_else(|| {
@@ -583,6 +591,12 @@ async fn render_export<'output>(
         }
     });
 
+    let style = match format {
+        ExportFormat::RequirementsTxt | ExportFormat::PylockToml => OutputStyle::Styled,
+        ExportFormat::CycloneDX1_5 => OutputStyle::Raw,
+    };
+    let mut writer = OutputWriter::new(!quiet || output_file.is_none(), output_file, style);
+
     // Skip conflict detection for CycloneDX exports, as SBOMs are meant to document all dependencies including conflicts.
     if !matches!(format, ExportFormat::CycloneDX1_5) {
         detect_conflicts(&target, extras, groups)?;
@@ -597,7 +611,7 @@ async fn render_export<'output>(
             if !is_pylock_toml(file_name) {
                 return Err(anyhow!(
                     "Expected the output filename to be `pylock.toml` or `pylock.<name>.toml`, where `<name>` is non-empty and contains no dots; found `{file_name}`",
-                ));
+                ).into());
             }
         }
     }
@@ -614,7 +628,8 @@ async fn render_export<'output>(
                 editable,
                 hashes,
                 install_options,
-            )?;
+            )
+            .map_err(anyhow::Error::from)?;
 
             if include_header {
                 writeln!(
@@ -679,6 +694,7 @@ async fn render_export<'output>(
                 .unwrap_or(&CWD);
             let mut export = PylockToml::from_lock(
                 &target,
+                &settings.index_locations,
                 output_dir,
                 prune,
                 extras,
@@ -686,7 +702,8 @@ async fn render_export<'output>(
                 include_annotations,
                 editable.as_ref(),
                 install_options,
-            )?;
+            )
+            .map_err(anyhow::Error::from)?;
 
             // Registries don't always provide hashes, but `packages.*.hashes` is a required
             // key in PEP 751, so we have to download and hash files with missing hashes.
@@ -696,7 +713,8 @@ async fn render_export<'output>(
                     .build()?;
                 export
                     .generate_missing_hashes(&client, concurrency.downloads, output_dir)
-                    .await?;
+                    .await
+                    .map_err(anyhow::Error::from)?;
             }
 
             if include_header {
@@ -707,7 +725,7 @@ async fn render_export<'output>(
                 )?;
                 writeln!(writer, "{}", format!("#    {}", cmd()).green())?;
             }
-            write!(writer, "{}", export.to_toml()?)?;
+            write!(writer, "{}", export.to_toml().map_err(anyhow::Error::from)?)?;
         }
         ExportFormat::CycloneDX1_5 => {
             let export = cyclonedx_json::from_lock(
@@ -720,7 +738,8 @@ async fn render_export<'output>(
                 install_options,
                 preview,
                 all_packages,
-            )?;
+            )
+            .map_err(anyhow::Error::from)?;
 
             serde_json::to_writer_pretty(&mut writer, &export)
                 .context("Failed to serialize JSON")?;

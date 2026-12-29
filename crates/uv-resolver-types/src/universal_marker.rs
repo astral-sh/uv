@@ -869,6 +869,7 @@ mod tests {
     use super::*;
     use std::str::FromStr;
 
+    use test_case::test_case;
     use uv_pep508::MarkerEnvironmentBuilder;
     use uv_pypi_types::ConflictSet;
 
@@ -1004,103 +1005,71 @@ mod tests {
         let cm = ConflictMarker::from_conflicts(&conflicts);
         assert_eq!(
             to_str(cm),
-            "(extra != 'extra-3-pkg-bar' and extra != 'extra-3-pkg-baz') \
-             or (extra != 'extra-3-pkg-bar' and extra != 'extra-3-pkg-foo') \
-             or (extra != 'extra-3-pkg-baz' and extra != 'extra-3-pkg-foo')",
+            "extra != 'extra-3-pkg-bar' and (extra != 'extra-3-pkg-baz' or extra != 'extra-3-pkg-foo') \
+             or extra != 'extra-3-pkg-baz' and extra != 'extra-3-pkg-foo'",
         );
 
         let conflicts = create_conflicts([create_set(["foo", "bar"]), create_set(["fox", "ant"])]);
         let cm = ConflictMarker::from_conflicts(&conflicts);
         assert_eq!(
             to_str(cm),
-            "(extra != 'extra-3-pkg-ant' and extra != 'extra-3-pkg-bar') or \
-             (extra != 'extra-3-pkg-ant' and extra != 'extra-3-pkg-foo') or \
-             (extra != 'extra-3-pkg-bar' and extra != 'extra-3-pkg-fox') or \
-             (extra != 'extra-3-pkg-foo' and extra != 'extra-3-pkg-fox')",
+            "extra != 'extra-3-pkg-ant' and (extra != 'extra-3-pkg-bar' or extra != 'extra-3-pkg-foo') \
+             or (extra != 'extra-3-pkg-bar' or extra != 'extra-3-pkg-foo') and extra != 'extra-3-pkg-fox'",
         );
-        // I believe because markers are put into DNF, the marker we get here
-        // is a lot bigger than what we might expect. Namely, this is how it's
-        // constructed:
-        //
-        //     (extra != 'extra-3-pkg-foo' or extra != 'extra-3-pkg-bar')
-        //     and (extra != 'extra-3-pkg-fox' or extra != 'extra-3-pkg-ant')
-        //
-        // In other words, you can't have both `foo` and `bar` active, and you
-        // can't have both `fox` and `ant` active. But any other combination
-        // is valid. So let's step through all of them to make sure the marker
-        // below gives the expected result. (I did this because it's not at all
-        // obvious to me that the above two markers are equivalent.)
-        let disallowed = [
-            vec!["foo", "bar"],
-            vec!["fox", "ant"],
-            vec!["foo", "fox", "bar"],
-            vec!["foo", "ant", "bar"],
-            vec!["ant", "foo", "fox"],
-            vec!["ant", "bar", "fox"],
-            vec!["foo", "bar", "fox", "ant"],
-        ];
-        for extra_names in disallowed {
-            let extras = extra_names
-                .iter()
-                .copied()
-                .map(|name| (create_package("pkg"), create_extra(name)))
-                .collect::<Vec<(PackageName, ExtraName)>>();
-            let groups = Vec::<(PackageName, GroupName)>::new();
-            assert!(
-                !UniversalMarker::new(MarkerTree::TRUE, cm).evaluate_only_extras(&extras, &groups),
-                "expected `{extra_names:?}` to evaluate to `false` in `{cm:?}`"
-            );
-        }
-        let allowed = [
-            vec![],
-            vec!["foo"],
-            vec!["bar"],
-            vec!["fox"],
-            vec!["ant"],
-            vec!["foo", "fox"],
-            vec!["foo", "ant"],
-            vec!["bar", "fox"],
-            vec!["bar", "ant"],
-        ];
-        for extra_names in allowed {
-            let extras = extra_names
-                .iter()
-                .copied()
-                .map(|name| (create_package("pkg"), create_extra(name)))
-                .collect::<Vec<(PackageName, ExtraName)>>();
-            let groups = Vec::<(PackageName, GroupName)>::new();
-            assert!(
-                UniversalMarker::new(MarkerTree::TRUE, cm).evaluate_only_extras(&extras, &groups),
-                "expected `{extra_names:?}` to evaluate to `true` in `{cm:?}`"
-            );
-        }
+    }
+
+    /// A selection is invalid if it activates both `foo` and `bar`, or both `fox` and `ant`.
+    #[test_case(&["foo", "bar"], false; "foo_bar")]
+    #[test_case(&["fox", "ant"], false; "fox_ant")]
+    #[test_case(&["foo", "fox", "bar"], false; "foo_fox_bar")]
+    #[test_case(&["foo", "ant", "bar"], false; "foo_ant_bar")]
+    #[test_case(&["ant", "foo", "fox"], false; "ant_foo_fox")]
+    #[test_case(&["ant", "bar", "fox"], false; "ant_bar_fox")]
+    #[test_case(&["foo", "bar", "fox", "ant"], false; "all_extras")]
+    #[test_case(&[], true; "no_extras")]
+    #[test_case(&["foo"], true; "foo")]
+    #[test_case(&["bar"], true; "bar")]
+    #[test_case(&["fox"], true; "fox")]
+    #[test_case(&["ant"], true; "ant")]
+    #[test_case(&["foo", "fox"], true; "foo_fox")]
+    #[test_case(&["foo", "ant"], true; "foo_ant")]
+    #[test_case(&["bar", "fox"], true; "bar_fox")]
+    #[test_case(&["bar", "ant"], true; "bar_ant")]
+    fn evaluate_conflict_marker(extra_names: &[&str], expected: bool) {
+        let conflicts = create_conflicts([create_set(["foo", "bar"]), create_set(["fox", "ant"])]);
+        let marker = ConflictMarker::from_conflicts(&conflicts);
+        let extras = extra_names
+            .iter()
+            .map(|name| (create_package("pkg"), create_extra(name)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            UniversalMarker::new(MarkerTree::TRUE, marker)
+                .evaluate_only_extras::<_, _, GroupName>(&extras, &[]),
+            expected
+        );
     }
 
     /// Only referenced items in the same conflict set constrain each other.
-    #[test]
-    fn relevant_conflicts_as_marker() {
+    #[test_case(&[], ConflictMarker::TRUE; "no_extras")]
+    #[test_case(&["foo"], ConflictMarker::TRUE; "one_extra")]
+    #[test_case(&["foo", "fox"], ConflictMarker::TRUE; "different_conflict_sets")]
+    #[test_case(
+        &["foo", "bar"],
+        create_extra_marker("foo").negate().or(create_extra_marker("bar").negate());
+        "same_conflict_set"
+    )]
+    fn relevant_conflicts_as_marker(referenced: &[&str], expected: ConflictMarker) {
         let conflicts = create_conflicts([
             create_set(["foo", "bar", "baz"]),
             create_set(["fox", "ant"]),
         ]);
-        let pair = create_extra_marker("foo")
-            .negate()
-            .or(create_extra_marker("bar").negate());
-        for (referenced, expected) in [
-            (&[][..], ConflictMarker::TRUE),
-            (&["foo"][..], ConflictMarker::TRUE),
-            (&["foo", "fox"][..], ConflictMarker::TRUE),
-            (&["foo", "bar"][..], pair),
-        ] {
-            let markers = referenced
-                .iter()
-                .map(|extra| UniversalMarker::new(MarkerTree::TRUE, create_extra_marker(extra)));
-            assert_eq!(
-                ConflictMarker::from_relevant_conflicts(&conflicts, markers),
-                expected,
-                "referenced extras: {referenced:?}",
-            );
-        }
+        let markers = referenced
+            .iter()
+            .map(|extra| UniversalMarker::new(MarkerTree::TRUE, create_extra_marker(extra)));
+        assert_eq!(
+            ConflictMarker::from_relevant_conflicts(&conflicts, markers),
+            expected,
+        );
     }
 
     /// This tests conflict marker simplification after "imbibing" world

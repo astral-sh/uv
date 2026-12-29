@@ -1,4 +1,4 @@
-name: Sync uv-dev
+name: Automations
 
 on:
   push:
@@ -16,8 +16,8 @@ env:
 
 jobs:
   sync:
-    name: Sync uv-dev
-    if: github.repository == 'astral-sh/uv'
+    name: sync uv-dev
+    if: github.repository == 'astral-sh/uv' && github.ref == 'refs/heads/main'
     runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-2' || 'ubuntu-slim' }}
     environment:
       name: automations
@@ -27,7 +27,7 @@ jobs:
     steps:
       - name: Get uv-dev token
         id: token
-        uses: astral-sh/github-actions/simple-token-service@eb81cf4d13127c3f9539f621c17e4c65327636c8
+        uses: astral-sh/github-actions/simple-token-service@a1219d234dc374e5d5724f1295a66c59dd51e6d2 # 2026.12.19
         with:
           exchange-url: ${{ secrets.STS_API_URL }}/exchange
           audience: ${{ secrets.STS_API_URL }}
@@ -38,10 +38,7 @@ jobs:
             workflows: write
 
       - name: Sync main
-        env:
-          GH_TOKEN: ${{ steps.token.outputs.token }}
-        run: |
-          gh api \
-            --method POST \
-            repos/astral-sh/uv-dev/merge-upstream \
-            --field branch=main
+        uses: astral-sh/github-actions/sync-fork@a1219d234dc374e5d5724f1295a66c59dd51e6d2 # 2026.12.19
+        with:
+          destination-repository: ${{ steps.token.outputs.repository }}
+          token: ${{ steps.token.outputs.token }}

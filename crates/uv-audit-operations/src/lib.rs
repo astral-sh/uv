@@ -14,7 +14,7 @@ use uv_audit::{
 };
 use uv_cache::Cache;
 use uv_client::{BaseClientBuilder, CachedClient, RegistryClientBuilder};
-use uv_command_support::{ExitStatus, Printer};
+use uv_command_support::{ExitStatus, Printer, UvError};
 use uv_configuration::{
     AuditOutputFormat, Concurrency, DependencyGroupsWithDefaults, ExtrasSpecificationWithDefaults,
     KeyringProviderType,
@@ -57,7 +57,8 @@ pub async fn audit_lock(
     let auditable = lock.auditable(extras, groups, |_| true);
     let mut projects = auditable.projects(root)?;
 
-    // Flat indexes cannot provide PEP 792 project-status metadata.
+    // Flat indexes lack PEP 792 metadata, so skip them for project status checks. Still
+    // include their packages in vulnerability queries.
     let flat_index_urls: FxHashSet<&IndexUrl> = index_locations
         .flat_indexes()
         .map(|index| &index.url)
@@ -69,11 +70,12 @@ pub async fn audit_lock(
         .packages()
         .map(|(name, version)| Dependency::new(name.clone(), version.clone()))
         .collect();
-    let base_client = client_builder.clone().build()?;
+    let base_client = client_builder.clone().build().map_err(UvError::from)?;
     let registry_client = RegistryClientBuilder::new(client_builder, cache.clone())
         .index_locations(index_locations.clone())
         .keyring(keyring_provider)
-        .build()?;
+        .build()
+        .map_err(UvError::from)?;
     let capabilities = IndexCapabilities::default();
     let status_audit =
         ProjectStatusAudit::new(&registry_client, &capabilities, concurrency.clone());
@@ -105,20 +107,17 @@ pub async fn audit_lock(
         .into_iter()
         .filter(|finding| match finding {
             Finding::Vulnerability(vulnerability) => {
-                if let Some(id) = ignore.iter().find(|id| vulnerability.matches(id)) {
-                    matched_ignores.insert(id.clone());
-                    return false;
-                }
-                if let Some(id) = ignore_until_fixed
-                    .iter()
-                    .find(|id| vulnerability.matches(id))
-                {
-                    matched_ignores.insert(id.clone());
-                    if vulnerability.fix_versions.is_empty() {
-                        return false;
+                let mut ignored = false;
+                for (rules, suppress_if_matched) in [
+                    (ignore, true),
+                    (ignore_until_fixed, vulnerability.fix_versions.is_empty()),
+                ] {
+                    for id in rules.iter().filter(|id| vulnerability.matches(id)) {
+                        matched_ignores.insert(id.clone());
+                        ignored |= suppress_if_matched;
                     }
                 }
-                true
+                !ignored
             }
             Finding::ProjectStatus(_) => true,
         })
@@ -341,11 +340,8 @@ impl AuditResults {
         let (vulnerabilities, statuses) = self.split_findings();
         let report = json::Report::from_findings(self.n_packages, &vulnerabilities, &statuses);
 
-        writeln!(
-            self.printer.stdout_important(),
-            "{}",
-            serde_json::to_string_pretty(&report)?
-        )?;
+        self.printer
+            .write_json(&serde_json::to_string_pretty(&report)?)?;
 
         Ok(self.exit_status())
     }
@@ -354,11 +350,8 @@ impl AuditResults {
         let (vulnerabilities, statuses) = self.split_findings();
         let report = sarif::Report::from_findings(&vulnerabilities, &statuses, &self.artifact_uri);
 
-        writeln!(
-            self.printer.stdout_important(),
-            "{}",
-            serde_json::to_string_pretty(&report)?
-        )?;
+        self.printer
+            .write_json(&serde_json::to_string_pretty(&report)?)?;
 
         Ok(self.exit_status())
     }

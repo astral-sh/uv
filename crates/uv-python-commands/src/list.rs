@@ -19,8 +19,7 @@ use uv_python_types::{
 };
 use uv_settings::PythonInstallMirrors;
 
-use uv_command_support::ExitStatus;
-use uv_command_support::Printer;
+use uv_command_support::{ExitStatus, Printer, UvError};
 use uv_settings::PythonListKinds;
 
 #[derive(Debug, Clone, Eq, PartialEq, PartialOrd, Ord)]
@@ -123,7 +122,9 @@ pub async fn list(
             cache,
             install_mirrors.python_downloads_json_url.as_deref(),
         )
-        .await?;
+        .await
+        .map_err(uv_python_discovery::Error::Download)
+        .map_err(UvError::from)?;
 
         let downloads = download_list
             .iter_matching(&download_request)
@@ -285,7 +286,7 @@ pub async fn list(
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            writeln!(printer.stdout(), "{}", serde_json::to_string(&data)?)?;
+            printer.write_json(&serde_json::to_string(&data)?)?;
         }
         PythonListFormat::Text => {
             // Compute the width of the first column.

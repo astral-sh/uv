@@ -10,10 +10,9 @@ use uv_normalize::{ExtraName, PackageName};
 use uv_pep440::{Version, VersionSpecifiers};
 use uv_pep508::Requirement;
 
-use crate::lenient_requirement::LenientRequirement;
 use crate::metadata::Headers;
 use crate::metadata::pyproject_toml::PyProjectToml;
-use crate::{LenientVersionSpecifiers, MetadataError, VerbatimParsedUrl, metadata};
+use crate::{MetadataError, VerbatimParsedUrl, metadata};
 
 /// A subset of the full core metadata specification, including only the
 /// fields that are relevant to dependency resolution.
@@ -57,14 +56,13 @@ impl ResolutionMetadata {
         .map_err(MetadataError::Pep440VersionError)?;
         let requires_dist = headers
             .get_all_values("Requires-Dist")?
-            .map(|requires_dist| LenientRequirement::from_str(&requires_dist))
-            .map_ok(Requirement::from)
+            .map(|requires_dist| Requirement::from_str(&requires_dist))
             .collect::<Result<Box<_>, _>>()?;
         let requires_python = headers
             .get_first_value("Requires-Python")?
-            .map(|requires_python| LenientVersionSpecifiers::from_str(&requires_python))
-            .transpose()?
-            .map(VersionSpecifiers::from);
+            .as_deref()
+            .map(VersionSpecifiers::from_str)
+            .transpose()?;
         let provides_extra = headers
             .get_all_values("Provides-Extra")?
             .filter_map(
@@ -137,14 +135,13 @@ impl ResolutionMetadata {
         // The remaining fields are required to be present.
         let requires_dist = headers
             .get_all_values("Requires-Dist")?
-            .map(|requires_dist| LenientRequirement::from_str(&requires_dist))
-            .map_ok(Requirement::from)
+            .map(|requires_dist| Requirement::from_str(&requires_dist))
             .collect::<Result<Box<_>, _>>()?;
         let requires_python = headers
             .get_first_value("Requires-Python")?
-            .map(|requires_python| LenientVersionSpecifiers::from_str(&requires_python))
-            .transpose()?
-            .map(VersionSpecifiers::from);
+            .as_deref()
+            .map(VersionSpecifiers::from_str)
+            .transpose()?;
         let provides_extra = headers
             .get_all_values("Provides-Extra")?
             .filter_map(
@@ -221,9 +218,8 @@ impl ResolutionMetadata {
         // Parse the Python version requirements.
         let requires_python = project
             .requires_python
-            .map(|requires_python| {
-                LenientVersionSpecifiers::from_str(&requires_python).map(VersionSpecifiers::from)
-            })
+            .as_deref()
+            .map(VersionSpecifiers::from_str)
             .transpose()?;
 
         // Extract the requirements.
@@ -231,8 +227,7 @@ impl ResolutionMetadata {
             .dependencies
             .unwrap_or_default()
             .into_iter()
-            .map(|requires_dist| LenientRequirement::from_str(&requires_dist))
-            .map_ok(Requirement::from)
+            .map(|requires_dist| Requirement::from_str(&requires_dist))
             .chain(
                 project
                     .optional_dependencies
@@ -242,8 +237,7 @@ impl ResolutionMetadata {
                         index.iter().flat_map(|(extras, requirements)| {
                             requirements
                                 .iter()
-                                .map(|requires_dist| LenientRequirement::from_str(requires_dist))
-                                .map_ok(Requirement::from)
+                                .map(|requires_dist| Requirement::from_str(requires_dist))
                                 .map_ok(move |requirement| {
                                     requirement.with_extra_marker(extras.clone())
                                 })
@@ -333,6 +327,18 @@ mod tests {
         "};
         let meta = ResolutionMetadata::parse_metadata(s.as_bytes());
         assert_matches!(meta, Err(MetadataError::InvalidName(_)));
+    }
+
+    #[test]
+    fn invalid_requires_python() {
+        let s = indoc! {"
+            Metadata-Version: 2.2
+            Name: asdf
+            Version: 1.0
+            Requires-Python: >=3.9.*
+        "};
+        let meta = ResolutionMetadata::parse_metadata(s.as_bytes());
+        assert_matches!(meta, Err(MetadataError::Pep440Error(_)));
     }
 
     #[test]

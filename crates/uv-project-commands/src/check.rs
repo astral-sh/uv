@@ -313,7 +313,8 @@ pub async fn check(
                 cache,
                 printer,
             )
-            .await?
+            .await
+            .map_err(UvError::from)?
             .into_interpreter()
         } else {
             let workspace = project.as_ref().map(VirtualProject::workspace);
@@ -338,7 +339,8 @@ pub async fn check(
                     &reporter,
                     &install_mirrors,
                 )
-                .await?
+                .await
+                .map_err(UvError::from)?
                 .into_interpreter()
         };
 
@@ -379,7 +381,8 @@ pub async fn check(
                 DryRun::Disabled,
                 printer,
             )
-            .await?
+            .await
+            .map_err(UvError::from)?
             .into_environment()?
         };
 
@@ -518,7 +521,8 @@ pub async fn check(
                 LinkErrorReporting::User,
                 printer,
             )
-            .await?
+            .await
+            .map_err(UvError::from)?
             .into_environment()?
         };
 
@@ -547,7 +551,8 @@ pub async fn check(
                     cache,
                     printer,
                 )
-                .await?
+                .await
+                .map_err(UvError::from)?
                 .into_interpreter(),
             )
         } else {
@@ -734,7 +739,8 @@ pub async fn check(
                 install_mirrors.mirrors(),
                 install_mirrors.python_downloads_json_url.as_deref(),
             )
-            .await?;
+            .await
+            .map_err(UvError::from)?;
             Some(installation.interpreter().python_minor_version())
         }
     } else {

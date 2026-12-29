@@ -7,18 +7,20 @@ use tracing::{debug, warn};
 
 use uv_cache::{Cache, CacheBucket, WheelCache};
 use uv_cache_info::Timestamp;
-use uv_configuration::{BuildOptions, Reinstall};
+use uv_configuration::{BuildOptions, Modifications, Reinstall};
 use uv_distribution::{
     BuiltWheelIndex, HttpArchivePointer, PathArchivePointer, RegistryWheelIndex,
-    check_supported_wheel_variant,
+    check_supported_wheel_variant, check_wheel_variant_compatibility,
 };
 use uv_distribution_filename::WheelFilename;
 use uv_distribution_types::{
     BuiltDist, CachedDirectUrlDist, CachedDist, ConfigSettings, Dist, Error, ExtraBuildRequires,
-    ExtraBuildVariables, Hashed, IndexLocations, InstalledDist, Name, PackageConfigSettings,
-    RequirementSource, Resolution, ResolvedDist, SourceDist,
+    ExtraBuildVariables, Hashed, IndexLocations, InstalledDist, InstalledDistKind, Name,
+    PackageConfigSettings, RequirementSource, Resolution, ResolvedDist, SourceDist,
+    SupportedVariantProperties,
 };
 use uv_fs::Simplified;
+use uv_install_wheel::InstallerMetadata;
 use uv_normalize::PackageName;
 use uv_pep508::VerbatimUrl;
 use uv_platform_tags::{AbiTag, IncompatibleTag, LanguageTag, PlatformTag, TagCompatibility, Tags};
@@ -28,7 +30,7 @@ use uv_redacted::SafeUrl;
 use uv_types::HashStrategy;
 
 use crate::satisfies::{BuildSettings, RequirementSatisfaction};
-use crate::{InstallationStrategy, SitePackages};
+use crate::{InstallationStrategy, RequestedPackages, SitePackages};
 
 /// A failure while determining which distributions to install.
 #[derive(Debug, thiserror::Error)]
@@ -43,6 +45,12 @@ pub enum PlanError {
     NoBinaryPath(VerbatimUrl),
     #[error("A Git path dependency points to a wheel which conflicts with `--no-binary`: {0}")]
     NoBinaryGitPath(VerbatimUrl),
+    #[error("Failed to inspect `REQUESTED` for {name}")]
+    RequestedMarker {
+        name: PackageName,
+        #[source]
+        source: uv_install_wheel::Error,
+    },
     #[error(transparent)]
     DistributionTypes(#[from] Error),
     #[error(transparent)]
@@ -58,6 +66,7 @@ impl uv_errors::Hinted for PlanError {
             | Self::NoBinaryUrl(_)
             | Self::NoBinaryPath(_)
             | Self::NoBinaryGitPath(_)
+            | Self::RequestedMarker { .. }
             | Self::DistributionTypes(_) => uv_errors::Hints::none(),
         }
     }
@@ -265,16 +274,38 @@ impl uv_errors::Hinted for IncompatibleWheelError {
     }
 }
 
-/// A planner to generate an [`Plan`] based on a set of requirements.
+/// Determine how to update an environment to satisfy a resolution.
 #[derive(Debug)]
 pub struct Planner<'a> {
     resolution: &'a Resolution,
+    modifications: Modifications,
+    requested: &'a RequestedPackages,
 }
 
 impl<'a> Planner<'a> {
-    /// Set the requirements use in the [`Plan`].
-    pub fn new(resolution: &'a Resolution) -> Self {
-        Self { resolution }
+    pub fn new(
+        resolution: &'a Resolution,
+        modifications: Modifications,
+        requested: &'a RequestedPackages,
+    ) -> Self {
+        Self {
+            resolution,
+            modifications,
+            requested,
+        }
+    }
+
+    fn requested_marker_update(
+        &self,
+        dist: &InstalledDist,
+    ) -> Result<Option<RequestedMarkerUpdate>, PlanError> {
+        let metadata = self.requested.metadata_for(dist.name());
+        match self.modifications {
+            Modifications::Sufficient if metadata == InstallerMetadata::Transitive => Ok(None),
+            Modifications::Sufficient | Modifications::Exact => {
+                RequestedMarkerUpdate::for_dist(dist, metadata)
+            }
+        }
     }
 
     /// Partition a set of requirements into those that should be linked from the cache, those that
@@ -303,11 +334,13 @@ impl<'a> Planner<'a> {
         cache: &Cache,
         venv: &PythonEnvironment,
         tags: &Tags,
+        variants_target: Option<&SupportedVariantProperties>,
     ) -> Result<Plan, PlanError> {
         // Index all the already-downloaded wheels in the cache.
         let mut registry_index = RegistryWheelIndex::new(
             cache,
             tags,
+            variants_target,
             index_locations,
             hasher,
             config_settings,
@@ -329,6 +362,7 @@ impl<'a> Planner<'a> {
         let mut remote = vec![];
         let mut reinstalls = vec![];
         let mut extraneous = vec![];
+        let mut requested_marker_updates = vec![];
 
         // TODO(charlie): There are a few assumptions here that are hard to spot:
         //
@@ -389,6 +423,8 @@ impl<'a> Planner<'a> {
                                 // TODO(konsti): Reinstall if the resolver selected a different
                                 // wheel variant, even when the installed variant is compatible.
                                 debug!("Requirement already installed: {installed}");
+                                requested_marker_updates
+                                    .extend(self.requested_marker_update(installed)?);
                                 continue;
                             }
                             RequirementSatisfaction::OutOfDate => {
@@ -409,6 +445,8 @@ impl<'a> Planner<'a> {
                                     warn!(
                                         "Installed distribution was considered out-of-date, but returned by the resolver: {dist}"
                                     );
+                                    requested_marker_updates
+                                        .extend(self.requested_marker_update(installed)?);
                                     continue;
                                 }
                             }
@@ -428,6 +466,21 @@ impl<'a> Planner<'a> {
             let ResolvedDist::Installable { dist, .. } = dist else {
                 unreachable!("Installed distribution could not be found in site-packages: {dist}");
             };
+
+            // Validate direct URL wheel tags even when refreshing the cache.
+            if let Dist::Built(BuiltDist::DirectUrl(wheel)) = dist.as_ref()
+                && !wheel.filename.tag_compatibility(tags).is_compatible()
+            {
+                return Err(PlanError::IncompatibleWheel(Box::new(
+                    IncompatibleWheelError {
+                        kind: IncompatibleWheelKind::Url(wheel.url.to_url()),
+                        compatibility_hint: generate_wheel_compatibility_hint(
+                            &wheel.filename,
+                            tags,
+                        ),
+                    },
+                )));
+            }
 
             if cache.must_revalidate_package(dist.name())
                 || dist
@@ -449,18 +502,6 @@ impl<'a> Planner<'a> {
                     }
                 }
                 Dist::Built(BuiltDist::DirectUrl(wheel)) => {
-                    if !wheel.filename.is_compatible(tags) {
-                        return Err(PlanError::IncompatibleWheel(Box::new(
-                            IncompatibleWheelError {
-                                kind: IncompatibleWheelKind::Url(wheel.url.to_url()),
-                                compatibility_hint: generate_wheel_compatibility_hint(
-                                    &wheel.filename,
-                                    tags,
-                                ),
-                            },
-                        )));
-                    }
-
                     if no_binary {
                         return Err(PlanError::NoBinaryUrl(wheel.url.clone()));
                     }
@@ -480,7 +521,7 @@ impl<'a> Planner<'a> {
                             let cache_info = pointer.to_cache_info();
                             let build_info = pointer.to_build_info();
                             let archive = pointer.into_archive();
-                            if archive.satisfies(hasher.archive_policy(dist.as_ref()))
+                            if archive.satisfies(&hasher.expected_for(dist.as_ref()))
                                 && wheel
                                     .size
                                     .is_none_or(|expected| archive.size == Some(expected))
@@ -496,7 +537,12 @@ impl<'a> Planner<'a> {
                                     build_info,
                                     path: cache.archive(&archive.id).into_boxed_path(),
                                 };
-
+                                check_wheel_variant_compatibility(
+                                    &cached_dist.filename,
+                                    &cached_dist.path,
+                                    tags.python_platform(),
+                                    variants_target,
+                                )?;
                                 debug!("URL wheel requirement already cached: {cached_dist}");
                                 cached.push(CachedDist::Url(cached_dist));
                                 continue;
@@ -519,7 +565,7 @@ impl<'a> Planner<'a> {
                         return Err(Error::NotFound(wheel.url.to_url()).into());
                     }
 
-                    if !wheel.filename.is_compatible(tags) {
+                    if !wheel.filename.tag_compatibility(tags).is_compatible() {
                         return Err(PlanError::IncompatibleWheel(Box::new(
                             IncompatibleWheelError {
                                 kind: IncompatibleWheelKind::Path(wheel.install_path.to_path_buf()),
@@ -551,7 +597,7 @@ impl<'a> Planner<'a> {
                                     let cache_info = pointer.to_cache_info();
                                     let build_info = pointer.to_build_info();
                                     let archive = pointer.into_archive();
-                                    if archive.satisfies(hasher.archive_policy(dist.as_ref())) {
+                                    if archive.satisfies(&hasher.expected_for(dist.as_ref())) {
                                         let cached_dist = CachedDirectUrlDist {
                                             filename: wheel.filename.clone(),
                                             url: VerbatimParsedUrl {
@@ -563,6 +609,15 @@ impl<'a> Planner<'a> {
                                             build_info,
                                             path: cache.archive(&archive.id).into_boxed_path(),
                                         };
+                                        // TODO(konsti): Recheck installed variants too. A driver
+                                        // change can make a wheel already in the environment
+                                        // incompatible even when its platform tags still match.
+                                        check_wheel_variant_compatibility(
+                                            &cached_dist.filename,
+                                            &cached_dist.path,
+                                            tags.python_platform(),
+                                            variants_target,
+                                        )?;
                                         debug!(
                                             "Path wheel requirement already cached: {cached_dist}"
                                         );
@@ -587,7 +642,7 @@ impl<'a> Planner<'a> {
                     }
                 }
                 Dist::Built(BuiltDist::GitPath(wheel)) => {
-                    if !wheel.filename.is_compatible(tags) {
+                    if !wheel.filename.tag_compatibility(tags).is_compatible() {
                         return Err(PlanError::IncompatibleGitPath(wheel.install_path.clone()));
                     }
 
@@ -609,7 +664,7 @@ impl<'a> Planner<'a> {
                             let cache_info = pointer.to_cache_info();
                             let build_info = pointer.to_build_info();
                             let archive = pointer.into_archive();
-                            if archive.satisfies(hasher.archive_policy(dist.as_ref())) {
+                            if archive.satisfies(&hasher.expected_for(dist.as_ref())) {
                                 let cached_dist = CachedDirectUrlDist {
                                     filename: wheel.filename.clone(),
                                     url: VerbatimParsedUrl {
@@ -621,7 +676,12 @@ impl<'a> Planner<'a> {
                                     build_info,
                                     path: cache.archive(&archive.id).into_boxed_path(),
                                 };
-
+                                check_wheel_variant_compatibility(
+                                    &cached_dist.filename,
+                                    &cached_dist.path,
+                                    tags.python_platform(),
+                                    variants_target,
+                                )?;
                                 debug!("Git wheel requirement already cached: {cached_dist}");
                                 cached.push(CachedDist::Url(cached_dist));
                                 continue;
@@ -784,7 +844,7 @@ impl<'a> Planner<'a> {
         }
 
         // Remove any unnecessary packages.
-        if site_packages.any() {
+        if matches!(self.modifications, Modifications::Exact) && site_packages.any() {
             // Retain seed packages unless: (1) the virtual environment was created by uv and
             // (2) the `--seed` argument was not passed to `uv venv`.
             let seed_packages = !venv.cfg().is_ok_and(|cfg| cfg.is_uv() && !cfg.is_seed());
@@ -799,11 +859,15 @@ impl<'a> Planner<'a> {
             }
         }
 
+        requested_marker_updates.sort_unstable_by(|a, b| a.dist.name().cmp(b.dist.name()));
         Ok(Plan {
-            cached,
-            remote,
-            reinstalls,
-            extraneous,
+            packages: PackageChanges {
+                cached,
+                remote,
+                reinstalls,
+                extraneous,
+            },
+            requested_marker_updates,
         })
     }
 }
@@ -851,8 +915,58 @@ fn generate_wheel_compatibility_hint(
     }
 }
 
+/// A change to the `REQUESTED` marker on an installed distribution.
+#[derive(Debug, Clone)]
+pub struct RequestedMarkerUpdate {
+    pub dist: InstalledDist,
+    pub requested: bool,
+}
+
+impl RequestedMarkerUpdate {
+    /// Determine whether a retained wheel needs a different `REQUESTED` marker.
+    pub(crate) fn for_dist(
+        dist: &InstalledDist,
+        metadata: InstallerMetadata,
+    ) -> Result<Option<Self>, PlanError> {
+        match &dist.kind {
+            InstalledDistKind::Registry(_) | InstalledDistKind::Url(_) => {}
+            InstalledDistKind::EggInfoFile(_)
+            | InstalledDistKind::EggInfoDirectory(_)
+            | InstalledDistKind::LegacyEditable(_) => return Ok(None),
+        }
+        let requested = match metadata {
+            InstallerMetadata::Disabled => return Ok(None),
+            InstallerMetadata::Direct => true,
+            InstallerMetadata::Transitive => false,
+        };
+        let update = uv_install_wheel::needs_requested_update(dist.install_path(), requested)
+            .map_err(|source| PlanError::RequestedMarker {
+                name: dist.name().clone(),
+                source,
+            })?;
+        if !update {
+            return Ok(None);
+        }
+        let action = if requested { "add" } else { "remove" };
+        debug!("Need to {action} `REQUESTED` for {dist}");
+        Ok(Some(Self {
+            dist: dist.clone(),
+            requested,
+        }))
+    }
+}
+
+/// Changes needed to satisfy a resolution.
 #[derive(Debug, Default)]
 pub struct Plan {
+    pub packages: PackageChanges,
+    /// Marker changes for distributions that remain installed.
+    pub requested_marker_updates: Vec<RequestedMarkerUpdate>,
+}
+
+/// Package operations that can be split into separate installation phases.
+#[derive(Debug, Default)]
+pub struct PackageChanges {
     /// The distributions that are not already installed in the current environment, but are
     /// available in the local cache.
     pub cached: Vec<CachedDist>,
@@ -870,7 +984,7 @@ pub struct Plan {
     pub extraneous: Vec<InstalledDist>,
 }
 
-impl Plan {
+impl PackageChanges {
     /// Returns `true` if the plan is empty.
     pub fn is_empty(&self) -> bool {
         self.cached.is_empty()
@@ -881,8 +995,8 @@ impl Plan {
 
     /// Partition the remote distributions based on a predicate function.
     ///
-    /// Returns a tuple of plans, where the first plan contains the remote distributions that match
-    /// the predicate, and the second plan contains those that do not.
+    /// The first plan contains the remote distributions that match the predicate, and the
+    /// second contains those that do not.
     ///
     /// Any extraneous and cached distributions will be returned in the first plan, while the second
     /// plan will contain any `false` matches from the remote distributions, along with any

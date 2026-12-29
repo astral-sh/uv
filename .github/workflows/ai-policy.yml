@@ -7,11 +7,11 @@ on:
         description: "An issue number"
         required: false
         type: number
-      pull_request:
+      pull-request:
         description: "A pull request number"
         required: false
         type: number
-      head_sha:
+      head-sha:
         description: "The pull request head SHA supplied by the dispatcher"
         required: false
         type: string
@@ -22,16 +22,28 @@ on:
         options:
           - bot:ai-policy-comment
           - bot:ai-policy-close
+      # Remove these aliases once all dispatchers send kebab-case inputs.
+      pull_request:
+        description: "Legacy alias for pull-request"
+        required: false
+        type: number
+      head_sha:
+        description: "Legacy alias for head-sha"
+        required: false
+        type: string
 
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ inputs.issue || inputs.pull_request }}
+  group: ${{ github.workflow }}-${{ inputs.issue || inputs.pull-request || inputs.pull_request }}
   cancel-in-progress: false
 
 jobs:
   apply:
-    if: github.repository == 'astral-sh/uv' && github.ref == 'refs/heads/main'
+    if: >-
+      github.repository == 'astral-sh/uv' && github.ref == 'refs/heads/main' &&
+      !(inputs.pull-request && inputs.pull_request) &&
+      !(inputs.head-sha && inputs.head_sha)
     runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-2' || 'ubuntu-slim' }}
     environment:
       name: automations
@@ -42,7 +54,7 @@ jobs:
     steps:
       - name: "Get policy token"
         id: token
-        uses: astral-sh/github-actions/simple-token-service@eb81cf4d13127c3f9539f621c17e4c65327636c8
+        uses: astral-sh/github-actions/simple-token-service@a1219d234dc374e5d5724f1295a66c59dd51e6d2 # 2026.12.19.0
         with:
           exchange-url: ${{ secrets.STS_API_URL }}/exchange
           audience: ${{ secrets.STS_API_URL }}
@@ -52,8 +64,8 @@ jobs:
             pull_requests: write
 
       - name: "Apply AI policy"
-        uses: astral-sh/github-actions/ai-policy@610c50be70008f185dfde2683cbfe7c4b3927e7d
+        uses: astral-sh/github-actions/ai-policy@a1219d234dc374e5d5724f1295a66c59dd51e6d2 # 2026.12.19.0
         with:
           token: ${{ steps.token.outputs.token }}
-          number: ${{ inputs.issue || inputs.pull_request }}
+          number: ${{ inputs.issue || inputs.pull-request || inputs.pull_request }}
           label: ${{ inputs.label }}

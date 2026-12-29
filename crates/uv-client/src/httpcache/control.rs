@@ -525,37 +525,41 @@ impl CacheControlDirective {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use crate::rkyvutil::OwnedArchive;
 
     use super::*;
 
-    #[test]
-    fn archived_cache_control_preserves_optional_values() {
+    #[test_case(0; "no max age")]
+    #[test_case(1; "no s maxage")]
+    #[test_case(2; "no min fresh")]
+    #[test_case(3; "no max stale")]
+    fn archived_cache_control_preserves_optional_values(rotation: usize) {
         let mut values = [None, Some(0), Some(42), Some(u64::MAX)];
-        for _ in 0..values.len() {
-            let directives = ["max-age", "max-stale", "min-fresh", "s-maxage"]
-                .into_iter()
-                .zip(values)
-                .filter_map(|(name, value)| value.map(|value| format!("{name}={value}")))
-                .collect::<Vec<_>>();
-            let control = directives.iter().collect::<CacheControl>();
-            let bytes =
-                rkyv::to_bytes::<rkyv::rancor::Error>(&control).expect("archive cache control");
-            let archived =
-                OwnedArchive::<CacheControl>::new(bytes).expect("validate cache control");
-            assert_eq!(OwnedArchive::deserialize(&archived), control);
-            assert_eq!(
-                [
-                    archived.max_age_seconds(),
-                    archived.max_stale_seconds(),
-                    archived.min_fresh_seconds(),
-                    archived.s_maxage_seconds(),
-                ],
-                values,
-            );
-            values.rotate_left(1);
-        }
+        values.rotate_left(rotation);
+        let directives = ["max-age", "max-stale", "min-fresh", "s-maxage"]
+            .into_iter()
+            .zip(values)
+            .filter_map(|(name, value)| value.map(|value| format!("{name}={value}")))
+            .collect::<Vec<_>>();
+        let control = directives.iter().collect::<CacheControl>();
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&control).expect("archive cache control");
+        let archived = OwnedArchive::<CacheControl>::new(bytes).expect("validate cache control");
+        assert_eq!(OwnedArchive::deserialize(&archived), control);
+        assert_eq!(
+            [
+                archived.max_age_seconds(),
+                archived.max_stale_seconds(),
+                archived.min_fresh_seconds(),
+                archived.s_maxage_seconds(),
+            ],
+            values,
+        );
+    }
 
+    #[test]
+    fn archived_cache_control_preserves_unbounded_max_stale() {
         let control = ["max-stale"].into_iter().collect::<CacheControl>();
         let archived = OwnedArchive::from_unarchived(&control).expect("archive cache control");
         assert_eq!(archived.max_stale_seconds(), Some(u64::MAX));

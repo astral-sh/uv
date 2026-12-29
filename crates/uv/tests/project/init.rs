@@ -243,7 +243,8 @@ fn init_application() -> Result<()> {
     Hello from foo!
 
     ----- stderr -----
-    warning: `VIRTUAL_ENV=[VENV]/` does not match the project environment path `.venv` and will be ignored; use `--active` to target the active environment instead
+    warning: `VIRTUAL_ENV=[VENV]/` does not match the project environment path `.venv` and will be ignored
+      hint: Use `--active` to target the active environment instead
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     Creating virtual environment at: .venv
     Resolved 1 package in [TIME]
@@ -498,7 +499,8 @@ fn init_application_package() -> Result<()> {
     Hello from foo!
 
     ----- stderr -----
-    warning: `VIRTUAL_ENV=[VENV]/` does not match the project environment path `.venv` and will be ignored; use `--active` to target the active environment instead
+    warning: `VIRTUAL_ENV=[VENV]/` does not match the project environment path `.venv` and will be ignored
+      hint: Use `--active` to target the active environment instead
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     Creating virtual environment at: .venv
     Resolved 1 package in [TIME]
@@ -572,7 +574,8 @@ fn init_library() -> Result<()> {
     Hello from foo!
 
     ----- stderr -----
-    warning: `VIRTUAL_ENV=[VENV]/` does not match the project environment path `.venv` and will be ignored; use `--active` to target the active environment instead
+    warning: `VIRTUAL_ENV=[VENV]/` does not match the project environment path `.venv` and will be ignored
+      hint: Use `--active` to target the active environment instead
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     Creating virtual environment at: .venv
     Resolved 1 package in [TIME]
@@ -623,6 +626,55 @@ fn init_package() -> Result<()> {
     });
 
     Ok(())
+}
+
+/// A launcher for a digit-prefixed distribution must use a valid module name in its import.
+#[test]
+fn init_package_leading_digit() {
+    let context = uv_test::test_context!("3.12");
+
+    uv_snapshot!(context.filters(), context.init().arg("--package").arg("3d-print"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Initialized project `3d-print` at `[TEMP_DIR]/3d-print`
+    ");
+
+    insta::with_settings!({ filters => context.filters() }, {
+        assert_snapshot!(context.read("3d-print/pyproject.toml"), @r#"
+        [project]
+        name = "3d-print"
+        version = "0.1.0"
+        description = "Add your description here"
+        readme = "README.md"
+        requires-python = ">=3.12"
+        dependencies = []
+
+        [project.scripts]
+        3d-print = "_3d_print:main"
+
+        [tool.uv.build-backend]
+        module-name = "_3d_print"
+
+        [build-system]
+        requires = ["uv_build>=[CURRENT_VERSION],<[NEXT_BREAKING]"]
+        build-backend = "uv_build"
+        "#);
+    });
+
+    let child = context.temp_dir.child("3d-print");
+    uv_snapshot!(context.filters(), context.run().current_dir(&child).env_remove(EnvVars::VIRTUAL_ENV).arg("3d-print"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hello from 3d-print!
+
+    ----- stderr -----
+    Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
+    Creating virtual environment at: .venv
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + 3d-print==0.1.0 (from file://[TEMP_DIR]/3d-print)
+    ");
 }
 
 #[test]
@@ -1090,8 +1142,8 @@ fn init_script_shebang() -> Result<()> {
     uv_snapshot!(context.filters(), context.init().arg("--script").arg("script.py"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: If you execute script.py directly, it might ignore its inline metadata.
-    Consider replacing its shebang with: #!/usr/bin/env -S uv run --script
+    warning: If you execute `script.py` directly, it might ignore its inline metadata
+      hint: Consider replacing its shebang with `#!/usr/bin/env -S uv run --script`
     Initialized script at `script.py`
     ");
     let resulting_script = context.read("script.py");
@@ -1950,54 +2002,6 @@ fn init_normalized_names() {
 }
 
 #[test]
-fn init_isolated() -> Result<()> {
-    let context = uv_test::test_context!("3.12");
-
-    let pyproject_toml = context.temp_dir.child("pyproject.toml");
-    pyproject_toml.write_str(indoc! {
-        r#"
-        [project]
-        name = "project"
-        version = "0.1.0"
-        requires-python = ">=3.12"
-        "#,
-    })?;
-
-    let child = context.temp_dir.join("foo");
-    fs_err::create_dir(&child)?;
-
-    uv_snapshot!(context.filters(), context.init().current_dir(&child).arg("--isolated"), @"
-    exit_code: 0 (success)
-    ----- stderr -----
-    warning: The `--isolated` flag is deprecated and has no effect. Instead, use `--no-config` to prevent uv from discovering configuration files or `--no-workspace` to prevent uv from adding the initialized project to the containing workspace.
-    Adding `foo` as member of workspace `[TEMP_DIR]/`
-    Initialized project `foo`
-    ");
-
-    let workspace = context.read("pyproject.toml");
-
-    insta::with_settings!({
-        filters => context.filters(),
-    }, {
-        assert_snapshot!(
-            workspace, @r#"
-        [project]
-        name = "project"
-        version = "0.1.0"
-        requires-python = ">=3.12"
-
-        [tool.uv.workspace]
-        members = [
-            "foo",
-        ]
-        "#
-        );
-    });
-
-    Ok(())
-}
-
-#[test]
 fn init_no_workspace() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
@@ -2228,15 +2232,31 @@ fn init_explicit_workspace() -> Result<()> {
     Ok(())
 }
 
-/// Run `uv init --virtual` to create a virtual project.
 #[test]
-fn init_virtual_project() -> Result<()> {
+fn init_virtual_flag_is_removed() {
+    let context = uv_test::test_context_with_versions!(&[]);
+
+    uv_snapshot!(context.filters(), context.init().arg("--virtual"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: unexpected argument '--virtual' found
+
+      tip: to pass '--virtual' as a value, use '-- --virtual'
+
+    Usage: uv init --cache-dir [CACHE_DIR] [PATH]
+
+    For more information, try '--help'.
+    ");
+}
+
+#[test]
+fn init_non_package_project() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
     let child = context.temp_dir.child("foo");
     child.create_dir_all()?;
 
-    uv_snapshot!(context.filters(), context.init().current_dir(&child).arg("--virtual"), @"
+    uv_snapshot!(context.filters(), context.init().current_dir(&child).arg("--no-package"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Initialized project `foo`
@@ -2338,9 +2358,8 @@ fn init_virtual_workspace() -> Result<()> {
     Ok(())
 }
 
-/// Run `uv init --virtual` from within a workspace.
 #[test]
-fn init_nested_virtual_workspace() -> Result<()> {
+fn init_non_package_workspace_member() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
     let pyproject_toml = context.temp_dir.child("pyproject.toml");
@@ -2351,7 +2370,7 @@ fn init_nested_virtual_workspace() -> Result<()> {
         ",
     })?;
 
-    uv_snapshot!(context.filters(), context.init().arg("--virtual").arg("foo"), @"
+    uv_snapshot!(context.filters(), context.init().arg("--no-package").arg("foo"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Adding `foo` as member of workspace `[TEMP_DIR]/`
@@ -2388,6 +2407,49 @@ fn init_nested_virtual_workspace() -> Result<()> {
         "#
         );
     });
+
+    Ok(())
+}
+
+/// Initializing a member with literal brackets must not select a sibling that matches the glob.
+#[test]
+fn init_workspace_glob_metacharacters() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str("[tool.uv.workspace]\nmembers = []\n")?;
+    context
+        .init()
+        .args(["--bare", "--no-workspace", "--name", "decoy", "v/api"])
+        .assert()
+        .success();
+
+    context
+        .init()
+        .args(["--bare", "[v2]/api"])
+        .assert()
+        .success();
+    context.lock().assert().success();
+
+    assert_snapshot!(context.read("uv.lock"), @r#"
+    version = 1
+    revision = 5
+    requires-python = ">=3.12"
+
+    [options]
+    exclude-newer = "2024-03-25T00:00:00Z"
+
+    [manifest]
+    members = [
+        "api",
+    ]
+
+    [[package]]
+    name = "api"
+    version = "0.1.0"
+    source = { virtual = "[v2]/api" }
+    "#);
 
     Ok(())
 }
@@ -2748,6 +2810,61 @@ fn init_existing_environment() -> Result<()> {
         );
     });
 
+    Ok(())
+}
+
+#[test]
+fn init_existing_redirect_environment() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.11", "3.12"]);
+
+    let child = context.temp_dir.child("foo");
+    child.create_dir_all()?;
+    context
+        .venv()
+        .current_dir(&child)
+        .arg("external")
+        .arg("--python")
+        .arg("3.12")
+        .arg("-q")
+        .assert()
+        .success();
+    child.child(".venv").write_str("external\n")?;
+
+    // Make 3.11 the only fallback.
+    let fallback_python_path = uv_test::python_path_with_versions(&context.temp_dir, &["3.11"])?;
+    context
+        .init()
+        .arg(child.as_os_str())
+        .arg("--bare")
+        .env(EnvVars::UV_PYTHON_SEARCH_PATH, fallback_python_path)
+        .assert()
+        .success();
+
+    let pyproject: toml::Value = toml::from_str(&context.read("foo/pyproject.toml"))?;
+    // 3.12 indicates that the fallback wasn't used, and interpreter discovery worked
+    assert_eq!(
+        pyproject["project"]["requires-python"].as_str(),
+        Some(">=3.12")
+    );
+    assert_eq!(
+        fs_err::read_to_string(child.child(".venv").path())?,
+        "external\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn init_unusable_redirect_environment() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let child = context.temp_dir.child("foo");
+    child.create_dir_all()?;
+    child.child(".venv").write_str("missing\n")?;
+
+    uv_snapshot!(context.filters(), context.init().arg(child.as_os_str()).arg("--bare"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Initialized project `foo` at `[TEMP_DIR]/foo`
+    ");
     Ok(())
 }
 
@@ -3713,6 +3830,63 @@ fn init_app_build_backend_scikit() -> Result<()> {
     Ok(())
 }
 
+/// Scikit must install the native extension into the package imported by the launcher.
+#[test]
+fn init_app_build_backend_scikit_leading_digit() {
+    let context = uv_test::test_context!("3.12");
+
+    uv_snapshot!(context.filters(), context.init().args(["--package", "--build-backend", "scikit", "3d-print"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Initialized project `3d-print` at `[TEMP_DIR]/3d-print`
+    ");
+
+    assert_snapshot!(context.read("3d-print/pyproject.toml"), @r#"
+    [project]
+    name = "3d-print"
+    version = "0.1.0"
+    description = "Add your description here"
+    readme = "README.md"
+    requires-python = ">=3.12"
+    dependencies = []
+
+    [project.scripts]
+    3d-print = "_3d_print:main"
+
+    [tool.scikit-build.wheel]
+    packages = ["src/_3d_print"]
+
+    [tool.scikit-build]
+    minimum-version = "build-system.requires"
+    build-dir = "build/{wheel_tag}"
+
+    [tool.uv]
+    cache-keys = [{ file = "pyproject.toml" }, { file = "src/**/*.{h,c,hpp,cpp}" }, { file = "CMakeLists.txt" }]
+
+    [build-system]
+    requires = ["scikit-build-core>=0.12", "pybind11>=3"]
+    build-backend = "scikit_build_core.build"
+    "#);
+
+    assert_snapshot!(context.read("3d-print/src/_3d_print/__init__.py"), @"
+    from _3d_print._core import hello_from_bin
+
+
+    def main() -> None:
+        print(hello_from_bin())
+    ");
+
+    assert_snapshot!(context.read("3d-print/CMakeLists.txt"), @"
+    cmake_minimum_required(VERSION 3.15...4.0)
+    project(${SKBUILD_PROJECT_NAME} LANGUAGES CXX)
+
+    find_package(pybind11 CONFIG REQUIRED)
+
+    pybind11_add_module(_core MODULE src/main.cpp)
+    install(TARGETS _core DESTINATION _3d_print)
+    ");
+}
+
 /// Run `uv init --lib --build-backend maturin` to create a packaged application project
 #[test]
 #[cfg(feature = "test-crates-io")]
@@ -4158,8 +4332,8 @@ fn git_states() {
     exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to initialize Git repository at `[TEMP_DIR]/broken-git`
-    stdout:
-    stderr: error: `git` operations are not allowed — are you missing a cfg for the `git` feature?
+           stdout:
+           stderr: error: `git` operations are not allowed — are you missing a cfg for the `git` feature?
     ");
     assert!(!context.temp_dir.child("broken-git/.git").is_dir());
 }

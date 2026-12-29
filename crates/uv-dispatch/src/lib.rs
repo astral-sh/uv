@@ -19,18 +19,21 @@ use uv_cache::Cache;
 use uv_client::RegistryClient;
 use uv_configuration::{
     BuildKind, BuildOptions, Constraints, DependencyModifiers, HashCheckingMode, IndexStrategy,
-    NoSources, Reinstall,
+    Modifications, NoSources, Reinstall,
 };
 use uv_configuration::{BuildOutput, Concurrency};
 use uv_distribution::DistributionDatabase;
 use uv_distribution_filename::DistFilename;
 use uv_distribution_types::{
-    CachedDist, ConfigSettings, DependencyMetadata, ExtraBuildRequires, ExtraBuildVariables,
-    Identifier, IndexCapabilities, IndexLocations, IsBuildBackendError, Name,
-    PackageConfigSettings, Requirement, Resolution, SourceDist, VersionOrUrlRef,
+    BuildableSource, CachedDist, ConfigSettings, DependencyMetadata, ExtraBuildRequires,
+    ExtraBuildVariables, Identifier, IndexCapabilities, IndexLocations, IsBuildBackendError, Name,
+    PackageConfigSettings, Requirement, Resolution, SupportedVariantProperties, VersionOrUrlRef,
 };
 use uv_git::GitResolver;
-use uv_installer::{InstallationStrategy, Installer, Plan, Planner, Preparer, SitePackages};
+use uv_installer::{
+    InstallationStrategy, Installer, PackageChanges, Planner, Preparer, RequestedPackages,
+    SitePackages,
+};
 use uv_preview::Preview;
 use uv_pypi_types::Conflicts;
 use uv_python_interpreter::{Interpreter, PythonEnvironment};
@@ -39,7 +42,6 @@ use uv_resolver::{
     ExcludeNewer, FlatIndex, Flexibility, InMemoryIndex, Manifest, OptionsBuilder,
     PythonRequirement, Resolver, ResolverEnvironment,
 };
-use uv_static::TarBackend;
 use uv_types::{
     AnyErrorBuild, BuildArena, BuildContext, BuildIsolation, BuildStack, EmptyInstalledPackages,
     HashStrategy, HashVerification, InFlight, ResolvedRequirements, SourceTreeEditablePolicy,
@@ -118,13 +120,13 @@ impl IsBuildBackendError for BuildDispatchError {
                 error.is_user_failure()
             }
             Self::Prepare(error) => error.is_user_failure(),
+            Self::InstallBuildDependencies(error) => error.is_user_failure(),
             Self::Lookahead(error) => error.is_user_failure(),
             Self::BuildBackend(_)
             | Self::Tags(_)
             | Self::Join(_)
             | Self::Anyhow(_)
             | Self::UninstallBuildDependencies(_)
-            | Self::InstallBuildDependencies(_)
             | Self::Plan(_) => false,
         }
     }
@@ -155,6 +157,7 @@ pub struct BuildDispatch<'a> {
     cache: &'a Cache,
     constraints: &'a Constraints,
     interpreter: &'a Interpreter,
+    variants_target: Option<&'a SupportedVariantProperties>,
     index_locations: &'a IndexLocations,
     index_strategy: IndexStrategy,
     flat_index: &'a FlatIndex,
@@ -163,7 +166,7 @@ pub struct BuildDispatch<'a> {
     build_isolation: BuildIsolation<'a>,
     extra_build_requires: &'a ExtraBuildRequires,
     extra_build_variables: &'a ExtraBuildVariables,
-    link_mode: uv_install_wheel::LinkMode,
+    link_mode: Option<uv_install_wheel::LinkMode>,
     build_options: &'a BuildOptions,
     config_settings: &'a ConfigSettings,
     config_settings_package: &'a PackageConfigSettings,
@@ -177,7 +180,6 @@ pub struct BuildDispatch<'a> {
     workspace_cache: WorkspaceCache,
     concurrency: Concurrency,
     preview: Preview,
-    tar_backend: TarBackend,
 }
 
 impl<'a> BuildDispatch<'a> {
@@ -188,6 +190,7 @@ impl<'a> BuildDispatch<'a> {
         cache: &'a Cache,
         constraints: &'a Constraints,
         interpreter: &'a Interpreter,
+        variants_target: Option<&'a SupportedVariantProperties>,
         index_locations: &'a IndexLocations,
         flat_index: &'a FlatIndex,
         dependency_metadata: &'a DependencyMetadata,
@@ -198,7 +201,7 @@ impl<'a> BuildDispatch<'a> {
         build_isolation: BuildIsolation<'a>,
         extra_build_requires: &'a ExtraBuildRequires,
         extra_build_variables: &'a ExtraBuildVariables,
-        link_mode: uv_install_wheel::LinkMode,
+        link_mode: Option<uv_install_wheel::LinkMode>,
         build_options: &'a BuildOptions,
         hasher: &'a HashStrategy,
         exclude_newer: ExcludeNewer,
@@ -213,6 +216,7 @@ impl<'a> BuildDispatch<'a> {
             cache,
             constraints,
             interpreter,
+            variants_target,
             index_locations,
             flat_index,
             shared_state,
@@ -240,7 +244,6 @@ impl<'a> BuildDispatch<'a> {
             workspace_cache,
             concurrency,
             preview,
-            tar_backend: TarBackend::from_env(),
         }
     }
 
@@ -296,12 +299,12 @@ impl<'a> BuildDispatch<'a> {
 impl BuildContext for BuildDispatch<'_> {
     type SourceDistBuilder = SourceBuild;
 
-    fn tar_backend(&self) -> TarBackend {
-        self.tar_backend
-    }
-
     fn interpreter(&self) -> impl Future<Output = &Interpreter> + '_ {
         future::ready(self.interpreter)
+    }
+
+    fn variants_target(&self) -> Option<&SupportedVariantProperties> {
+        self.variants_target
     }
 
     fn cache(&self) -> &Cache {
@@ -375,8 +378,10 @@ impl BuildContext for BuildDispatch<'_> {
         let resolver_env = ResolverEnvironment::specific(marker_env);
         let tags = self.interpreter.tags()?;
 
+        // The resolver strips prerelease suffixes from Python version markers. Use the same
+        // environment here so we collect hashes for the requirements the resolver selects.
         let active_requirements = requirements.iter().filter(|requirement| {
-            requirement.evaluate_markers(Some(self.interpreter.markers()), &[])
+            requirement.evaluate_markers(resolver_env.marker_environment(), &[])
         });
         let previous_hasher = hash_override;
         let hasher = match previous_hasher {
@@ -482,12 +487,18 @@ impl BuildContext for BuildDispatch<'_> {
         // Determine the set of installed packages.
         let site_packages = SitePackages::from_environment(venv)?;
 
-        let Plan {
+        // Build environments are temporary. Only write metadata for newly installed wheels.
+        let PackageChanges {
             cached,
             remote,
             reinstalls,
             extraneous: _,
-        } = Planner::new(resolution).build(
+        } = Planner::new(
+            resolution,
+            Modifications::Sufficient,
+            &RequestedPackages::Disabled,
+        )
+        .build(
             site_packages,
             InstallationStrategy::Permissive,
             &Reinstall::default(),
@@ -501,7 +512,9 @@ impl BuildContext for BuildDispatch<'_> {
             self.cache(),
             venv,
             tags,
-        )?;
+            self.variants_target,
+        )?
+        .packages;
 
         // Nothing to do.
         if remote.is_empty() && cached.is_empty() && reinstalls.is_empty() {
@@ -576,7 +589,7 @@ impl BuildContext for BuildDispatch<'_> {
             wheels = Installer::new(venv, self.preview)
                 .with_link_mode(self.link_mode)
                 .with_cache(self.cache)
-                .install(wheels)
+                .install(wheels, RequestedPackages::from_resolution(resolution, true))
                 .await
                 .map_err(BuildDispatchError::InstallBuildDependencies)?;
         }
@@ -592,12 +605,13 @@ impl BuildContext for BuildDispatch<'_> {
         install_path: &'data Path,
         stop_discovery_at: Option<&'data Path>,
         version_id: Option<&'data str>,
-        dist: Option<&'data SourceDist>,
+        buildable_source: Option<&'data BuildableSource<'data>>,
         sources: &'data NoSources,
         build_kind: BuildKind,
         build_output: BuildOutput,
         mut build_stack: BuildStack,
     ) -> Result<SourceBuild, uv_build_frontend::Error> {
+        let dist = buildable_source.and_then(BuildableSource::as_dist);
         let dist_name = dist.map(uv_distribution_types::Name::name);
         let dist_version = dist
             .map(uv_distribution_types::DistributionMetadata::version_or_url)
@@ -693,7 +707,6 @@ impl BuildContext for BuildDispatch<'_> {
         debug!("Performing direct build for {identifier}");
 
         let output_dir = output_dir.to_path_buf();
-        let tar_backend = self.tar_backend;
         let filename = tokio::task::spawn_blocking(move || -> Result<_, BuildBackendError> {
             let filename = match build_kind {
                 BuildKind::Wheel => {
@@ -712,7 +725,6 @@ impl BuildContext for BuildDispatch<'_> {
                         &output_dir,
                         uv_version::version(),
                         sources.is_none(),
-                        tar_backend,
                     )?;
                     DistFilename::SourceDistFilename(source_dist)
                 }

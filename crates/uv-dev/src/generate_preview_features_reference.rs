@@ -200,12 +200,6 @@ mod tests {
         to resolve imports and can synchronize that environment before checking; enabling this
         feature silences the preview warning.
 
-        ### `content-addressed-cache` {#content-addressed-cache}
-
-        uv identifies cached wheel archives by a digest of their contents. Matching archive contents
-        can share a cache entry, reducing duplication when the same wheel contents are encountered
-        more than once.
-
         ### `detect-module-conflicts` {#detect-module-conflicts}
 
         uv warns when multiple packages install conflicting Python modules into the same
@@ -238,6 +232,25 @@ mod tests {
         identify the endpoint; authentication uses `GOOGLE_APPLICATION_CREDENTIALS` or Application
         Default Credentials.
 
+        ### `hardlink-binaries` {#hardlink-binaries}
+
+        On macOS and Linux, uv hardlinks executables and native libraries from the cache when
+        cloning a wheel. This can speed up the first import in a new environment on macOS.
+        Editing a hardlinked file in place also changes the cached file. An explicit
+        [`link-mode`](../reference/settings.md#link-mode) takes precedence.
+
+        ### `http2-keep-alive` {#http2-keep-alive}
+
+        On HTTP/2 connections with active requests, uv sends a `PING` after 15 seconds without
+        incoming data. If the peer misses the acknowledgement deadline, uv closes the connection,
+        interrupting all requests that share it. Some servers limit how often clients may ping.
+
+        The acknowledgement timeout is one third of the read timeout, with a minimum of 10 seconds
+        and a maximum of 20 seconds. The default 30-second
+        [`UV_HTTP_TIMEOUT`](../reference/environment.md#uv_http_timeout) gives the peer 10 seconds
+        to respond. Uploads use their [upload timeout](../reference/environment.md#uv_upload_http_timeout).
+        A request can still time out waiting for data even when the peer acknowledges pings.
+
         ### `index-by-name` {#index-by-name}
 
         The `--index` and `--default-index` options accept the names of configured package indexes
@@ -268,6 +281,12 @@ mod tests {
         Commands that support `--output-format json`, such as `uv tree`, can produce
         machine-readable output for use by other tools. The JSON schemas are experimental and may
         change without warning; enabling this feature silences the preview warning.
+
+        ### `local-date-exclude-newer` {#local-date-exclude-newer}
+
+        In configuration files, `exclude-newer` and `exclude-newer-package` reject dates and
+        datetimes without a UTC offset. The command line and `UV_EXCLUDE_NEWER` still accept
+        local dates and use the system time zone.
 
         ### `lock-without-metadata` {#lock-without-metadata}
 
@@ -339,6 +358,10 @@ mod tests {
         to a `pyproject.toml` file. This feature takes effect before configuration is loaded, so it
         must be enabled on the command line or through an environment variable.
 
+        ### `proxy-index` {#proxy-index}
+
+        Allows using [proxy indexes](./indexes.md#proxy-indexes).
+
         ### `publish-require-normalized` {#publish-require-normalized}
 
         The `uv publish` command requires distribution filenames to be normalized. Files with
@@ -351,6 +374,11 @@ mod tests {
         `uv pip install -r pylock.toml` or `uv pip sync pylock.toml`; enabling this feature silences
         the preview warning.
 
+        ### `pypi-attestations` {#pypi-attestations}
+
+        Add support for publish attestations with `uv publish`. Generating attestations requires
+        trusted publishing.
+
         ### `python-install-default` {#python-install-default}
 
         The `uv python install --default` option installs `python` and `python3` executables
@@ -359,6 +387,13 @@ mod tests {
         enabling this feature also makes `uv python install` create these executables by default.
         See [installing Python executables](./python-versions.md#installing-python-executables) for
         details about the installation location and handling of existing executables.
+
+        ### `reject-dynamic-version-exact` {#reject-dynamic-version-exact}
+
+        uv rejects overrides and exclusions scoped to an exact version of a local package whose
+        dynamic version is omitted from the lockfile. The version can change between builds, even if
+        the scope does not match the current build. Omit `version` from the scope or declare a
+        static package version.
 
         ### `relocatable-envs-default` {#relocatable-envs-default}
 
@@ -392,6 +427,10 @@ mod tests {
         Conda environments named `base` or `root` are classified using their paths, like other named
         environments. The name alone does not cause uv to treat a user-created environment as the
         base Conda installation.
+
+        ### `system-certs-default` {#system-certs-default}
+
+        Enables [system certificates](../concepts/authentication/certificates.md) by default on Linux.
 
         ### `target-workspace-discovery` {#target-workspace-discovery}
 

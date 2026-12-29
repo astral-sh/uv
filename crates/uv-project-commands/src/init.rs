@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt::Write;
 use std::iter;
 use std::path::{Path, PathBuf};
@@ -14,12 +15,13 @@ use tracing::{debug, trace, warn};
 
 use uv_cache::Cache;
 use uv_client::BaseClientBuilder;
-use uv_command_support::{ExitStatus, Printer};
+use uv_command_support::{ExitStatus, Printer, UvError};
 use uv_configuration::{
     AuthorFrom, DependencyGroupsWithDefaults, InitKind, InitProjectKind, ProjectBuildBackend,
     VersionControlError, VersionControlSystem,
 };
 use uv_distribution_types::RequiresPython;
+use uv_environment_operations::resolve_project_env;
 use uv_fs::{CWD, Simplified};
 use uv_git::GIT;
 use uv_install_wheel::reserved_script_name;
@@ -47,6 +49,12 @@ use uv_workspace::{
 };
 
 use crate::ProjectError;
+
+/// Find an existing environment in the directory being initialized, including a `.venv` redirect.
+fn find_existing_environment(path: &Path, cache: &Cache) -> Option<PythonEnvironment> {
+    let root = resolve_project_env(&path.join(".venv"), cache).ok()?;
+    PythonEnvironment::from_root(root.discovery_path()?, cache).ok()
+}
 
 /// Add one or more packages to the project requirements.
 #[expect(clippy::single_match_else, clippy::fn_params_excessive_bools)]
@@ -282,7 +290,8 @@ async fn init_script(
         cache,
         &reporter,
     )
-    .await?;
+    .await
+    .map_err(UvError::from)?;
 
     if let Some(parent) = script_path.parent() {
         fs_err::tokio::create_dir_all(parent).await?;
@@ -633,7 +642,8 @@ async fn determine_requires_python(
                         install_mirrors.mirrors(),
                         install_mirrors.python_downloads_json_url.as_deref(),
                     )
-                    .await?
+                    .await
+                    .map_err(UvError::from)?
                     .into_interpreter();
 
                     Some(PythonRequest::Version(VersionRequest::MajorMinor(
@@ -660,7 +670,8 @@ async fn determine_requires_python(
                     install_mirrors.mirrors(),
                     install_mirrors.python_downloads_json_url.as_deref(),
                 )
-                .await?
+                .await
+                .map_err(UvError::from)?
                 .into_interpreter();
 
                 let requires_python =
@@ -683,7 +694,7 @@ async fn determine_requires_python(
         debug!("Using Python version `{requires_python}` from request `{python_request}`");
 
         Ok((requires_python, python_pin))
-    } else if let Ok(virtualenv) = PythonEnvironment::from_root(path.join(".venv"), cache) {
+    } else if let Some(virtualenv) = find_existing_environment(path, cache) {
         // (2) An existing Python environment in the target directory
         let interpreter = virtualenv.into_interpreter();
 
@@ -730,7 +741,8 @@ async fn determine_requires_python(
                 install_mirrors.mirrors(),
                 install_mirrors.python_downloads_json_url.as_deref(),
             )
-            .await?
+            .await
+            .map_err(UvError::from)?
             .into_interpreter();
 
             Some(PythonRequest::Version(VersionRequest::MajorMinor(
@@ -759,7 +771,8 @@ async fn determine_requires_python(
             install_mirrors.mirrors(),
             install_mirrors.python_downloads_json_url.as_deref(),
         )
-        .await?
+        .await
+        .map_err(UvError::from)?
         .into_interpreter();
 
         let requires_python =
@@ -829,21 +842,31 @@ fn init_project_kind(
             // Add a build system
             let build_backend = build_backend.unwrap_or(ProjectBuildBackend::Uv);
             pyproject.push('\n');
-            pyproject.push_str(&pyproject_build_system(name, build_backend));
+            pyproject.push_str(&pyproject_build_system(
+                &name.as_dist_info_name(),
+                build_backend,
+            ));
         }
-        InitProjectKind::ApplicationWithLibrary => {
-            // Since it'll be packaged, we can add a `[project.scripts]` entry
-            pyproject.push('\n');
-            pyproject.push_str(&pyproject_project_scripts(name, name.as_str(), "main"));
-
-            // Add a build system
+        InitProjectKind::ApplicationWithLibrary | InitProjectKind::Library => {
             let build_backend = build_backend.unwrap_or(ProjectBuildBackend::Uv);
-            pyproject.push('\n');
-            pyproject.push_str(&pyproject_build_system(name, build_backend));
-            pyproject_build_backend_prerequisites(name, path, build_backend)?;
+            let module = InitModuleName::from_package(name);
+            let module_name = module.as_str();
+            let is_lib = matches!(project_kind, InitProjectKind::Library);
 
-            // Generate `src` files with app-style `main()` in `__init__.py`
-            generate_package_scripts(name, path, build_backend, false)?;
+            if !is_lib {
+                pyproject.push_str(&indoc::formatdoc! {r#"
+
+                    [project.scripts]
+                    {name} = "{module_name}:main"
+                "#});
+            }
+            if let Some(explicit) = module.explicit.as_deref() {
+                pyproject.push_str(&pyproject_module_override(explicit, build_backend));
+            }
+            pyproject.push('\n');
+            pyproject.push_str(&pyproject_build_system(module_name, build_backend));
+            pyproject_build_backend_prerequisites(&module, path, build_backend)?;
+            generate_package_scripts(name, module_name, path, build_backend, is_lib)?;
         }
         InitProjectKind::Application => {
             let main_contents = indoc::formatdoc! {r#"
@@ -862,15 +885,6 @@ fn init_project_kind(
             if !main_py.try_exists()? && !bare {
                 fs_err::write(path.join("main.py"), main_contents)?;
             }
-        }
-        InitProjectKind::Library => {
-            let build_backend = build_backend.unwrap_or(ProjectBuildBackend::Uv);
-            pyproject.push('\n');
-            pyproject.push_str(&pyproject_build_system(name, build_backend));
-            pyproject_build_backend_prerequisites(name, path, build_backend)?;
-
-            // Generate `src` files
-            generate_package_scripts(name, path, build_backend, true)?;
         }
     }
     fs_err::write(path.join("pyproject.toml"), pyproject)?;
@@ -934,8 +948,7 @@ fn pyproject_project(
 
 /// Generate the `[build-system]` section of a `pyproject.toml`.
 /// Generate the `[tool.]` section of a `pyproject.toml` where applicable.
-fn pyproject_build_system(package: &PackageName, build_backend: ProjectBuildBackend) -> String {
-    let module_name = package.as_dist_info_name();
+fn pyproject_build_system(module_name: &str, build_backend: ProjectBuildBackend) -> String {
     match build_backend {
         ProjectBuildBackend::Uv => {
             // Limit to the stable version range.
@@ -1018,24 +1031,70 @@ fn pyproject_build_system(package: &PackageName, build_backend: ProjectBuildBack
     }
 }
 
-/// Generate the `[project.scripts]` section of a `pyproject.toml`.
-fn pyproject_project_scripts(package: &PackageName, executable_name: &str, target: &str) -> String {
-    let module_name = package.as_dist_info_name();
-    indoc::formatdoc! {r#"
-        [project.scripts]
-        {executable_name} = "{module_name}:{target}"
-    "#}
+/// The module name inferred from a distribution and any override needed by the scaffold.
+struct InitModuleName<'a> {
+    inferred: Cow<'a, str>,
+    explicit: Option<String>,
+}
+
+impl<'a> InitModuleName<'a> {
+    fn from_package(package: &'a PackageName) -> Self {
+        let inferred = package.as_dist_info_name();
+        // Distribution names can start with a digit, but Python identifiers cannot.
+        let explicit = inferred
+            .starts_with(|c: char| c.is_ascii_digit())
+            .then(|| format!("_{inferred}"));
+        Self { inferred, explicit }
+    }
+
+    fn as_str(&self) -> &str {
+        self.explicit.as_deref().unwrap_or(&self.inferred)
+    }
+}
+
+/// Configure build backends that discover packages by their distribution name.
+fn pyproject_module_override(module_name: &str, build_backend: ProjectBuildBackend) -> String {
+    match build_backend {
+        ProjectBuildBackend::Uv => indoc::formatdoc! {r#"
+
+            [tool.uv.build-backend]
+            module-name = "{module_name}"
+        "#},
+        ProjectBuildBackend::Hatch => indoc::formatdoc! {r#"
+
+            [tool.hatch.build.targets.wheel]
+            packages = ["src/{module_name}"]
+        "#},
+        ProjectBuildBackend::Flit => indoc::formatdoc! {r#"
+
+            [tool.flit.module]
+            name = "{module_name}"
+        "#},
+        ProjectBuildBackend::Poetry => indoc::formatdoc! {r#"
+
+            [tool.poetry]
+            packages = [{{ include = "{module_name}", from = "src" }}]
+        "#},
+        ProjectBuildBackend::Scikit => indoc::formatdoc! {r#"
+
+            [tool.scikit-build.wheel]
+            packages = ["src/{module_name}"]
+        "#},
+        ProjectBuildBackend::Maturin
+        | ProjectBuildBackend::Setuptools
+        | ProjectBuildBackend::PDM => String::new(),
+    }
 }
 
 /// Generate additional files as needed for specific build backends.
 fn pyproject_build_backend_prerequisites(
-    package: &PackageName,
+    module: &InitModuleName<'_>,
     path: &Path,
     build_backend: ProjectBuildBackend,
 ) -> Result<()> {
-    let module_name = package.as_dist_info_name();
     match build_backend {
         ProjectBuildBackend::Maturin => {
+            let module_name = module.as_str();
             // Generate Cargo.toml
             let build_file = path.join("Cargo.toml");
             if !build_file.try_exists()? {
@@ -1061,6 +1120,10 @@ fn pyproject_build_backend_prerequisites(
             }
         }
         ProjectBuildBackend::Scikit => {
+            let install_dir = module
+                .explicit
+                .as_deref()
+                .unwrap_or("${SKBUILD_PROJECT_NAME}");
             // Generate CMakeLists.txt
             let build_file = path.join("CMakeLists.txt");
             if !build_file.try_exists()? {
@@ -1073,7 +1136,7 @@ fn pyproject_build_backend_prerequisites(
                     find_package(pybind11 CONFIG REQUIRED)
 
                     pybind11_add_module(_core MODULE src/main.cpp)
-                    install(TARGETS _core DESTINATION ${{SKBUILD_PROJECT_NAME}})
+                    install(TARGETS _core DESTINATION {install_dir})
                 "},
                 )?;
             }
@@ -1086,14 +1149,13 @@ fn pyproject_build_backend_prerequisites(
 /// Generate startup scripts for a package-based application or library.
 fn generate_package_scripts(
     package: &PackageName,
+    module_name: &str,
     path: &Path,
     build_backend: ProjectBuildBackend,
     is_lib: bool,
 ) -> Result<()> {
-    let module_name = package.as_dist_info_name();
-
     let src_dir = path.join("src");
-    let pkg_dir = src_dir.join(&*module_name);
+    let pkg_dir = src_dir.join(module_name);
     fs_err::create_dir_all(&pkg_dir)?;
 
     let pure_python_script = if is_lib {

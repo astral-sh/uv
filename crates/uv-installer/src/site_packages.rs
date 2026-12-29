@@ -9,7 +9,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use uv_configuration::{
     DependencyMode, DependencyModifierScope, DependencyModifiers, ExcludeDependency, Excludes,
-    Override, Overrides,
+    Modifications, Override, Overrides,
 };
 use uv_distribution_filename::EggInfoFilename;
 use uv_distribution_types::{
@@ -18,6 +18,7 @@ use uv_distribution_types::{
     Requirement, RequiresPython, UnresolvedRequirement, UnresolvedRequirementSpecification,
 };
 use uv_fs::Simplified;
+use uv_install_wheel::InstallerMetadata;
 use uv_normalize::PackageName;
 use uv_pep440::{Version, VersionSpecifiers};
 use uv_pep508::VersionOrUrl;
@@ -29,6 +30,7 @@ use uv_types::InstalledPackagesProvider;
 use uv_warnings::warn_user;
 
 use crate::satisfies::{BuildSettings, RequirementSatisfaction};
+use crate::{PlanError, RequestedMarkerUpdate};
 
 /// An index over the packages installed in an environment.
 ///
@@ -461,11 +463,7 @@ impl SitePackages {
                 extra_build_variables,
             }),
         )? {
-            SatisfiesResult::Fresh {
-                recursive_requirements,
-            } => Ok(SatisfiesResult::Fresh {
-                recursive_requirements,
-            }),
+            SatisfiesResult::Fresh(satisfied) => Ok(SatisfiesResult::Fresh(satisfied)),
             SatisfiesResult::Unsatisfied(requirement) => Ok(SatisfiesResult::Unsatisfied(
                 UnresolvedRequirement::Named(requirement),
             )),
@@ -511,6 +509,13 @@ impl SitePackages {
                 }
             }
         }
+
+        // Only the initial requirements are direct. Dependencies added while walking the
+        // installed metadata can include the same package with different extras or constraints.
+        let direct = stack
+            .iter()
+            .map(|requirement| requirement.name.clone())
+            .collect();
 
         // Verify that all non-editable requirements are met.
         while let Some(requirement) = stack.pop() {
@@ -606,9 +611,10 @@ impl SitePackages {
             }
         }
 
-        Ok(SatisfiesResult::Fresh {
-            recursive_requirements: seen,
-        })
+        Ok(SatisfiesResult::Fresh(SatisfiedRequirements {
+            direct,
+            recursive: seen,
+        }))
     }
 }
 
@@ -637,13 +643,69 @@ pub enum InstallationStrategy {
 #[derive(Debug)]
 pub enum SatisfiesResult<T> {
     /// All requirements are satisfied, including transitive dependencies when requested.
-    Fresh {
-        /// The set of all requirements checked, including the transitive closure when requested.
-        recursive_requirements: FxHashSet<Requirement>,
-    },
+    Fresh(SatisfiedRequirements),
     /// We found an unsatisfied requirement. Since we exit early, we only know about the first
     /// unsatisfied requirement.
     Unsatisfied(T),
+}
+
+/// The requirements verified against an existing environment.
+#[derive(Debug)]
+pub struct SatisfiedRequirements {
+    /// Direct package names after applying overrides, exclusions, and markers.
+    direct: FxHashSet<PackageName>,
+    /// All checked requirements, including transitive dependencies when requested.
+    recursive: FxHashSet<Requirement>,
+}
+
+impl SatisfiedRequirements {
+    /// Iterate over all checked requirements.
+    pub fn iter(&self) -> impl Iterator<Item = &Requirement> {
+        self.recursive.iter()
+    }
+
+    /// Return `true` if no requirements were checked.
+    pub fn is_empty(&self) -> bool {
+        self.recursive.is_empty()
+    }
+
+    /// Promote direct requirements and, for exact installs, demote verified transitive dependencies.
+    pub fn requested_marker_updates(
+        &self,
+        site_packages: &SitePackages,
+        modifications: Modifications,
+        installer_metadata: bool,
+    ) -> Result<Vec<RequestedMarkerUpdate>, PlanError> {
+        if !installer_metadata {
+            return Ok(Vec::new());
+        }
+
+        let mut updates = Vec::new();
+        for name in &self.direct {
+            for dist in site_packages.get_packages(name) {
+                updates.extend(RequestedMarkerUpdate::for_dist(
+                    dist,
+                    InstallerMetadata::Direct,
+                )?);
+            }
+        }
+        if matches!(modifications, Modifications::Exact) {
+            // Multiple requirements can refer to the same distribution with different extras.
+            let mut seen = FxHashSet::default();
+            for name in self.recursive.iter().map(|requirement| &requirement.name) {
+                if self.direct.contains(name) || !seen.insert(name) {
+                    continue;
+                }
+                for dist in site_packages.get_packages(name) {
+                    updates.extend(RequestedMarkerUpdate::for_dist(
+                        dist,
+                        InstallerMetadata::Transitive,
+                    )?);
+                }
+            }
+        }
+        Ok(updates)
+    }
 }
 
 /// Infer the package name from an installed distribution path without reading its metadata.
@@ -889,7 +951,10 @@ mod tests {
         let executable = temp_dir.path().join("python");
         let json = r#"{
             "result": "success",
-            "platform": {"os": {"name": "manylinux", "major": 2, "minor": 38}, "arch": "x86_64"},
+            "file_inputs": [],
+            "os": {"name": "manylinux", "major": 2, "minor": 38},
+            "arch": "x86_64",
+            "cpu_info": {"unavailable": "Mock interpreter has no CPU data"},
             "manylinux_compatible": true,
             "standalone": false,
             "markers": {

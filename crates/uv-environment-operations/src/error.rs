@@ -39,6 +39,11 @@ pub enum EnvironmentError {
     MissingExtraScript(ExtraName),
 
     #[error(
+        "PEP 723 scripts do not support optional dependencies, but `--all-extras` was specified"
+    )]
+    AllExtrasScript,
+
+    #[error(
         "Found conflicting Python requirements:\n- lockfile: {locked}\n{groups}",
         groups = format_requires_python_sources(.groups)
     )]
@@ -152,6 +157,9 @@ pub enum EnvironmentError {
     CacheInfo(#[from] uv_cache_info::CacheInfoError),
 
     #[error(transparent)]
+    Cache(#[from] uv_cache::Error),
+
+    #[error(transparent)]
     Io(#[from] std::io::Error),
 
     #[error(transparent)]
@@ -214,6 +222,10 @@ impl From<EnvironmentError> for UvError {
         match error {
             EnvironmentError::Resolve(error) => Self::from(*error),
             EnvironmentError::Install(error) => Self::from(*error),
+            EnvironmentError::ClientBuild(error) => Self::from(error),
+            EnvironmentError::Python(error) => Self::from(*error),
+            EnvironmentError::PythonSelection(error) => Self::from(*error),
+            EnvironmentError::IndexCredentials(_) => Self::user(error),
             EnvironmentError::Requirements(error) => {
                 Self::from(uv_resolve_operations::Error::Requirements(error))
             }
@@ -224,6 +236,7 @@ impl From<EnvironmentError> for UvError {
             | EnvironmentError::MissingExtraProject(..)
             | EnvironmentError::MissingExtraProjects(..)
             | EnvironmentError::MissingExtraScript(..)
+            | EnvironmentError::AllExtrasScript
             | EnvironmentError::DisjointLockedRequiresPython { .. }
             | EnvironmentError::LockedPythonIncompatibility(..)
             | EnvironmentError::LockedPlatformIncompatibility(..)
@@ -234,12 +247,8 @@ impl From<EnvironmentError> for UvError {
             | EnvironmentError::DroppedEnvironment
             | EnvironmentError::DependencyGroup(..)
             | EnvironmentError::Client(..)
-            | EnvironmentError::ClientBuild(..)
             | EnvironmentError::Credentials(..)
-            | EnvironmentError::IndexCredentials(..)
             | EnvironmentError::IndexUrl(..)
-            | EnvironmentError::Python(..)
-            | EnvironmentError::PythonSelection(..)
             | EnvironmentError::Virtualenv(..)
             | EnvironmentError::HashStrategy(..)
             | EnvironmentError::Tags(..)
@@ -254,6 +263,7 @@ impl From<EnvironmentError> for UvError {
             | EnvironmentError::ExtraBuildRequires(..)
             | EnvironmentError::Fmt(..)
             | EnvironmentError::CacheInfo(..)
+            | EnvironmentError::Cache(..)
             | EnvironmentError::Io(..)
             | EnvironmentError::RetryParsing(..)
             | EnvironmentError::Accelerator(..)
@@ -272,6 +282,8 @@ impl uv_errors::Hinted for EnvironmentError {
             Self::Resolve(error) => error.hints(),
             Self::Install(error) => error.hints(),
             Self::Client(error) => error.hints(),
+            Self::Lowering(error) => error.hints(),
+            Self::Metadata(error) => error.hints(),
             Self::Conflict(..)
             | Self::MissingGroupProject(..)
             | Self::MissingGroupProjects(..)
@@ -279,6 +291,7 @@ impl uv_errors::Hinted for EnvironmentError {
             | Self::MissingExtraProject(..)
             | Self::MissingExtraProjects(..)
             | Self::MissingExtraScript(..)
+            | Self::AllExtrasScript
             | Self::DisjointLockedRequiresPython { .. }
             | Self::LockedPythonIncompatibility(..)
             | Self::LockedPlatformIncompatibility(..)
@@ -299,13 +312,12 @@ impl uv_errors::Hinted for EnvironmentError {
             | Self::Interpreter(..)
             | Self::Name(..)
             | Self::Requirements(..)
-            | Self::Metadata(..)
-            | Self::Lowering(..)
             | Self::Workspace(..)
             | Self::DefaultGroups(..)
             | Self::ExtraBuildRequires(..)
             | Self::Fmt(..)
             | Self::CacheInfo(..)
+            | Self::Cache(..)
             | Self::Io(..)
             | Self::RetryParsing(..)
             | Self::Accelerator(..)

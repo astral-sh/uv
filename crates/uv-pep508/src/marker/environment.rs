@@ -40,9 +40,12 @@ impl MarkerEnvironment {
         }
     }
 
-    /// Returns of the stringly typed value of the key in the current environment
+    /// Return the string value of an interpreter marker.
     pub fn get_string(&self, key: CanonicalMarkerValueString) -> &str {
         match key {
+            // TODO(konsti): Read the label from the declaring wheel's filename.
+            // The empty string is correct for a non-variant wheel.
+            CanonicalMarkerValueString::VariantLabel => "",
             CanonicalMarkerValueString::ImplementationName => self.implementation_name(),
             CanonicalMarkerValueString::OsName => self.os_name(),
             CanonicalMarkerValueString::PlatformMachine => self.platform_machine(),

@@ -23,12 +23,13 @@ use uv_pep440::{Operator, Version, VersionSpecifier, VersionSpecifiers};
 use uv_pep508::{Requirement, VersionOrUrl};
 use uv_pypi_types::{ResolutionMetadata, ResolverMarkerEnvironment, VerbatimParsedUrl};
 use uv_python_discovery::find_environment;
-use uv_python_types::{EnvironmentPreference, PythonArchitecture, PythonPreference, PythonRequest};
+use uv_python_types::{
+    EnvironmentPreference, PythonArchitecture, PythonPreference, PythonRequest, SystemPythonRequest,
+};
 use uv_resolver::{ExcludeNewer, Prerelease};
 
 use crate::reporters::report_target_environment;
-use uv_command_support::ExitStatus;
-use uv_command_support::Printer;
+use uv_command_support::{ExitStatus, Printer, UvError};
 use uv_resolve_operations::latest::LatestClient;
 use uv_resolve_operations::reporters::LatestVersionReporter;
 
@@ -53,7 +54,7 @@ pub async fn pip_tree(
     exclude_newer: ExcludeNewer,
     dependency_metadata: &DependencyMetadata,
     python: Option<&str>,
-    system: bool,
+    system: SystemPythonRequest,
     cache: &Cache,
     printer: Printer,
 ) -> Result<ExitStatus> {
@@ -101,7 +102,8 @@ pub async fn pip_tree(
         .index_strategy(index_strategy)
         .markers(environment.interpreter().markers())
         .platform(environment.interpreter().platform())
-        .build()?;
+        .build()
+        .map_err(UvError::from)?;
         let download_concurrency = concurrency.downloads_semaphore.clone();
 
         // Determine the platform tags.

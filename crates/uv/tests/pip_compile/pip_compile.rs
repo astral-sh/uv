@@ -53,7 +53,7 @@ use uv_test::assert_link_target;
 #[cfg(feature = "test-universal")]
 use uv_test::diff_snapshot;
 use uv_test::package_server::PackageServer;
-use uv_test::packse::scenario::{ArtifactMetadata, Package, PackageMetadata, Scenario};
+use uv_test::packse::scenario::{ArtifactMetadata, Package, PackageMetadata};
 use uv_test::packse::{PackseServer, WheelBuilder};
 use uv_test::{
     DEFAULT_PYTHON_VERSION, TestContext, copy_dir_ignore, download_to_disk, uv_snapshot,
@@ -408,14 +408,14 @@ fn compile_constraints_many_versions() -> Result<()> {
         );
     }
 
-    let mut scenario = Scenario::empty();
-    scenario.packages.insert(
+    let mut packages = BTreeMap::new();
+    packages.insert(
         PackageName::from_str("package")?,
         Package {
             versions: package_versions,
         },
     );
-    scenario.packages.insert(
+    packages.insert(
         PackageName::from_str("dependency")?,
         Package {
             versions: BTreeMap::from([(
@@ -427,7 +427,7 @@ fn compile_constraints_many_versions() -> Result<()> {
             )]),
         },
     );
-    let server = PackseServer::from_scenario(&scenario);
+    let server = PackseServer::from_packages(&packages);
 
     let requirements_in = context.temp_dir.child("requirements.in");
     requirements_in.write_str("package<2")?;
@@ -2779,8 +2779,8 @@ fn conflicting_repeated_url_dependency_version_mismatch() -> Result<()> {
     exit_code: 1 (failure)
     ----- stderr -----
     error: Requirements contain conflicting URLs for package `werkzeug`:
-    - https://files.pythonhosted.org/packages/bd/24/11c3ea5a7e866bf2d97f0501d0b4b1c9bbeade102bb4b588f0d2919a5212/Werkzeug-2.0.1-py3-none-any.whl
-    - https://files.pythonhosted.org/packages/ff/1d/960bb4017c68674a1cb099534840f18d3def3ce44aed12b5ed8b78e0153e/Werkzeug-2.0.0-py3-none-any.whl
+           - https://files.pythonhosted.org/packages/bd/24/11c3ea5a7e866bf2d97f0501d0b4b1c9bbeade102bb4b588f0d2919a5212/Werkzeug-2.0.1-py3-none-any.whl
+           - https://files.pythonhosted.org/packages/ff/1d/960bb4017c68674a1cb099534840f18d3def3ce44aed12b5ed8b78e0153e/Werkzeug-2.0.0-py3-none-any.whl
     "
     );
 
@@ -2833,8 +2833,8 @@ fn conflicting_repeated_url_dependency_version_match() -> Result<()> {
     exit_code: 1 (failure)
     ----- stderr -----
     error: Requirements contain conflicting URLs for package `werkzeug`:
-    - git+https://github.com/pallets/werkzeug.git@2.0.0
-    - https://files.pythonhosted.org/packages/ff/1d/960bb4017c68674a1cb099534840f18d3def3ce44aed12b5ed8b78e0153e/Werkzeug-2.0.0-py3-none-any.whl
+           - git+https://github.com/pallets/werkzeug.git@2.0.0
+           - https://files.pythonhosted.org/packages/ff/1d/960bb4017c68674a1cb099534840f18d3def3ce44aed12b5ed8b78e0153e/Werkzeug-2.0.0-py3-none-any.whl
     "
     );
 
@@ -2909,8 +2909,8 @@ fn conflicting_repeated_url_dependency() -> Result<()> {
     exit_code: 1 (failure)
     ----- stderr -----
     error: Requirements contain conflicting URLs for package `uv-public-pypackage`:
-    - git+https://github.com/astral-test/uv-public-pypackage.git@0.0.1
-    - git+https://github.com/astral-test/uv-public-pypackage.git@0.0.2
+           - git+https://github.com/astral-test/uv-public-pypackage.git@0.0.1
+           - git+https://github.com/astral-test/uv-public-pypackage.git@0.0.2
     "
     );
 
@@ -3028,8 +3028,8 @@ fn incompatible_narrowed_url_dependency() -> Result<()> {
     exit_code: 1 (failure)
     ----- stderr -----
     error: Requirements contain conflicting URLs for package `uv-public-pypackage`:
-    - git+https://github.com/astral-test/uv-public-pypackage@b270df1a2fb5d012294e9aaf05e7e0bab1e6a389
-    - git+https://github.com/astral-test/uv-public-pypackage@test-branch
+           - git+https://github.com/astral-test/uv-public-pypackage@b270df1a2fb5d012294e9aaf05e7e0bab1e6a389
+           - git+https://github.com/astral-test/uv-public-pypackage@test-branch
     "
     );
 
@@ -3524,6 +3524,90 @@ fn compile_exclude_newer() -> Result<()> {
     For more information, try '--help'.
     "
     );
+
+    Ok(())
+}
+
+/// After rejecting `a==3`, uv must find `a==2` at the start of the filtered range.
+/// Its sdist predates the cutoff by 1 ms. The sdist for `b==2` falls exactly on
+/// the cutoff, so uv should skip that release but still warn about its wheel.
+#[cfg(feature = "test-universal")]
+#[test]
+fn compile_exclude_newer_mixed_upload_times() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_exclude_newer("2024-03-25T00:00:00Z");
+    let server = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.a.versions."1"]
+        sdist = false
+        wheel = { upload_time = "2024-03-26T00:00:00Z" }
+
+        [packages.a.versions."2"]
+        # Excluding 2.5 forces uv to search below it after rejecting b==3.
+        requires = ["b!=2.5"]
+        wheel = { upload_time = false }
+        sdist = { upload_time = "2024-03-24T23:59:59.999Z" }
+
+        [packages.a.versions."3"]
+        requires_python = ">=4"
+
+        [packages.b.versions."1"]
+
+        [packages.b.versions."2"]
+        wheel = { upload_time = false }
+        sdist = { upload_time = "2024-03-25T00:00:00Z" }
+
+        [packages.b.versions."2.5"]
+
+        [packages.b.versions."3"]
+        requires_python = ">=4"
+    "#})?;
+    context.temp_dir.child("requirements.in").write_str("a>1")?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .arg("requirements.in")
+        .arg("--index-url").arg(server.index_url()), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    # This file was autogenerated by uv via the following command:
+    #    uv pip compile --cache-dir [CACHE_DIR] requirements.in
+    a==2
+        # via -r requirements.in
+    b==1
+        # via a
+
+    ----- stderr -----
+    warning: `a-2-py3-none-any.whl` is missing an upload date, but user provided: 2024-03-25T00:00:00Z
+    warning: `b-2-py3-none-any.whl` is missing an upload date, but user provided: 2024-03-25T00:00:00Z
+    Resolved 2 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// The same file can enable the preview feature and supply a pip-specific cutoff.
+#[test]
+fn compile_exclude_newer_package_date_without_offset() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let requirements_in = context.temp_dir.child("requirements.in");
+    requirements_in.write_str("tqdm")?;
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        [tool.uv]
+        preview-features = ["local-date-exclude-newer"]
+
+        [tool.uv.pip.exclude-newer-package]
+        tqdm = "2024-01-01"
+    "#})?;
+
+    uv_snapshot!(context.filters(), context
+        .pip_compile()
+        .env("TZ", "UTC")
+        .arg("requirements.in"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: The `exclude-newer` value `2024-01-01` in your configuration has no UTC offset.
+
+    hint: Use `2024-01-02T00:00:00Z` to keep this cutoff.
+    ");
 
     Ok(())
 }
@@ -4036,6 +4120,41 @@ fn compile_yanked_version_indirect() -> Result<()> {
              And because you require attrs>20.3.0,<21.2.0, we can conclude that your requirements are unsatisfiable.
     "
     );
+
+    Ok(())
+}
+
+/// We normally allow a yanked release if the output file already pins it. Even in a
+/// universal resolution, no platform is both Linux and Windows, so the pin to the yanked
+/// 1.0.0 never applies. We should select the non-yanked 0.1.0 instead.
+#[cfg(feature = "test-universal")]
+#[test]
+fn universal_inactive_yanked_preference() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("yanked/requires-package-yanked-and-unyanked-any.toml");
+    context.temp_dir.child("requirements.in").write_str("a")?;
+    context
+        .temp_dir
+        .child("requirements.txt")
+        .write_str("a==1.0.0 ; sys_platform == 'linux' and sys_platform == 'win32'")?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .arg("requirements.in")
+        .arg("-o")
+        .arg("requirements.txt")
+        .arg("--universal")
+        .arg("--index-url")
+        .arg(server.index_url()), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    # This file was autogenerated by uv via the following command:
+    #    uv pip compile --cache-dir [CACHE_DIR] requirements.in -o requirements.txt --universal
+    a==0.1.0
+        # via -r requirements.in
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
 
     Ok(())
 }
@@ -5463,14 +5582,7 @@ fn generate_hashes_no_binary_preview() -> Result<()> {
 fn generate_hashes_exclude_newer_no_build_no_binary() -> Result<()> {
     // The cutoff falls between the 2024-03-23 uploads and the 2024-03-25 uploads.
     let context = uv_test::test_context!("3.12").with_exclude_newer("2024-03-24T00:00:00Z");
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "exclude-newer-binary-policies"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.a.versions."1.0.0"]
         sdist = { upload_time = "2024-03-23T00:00:00Z" }
         wheel = { upload_time = "2024-03-25T00:00:00Z" }
@@ -5479,7 +5591,6 @@ fn generate_hashes_exclude_newer_no_build_no_binary() -> Result<()> {
         sdist = { upload_time = "2024-03-25T00:00:00Z" }
         wheel = { upload_time = "2024-03-23T00:00:00Z" }
     "#})?;
-    let server = PackseServer::from_scenario(&scenario);
     let context = context.with_filters(
         server
             .files()
@@ -5522,14 +5633,7 @@ fn generate_hashes_exclude_newer_no_build_no_binary() -> Result<()> {
 #[test]
 fn generate_hashes_binary_package_overrides_preview() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "artifact-hash-filtering"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.a.versions."1.0.0"]
         wheel_tags = ["py3-none-any", "py3-none-win_amd64"]
 
@@ -5537,7 +5641,6 @@ fn generate_hashes_binary_package_overrides_preview() -> Result<()> {
 
         [packages.c.versions."1.0.0"]
     "#})?;
-    let server = PackseServer::from_scenario(&scenario);
     context
         .temp_dir
         .child("requirements.in")
@@ -6023,11 +6126,11 @@ async fn generate_hashes_url_fragment_source_mismatch() -> Result<()> {
     ----- stderr -----
     error: Hash mismatch for `http://[LOCALHOST]/source.tar.gz#sha256=0000000000000000000000000000000000000000000000000000000000000000`
 
-    Expected:
-      sha256:0000000000000000000000000000000000000000000000000000000000000000
+           Expected:
+             sha256:0000000000000000000000000000000000000000000000000000000000000000
 
-    Computed:
-      sha256:[SOURCE_HASH]
+           Computed:
+             sha256:[SOURCE_HASH]
     ");
     assert!(!sentinel.exists(), "the build backend was executed");
 
@@ -6086,6 +6189,178 @@ fn generate_hashes_git() -> Result<()> {
     "
     );
 
+    Ok(())
+}
+
+/// Universal discovery skips archives outside the requested Python range while retaining
+/// archives that apply to a later Python version than the current interpreter.
+#[cfg(feature = "test-universal")]
+#[test]
+fn universal_excluded_unnamed_source() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let source = generate_source_archive(&"probe".parse()?, &"1.0.0".parse()?, "", None)?;
+    context
+        .temp_dir
+        .child("release.tar.gz")
+        .write_binary(&source)?;
+    context
+        .temp_dir
+        .child("requirements.in")
+        .write_str(indoc! {"
+        ./missing.tar.gz ; python_version < '3.12'
+        ./release.tar.gz ; python_version >= '3.13'
+    "})?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .arg("requirements.in")
+        .arg("--universal")
+        .arg("--python-version").arg("3.12")
+        .arg("--no-index")
+        .arg("--no-header"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    ./release.tar.gz ; python_full_version >= '3.13'
+        # via -r requirements.in
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+    Ok(())
+}
+
+/// Only `fast` depends on `probe`, so lookahead must ignore the constraint for `slow`.
+#[test]
+fn lookahead_applies_constraints_per_extra() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("parent/pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "parent"
+        version = "1.0.0"
+
+        [project.optional-dependencies]
+        fast = ["probe"]
+        slow = []
+    "#})?;
+    let (filename, wheel) = WheelBuilder::new(&"probe".parse()?, &"1".parse()?).build();
+    context
+        .temp_dir
+        .child("wheels")
+        .child(filename)
+        .write_binary(&wheel)?;
+    context
+        .temp_dir
+        .child("requirements.in")
+        .write_str("./parent[fast,slow]")?;
+    context
+        .temp_dir
+        .child("constraints.txt")
+        .write_str("probe @ ./missing.tar.gz ; extra == 'slow'")?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .arg("requirements.in")
+        .arg("--constraint").arg("constraints.txt")
+        .arg("--no-index")
+        .arg("--find-links").arg("wheels")
+        .arg("--no-annotate")
+        .arg("--no-header"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    ./parent
+    probe==1
+
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+    Ok(())
+}
+
+/// Both constraints match `slow`, but only `fast` depends on `probe`.
+/// On Linux neither constraint applies to `fast`.
+#[test]
+fn lookahead_applies_mixed_constraint_markers_per_extra() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("parent/pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "parent"
+        version = "1.0.0"
+
+        [project.optional-dependencies]
+        fast = ["probe"]
+        slow = []
+    "#})?;
+    let (filename, wheel) = WheelBuilder::new(&"probe".parse()?, &"1".parse()?).build();
+    context
+        .temp_dir
+        .child("wheels")
+        .child(filename)
+        .write_binary(&wheel)?;
+    context
+        .temp_dir
+        .child("requirements.in")
+        .write_str("./parent[fast,slow]")?;
+    context
+        .temp_dir
+        .child("constraints.txt")
+        .write_str(indoc! {"
+            probe @ ./windows.tar.gz ; extra == 'slow' or sys_platform == 'win32'
+            probe @ ./other.tar.gz ; extra != 'fast' or extra == 'slow'
+        "})?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .arg("requirements.in")
+        .arg("--constraint").arg("constraints.txt")
+        .arg("--python-platform").arg("linux")
+        .arg("--no-index")
+        .arg("--find-links").arg("wheels")
+        .arg("--no-annotate")
+        .arg("--no-header"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    ./parent
+    probe==1
+
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+    Ok(())
+}
+
+/// The resolver rejects this URL even if lookahead has already run the build backend.
+#[tokio::test]
+async fn lookahead_skips_url_excluded_by_requested_extra() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let name = "probe".parse()?;
+    let server = PackageServer::new(&name).await;
+    let sentinel = context.temp_dir.child("backend-executed");
+    let source = generate_source_archive(&name, &"1.0.0".parse()?, "", Some(sentinel.path()))?;
+    server.serve("probe-1.0.0.tar.gz", &source, None).await;
+    let url = server.file_url("probe-1.0.0.tar.gz");
+
+    let (filename, wheel) = WheelBuilder::new(&"parent".parse()?, &"1.0.0".parse()?)
+        .requires(&[format!("probe @ {url} ; extra != 'portable'").parse()?])
+        .extras(&BTreeMap::from([("portable".parse()?, Vec::new())]))
+        .build();
+    context.temp_dir.child(&filename).write_binary(&wheel)?;
+    context
+        .temp_dir
+        .child("requirements.in")
+        .write_str(&format!("parent[portable] @ ./{filename}"))?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .arg("requirements.in")
+        .arg("--no-index"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to resolve dependencies for package `parent==1.0.0`
+      cause: Package `probe` was included as a URL dependency. URL dependencies must be expressed as direct requirements or constraints. Consider adding `probe @ http://[LOCALHOST]/probe-1.0.0.tar.gz` to your dependencies or constraints file.
+    ");
+    assert!(!sentinel.exists(), "the build backend was executed");
     Ok(())
 }
 
@@ -7659,6 +7934,80 @@ fn emit_build_options() -> Result<()> {
     Ok(())
 }
 
+/// pip clears earlier `--no-binary` entries when it reads `--only-binary :all:`.
+/// Without the exception, pip cannot install `a` because it has no wheel.
+#[test]
+fn emit_build_options_only_binary_all() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("wheels/no-wheels.toml");
+    context.temp_dir.child("requirements.in").write_str("a")?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .arg("requirements.in")
+        .arg("--index-url").arg(server.index_url())
+        .arg("--only-binary").arg(":all:")
+        .arg("--no-binary").arg("a")
+        .arg("--emit-build-options")
+        .arg("--no-header"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    --only-binary :all:
+    --no-binary a
+
+    a==1.0.0
+        # via -r requirements.in
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+
+    Ok(())
+}
+
+/// Package lists accumulate across sources until `:none:` starts a new list.
+#[test]
+fn emit_build_options_from_environment() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("wheels/only-wheels.toml");
+    context.temp_dir.child("requirements.in").write_str("a")?;
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        no-build-package = ["global"]
+
+        [pip]
+        only-binary = ["pip"]
+        no-binary = ["discarded"]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .arg("requirements.in")
+        .arg("--index-url")
+        .arg(server.index_url())
+        .arg("--no-header")
+        .arg("--emit-build-options")
+        .arg("--only-binary")
+        .arg("cli")
+        .arg("--no-binary")
+        .arg(":none:,kept")
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "env")
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "a"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    --no-binary kept
+    --only-binary cli
+    --only-binary env
+    --only-binary pip
+    --only-binary global
+
+    a==1.0.0
+        # via -r requirements.in
+
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    ");
+
+    Ok(())
+}
+
 /// Respect the `--no-index` flag in a `requirements.txt` file.
 #[test]
 fn no_index_requirements_txt() -> Result<()> {
@@ -7738,6 +8087,29 @@ fn conflicting_index_urls_requirements_txt() -> Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     error: Multiple index URLs specified: `https://google.com/` vs. `https://wikipedia.org/`
+    "
+    );
+
+    Ok(())
+}
+
+/// Distinguish index URLs whose paths differ by a `.git` suffix.
+#[test]
+fn conflicting_index_urls_git_suffix() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let requirements_in = context.temp_dir.child("requirements.in");
+    requirements_in.write_str("--index-url https://example.com/simple/")?;
+
+    let constraints_in = context.temp_dir.child("constraints.in");
+    constraints_in.write_str("--index-url https://example.com/simple.git/")?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+            .arg("requirements.in")
+            .arg("--constraint")
+            .arg("constraints.in"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Multiple index URLs specified: `https://example.com/simple/` vs. `https://example.com/simple.git/`
     "
     );
 
@@ -9204,7 +9576,7 @@ fn universal_platform_fork() -> Result<()> {
         # via torch
     torch==2.5.1 ; (python_full_version < '3.13' and platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or sys_platform == 'darwin'
         # via -r requirements.in
-    torch==2.5.1+cpu ; (python_full_version >= '3.13' and sys_platform == 'linux') or (platform_machine != 'aarch64' and sys_platform == 'linux') or (platform_python_implementation != 'CPython' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux')
+    torch==2.5.1+cpu ; (python_full_version >= '3.13' or platform_machine != 'aarch64' or platform_python_implementation != 'CPython') and sys_platform == 'linux' or sys_platform != 'darwin' and sys_platform != 'linux'
         # via -r requirements.in
     typing-extensions==4.9.0
         # via
@@ -9634,7 +10006,7 @@ fn universal_disjoint_base_or_local_requirement() -> Result<()> {
         # via torch
     sympy==1.13.3
         # via torch
-    torch==2.0.0 ; (python_full_version < '3.11' and platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (python_full_version < '3.11' and sys_platform == 'darwin')
+    torch==2.0.0 ; python_full_version < '3.11' and ((platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or sys_platform == 'darwin')
         # via
         #   -r requirements.in
         #   example
@@ -9642,7 +10014,7 @@ fn universal_disjoint_base_or_local_requirement() -> Result<()> {
         # via
         #   -r requirements.in
         #   example
-    torch==2.0.0+cu118 ; (python_full_version >= '3.11' and python_full_version < '3.13') or (python_full_version < '3.11' and platform_machine != 'aarch64' and sys_platform == 'linux') or (python_full_version < '3.11' and platform_python_implementation != 'CPython' and sys_platform == 'linux') or (python_full_version < '3.11' and sys_platform != 'darwin' and sys_platform != 'linux')
+    torch==2.0.0+cu118 ; python_full_version >= '3.11' and python_full_version < '3.13' or python_full_version < '3.11' and ((platform_machine != 'aarch64' and sys_platform == 'linux') or (platform_python_implementation != 'CPython' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux'))
         # via
         #   -r requirements.in
         #   example
@@ -9720,7 +10092,7 @@ fn universal_nested_overlapping_local_requirement() -> Result<()> {
         # via sympy
     networkx==3.4.2
         # via torch
-    pytorch-triton-rocm==2.3.0 ; (python_full_version >= '3.13' and implementation_name != 'cpython' and sys_platform == 'linux') or (implementation_name != 'cpython' and platform_machine != 'aarch64' and sys_platform == 'linux') or (implementation_name != 'cpython' and platform_python_implementation != 'CPython' and sys_platform == 'linux') or (implementation_name != 'cpython' and sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32')
+    pytorch-triton-rocm==2.3.0 ; python_full_version >= '3.13' and implementation_name != 'cpython' and sys_platform == 'linux' or implementation_name != 'cpython' and ((platform_machine != 'aarch64' and sys_platform == 'linux') or (platform_python_implementation != 'CPython' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32'))
         # via torch
     sympy==1.13.3
         # via torch
@@ -9731,9 +10103,9 @@ fn universal_nested_overlapping_local_requirement() -> Result<()> {
         #   -r requirements.in
         #   example
         #   triton
-    torch==2.3.0 ; (python_full_version < '3.13' and implementation_name != 'cpython' and platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (implementation_name != 'cpython' and sys_platform == 'darwin') or (implementation_name != 'cpython' and sys_platform == 'win32')
+    torch==2.3.0 ; python_full_version < '3.13' and implementation_name != 'cpython' and platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux' or implementation_name != 'cpython' and (sys_platform == 'darwin' or sys_platform == 'win32')
         # via -r requirements.in
-    torch==2.3.0+rocm6.0 ; (python_full_version >= '3.13' and implementation_name != 'cpython' and sys_platform == 'linux') or (implementation_name != 'cpython' and platform_machine != 'aarch64' and sys_platform == 'linux') or (implementation_name != 'cpython' and platform_python_implementation != 'CPython' and sys_platform == 'linux') or (implementation_name != 'cpython' and sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32')
+    torch==2.3.0+rocm6.0 ; python_full_version >= '3.13' and implementation_name != 'cpython' and sys_platform == 'linux' or implementation_name != 'cpython' and ((platform_machine != 'aarch64' and sys_platform == 'linux') or (platform_python_implementation != 'CPython' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32'))
         # via -r requirements.in
     triton==2.0.0 ; implementation_name == 'cpython' and platform_machine == 'x86_64' and sys_platform == 'linux'
         # via torch
@@ -9883,7 +10255,7 @@ fn universal_nested_disjoint_local_requirement() -> Result<()> {
         # via sympy
     networkx==3.4.2
         # via torch
-    pytorch-triton-rocm==2.3.0 ; (python_full_version >= '3.13' and os_name != 'Linux' and sys_platform == 'linux') or (os_name != 'Linux' and platform_machine != 'aarch64' and sys_platform == 'linux') or (os_name != 'Linux' and platform_python_implementation != 'CPython' and sys_platform == 'linux') or (os_name != 'Linux' and sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32')
+    pytorch-triton-rocm==2.3.0 ; python_full_version >= '3.13' and os_name != 'Linux' and sys_platform == 'linux' or os_name != 'Linux' and ((platform_machine != 'aarch64' and sys_platform == 'linux') or (platform_python_implementation != 'CPython' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32'))
         # via torch
     sympy==1.13.3
         # via torch
@@ -9898,9 +10270,9 @@ fn universal_nested_disjoint_local_requirement() -> Result<()> {
         #   -r requirements.in
         #   example
         #   triton
-    torch==2.3.0 ; (python_full_version < '3.13' and os_name != 'Linux' and platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (os_name != 'Linux' and sys_platform == 'darwin') or (os_name != 'Linux' and sys_platform == 'win32')
+    torch==2.3.0 ; python_full_version < '3.13' and os_name != 'Linux' and platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux' or os_name != 'Linux' and (sys_platform == 'darwin' or sys_platform == 'win32')
         # via -r requirements.in
-    torch==2.3.0+rocm6.0 ; (python_full_version >= '3.13' and os_name != 'Linux' and sys_platform == 'linux') or (os_name != 'Linux' and platform_machine != 'aarch64' and sys_platform == 'linux') or (os_name != 'Linux' and platform_python_implementation != 'CPython' and sys_platform == 'linux') or (os_name != 'Linux' and sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32')
+    torch==2.3.0+rocm6.0 ; python_full_version >= '3.13' and os_name != 'Linux' and sys_platform == 'linux' or os_name != 'Linux' and ((platform_machine != 'aarch64' and sys_platform == 'linux') or (platform_python_implementation != 'CPython' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32'))
         # via -r requirements.in
     triton==2.0.0 ; implementation_name == 'cpython' and os_name == 'Linux' and platform_machine == 'x86_64' and sys_platform == 'linux'
         # via torch
@@ -10621,8 +10993,8 @@ fn universal_unnecessary_python() -> Result<()> {
 #[test]
 fn universal_marker_propagation() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let mut scenario = Scenario::empty();
-    scenario.packages.insert(
+    let mut packages = BTreeMap::new();
+    packages.insert(
         PackageName::from_str("torch")?,
         Package {
             versions: BTreeMap::from([
@@ -10645,7 +11017,7 @@ fn universal_marker_propagation() -> Result<()> {
             ]),
         },
     );
-    scenario.packages.insert(
+    packages.insert(
         PackageName::from_str("torchvision")?,
         Package {
             versions: BTreeMap::from([
@@ -10670,7 +11042,7 @@ fn universal_marker_propagation() -> Result<()> {
             ]),
         },
     );
-    let server = PackseServer::from_scenario(&scenario);
+    let server = PackseServer::from_packages(&packages);
 
     let requirements_in = context.temp_dir.child("requirements.in");
     requirements_in.write_str(indoc::indoc! {r"
@@ -11901,8 +12273,8 @@ fn editable_direct_dependency() -> Result<()> {
 fn editable_scoped_exclusion_lowest_direct() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
-    let mut scenario = Scenario::empty();
-    scenario.packages.insert(
+    let mut packages = BTreeMap::new();
+    packages.insert(
         PackageName::from_str("foo")?,
         Package {
             versions: BTreeMap::from([
@@ -11923,7 +12295,7 @@ fn editable_scoped_exclusion_lowest_direct() -> Result<()> {
             ]),
         },
     );
-    scenario.packages.insert(
+    packages.insert(
         PackageName::from_str("parent-b")?,
         Package {
             versions: BTreeMap::from([(
@@ -11936,7 +12308,7 @@ fn editable_scoped_exclusion_lowest_direct() -> Result<()> {
             )]),
         },
     );
-    let server = PackseServer::from_scenario(&scenario);
+    let server = PackseServer::from_packages(&packages);
 
     let pyproject_toml = context.temp_dir.child("pyproject.toml");
     pyproject_toml.write_str(
@@ -12048,8 +12420,8 @@ fn editable_scoped_exclusion_missing_path() -> Result<()> {
 fn scoped_exclusion_recursive_extra() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
-    let mut scenario = Scenario::empty();
-    scenario.packages.insert(
+    let mut packages = BTreeMap::new();
+    packages.insert(
         PackageName::from_str("parent")?,
         Package {
             versions: BTreeMap::from([(
@@ -12065,7 +12437,7 @@ fn scoped_exclusion_recursive_extra() -> Result<()> {
             )]),
         },
     );
-    let server = PackseServer::from_scenario(&scenario);
+    let server = PackseServer::from_packages(&packages);
 
     let pyproject_toml = context.temp_dir.child("pyproject.toml");
     pyproject_toml.write_str(
@@ -12106,8 +12478,8 @@ fn scoped_exclusion_recursive_extra() -> Result<()> {
 fn shadowed_scoped_override_candidate_policy() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
-    let mut scenario = Scenario::empty();
-    scenario.packages.insert(
+    let mut packages = BTreeMap::new();
+    packages.insert(
         PackageName::from_str("target")?,
         Package {
             versions: BTreeMap::from([
@@ -12128,7 +12500,7 @@ fn shadowed_scoped_override_candidate_policy() -> Result<()> {
             ]),
         },
     );
-    scenario.packages.insert(
+    packages.insert(
         PackageName::from_str("existing")?,
         Package {
             versions: BTreeMap::from([(
@@ -12140,7 +12512,7 @@ fn shadowed_scoped_override_candidate_policy() -> Result<()> {
             )]),
         },
     );
-    scenario.packages.insert(
+    packages.insert(
         PackageName::from_str("yanked-target")?,
         Package {
             versions: BTreeMap::from([
@@ -12162,7 +12534,7 @@ fn shadowed_scoped_override_candidate_policy() -> Result<()> {
             ]),
         },
     );
-    scenario.packages.insert(
+    packages.insert(
         PackageName::from_str("parent")?,
         Package {
             versions: BTreeMap::from([(
@@ -12179,7 +12551,7 @@ fn shadowed_scoped_override_candidate_policy() -> Result<()> {
             )]),
         },
     );
-    let server = PackseServer::from_scenario(&scenario);
+    let server = PackseServer::from_packages(&packages);
 
     let pyproject_toml = context.temp_dir.child("pyproject.toml");
     pyproject_toml.write_str(
@@ -12237,8 +12609,8 @@ fn shadowed_scoped_override_candidate_policy() -> Result<()> {
 fn inactive_scoped_override_does_not_enable_prerelease() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
-    let mut scenario = Scenario::empty();
-    scenario.packages.insert(
+    let mut packages = BTreeMap::new();
+    packages.insert(
         PackageName::from_str("target")?,
         Package {
             versions: BTreeMap::from([
@@ -12259,7 +12631,7 @@ fn inactive_scoped_override_does_not_enable_prerelease() -> Result<()> {
             ]),
         },
     );
-    scenario.packages.insert(
+    packages.insert(
         PackageName::from_str("parent")?,
         Package {
             versions: BTreeMap::from([
@@ -12282,7 +12654,7 @@ fn inactive_scoped_override_does_not_enable_prerelease() -> Result<()> {
             ]),
         },
     );
-    let server = PackseServer::from_scenario(&scenario);
+    let server = PackseServer::from_packages(&packages);
 
     let pyproject_toml = context.temp_dir.child("pyproject.toml");
     pyproject_toml.write_str(
@@ -13464,6 +13836,33 @@ fn dynamic_dependencies_config_settings() -> Result<()> {
     Ok(())
 }
 
+/// An excluded unnamed archive contributes its marker even though the file doesn't exist.
+#[test]
+fn emit_marker_expression_excluded_unnamed_source() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let requirements_in = context.temp_dir.child("requirements.in");
+    requirements_in.write_str("./release.tar.gz ; sys_platform == 'win32'")?;
+
+    uv_snapshot!(context
+        .pip_compile()
+        .arg("requirements.in")
+        .arg("--python-platform")
+        .arg("linux")
+        .arg("--emit-marker-expression"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    # This file was autogenerated by uv via the following command:
+    #    uv pip compile --cache-dir [CACHE_DIR] requirements.in --python-platform linux --emit-marker-expression
+    # Pinned dependencies known to be valid for:
+    #    sys_platform == 'linux'
+
+    ----- stderr -----
+    Resolved in [TIME]
+    ");
+
+    Ok(())
+}
+
 /// This tests the marker expressions emitted when depending on a package with
 /// exciting markers like 'anyio'.
 #[cfg(feature = "test-python-patch")]
@@ -14188,6 +14587,8 @@ fn compile_index_url_first_match_marker() -> Result<()> {
 /// should fail by default (even though a compatible version exists on the "primary" index).
 #[test]
 fn compile_index_url_first_match_all_versions() -> Result<()> {
+    let default_index = PackseServer::new("indexes/default.toml");
+    let extra_index = PackseServer::new("indexes/extra.toml");
     let context = uv_test::test_context!("3.12");
 
     let requirements_in = context.temp_dir.child("requirements.in");
@@ -14195,9 +14596,9 @@ fn compile_index_url_first_match_all_versions() -> Result<()> {
 
     uv_snapshot!(context.filters(), context.pip_compile()
         .arg("--index-url")
-        .arg("https://pypi.org/simple")
+        .arg(default_index.index_url())
         .arg("--extra-index-url")
-        .arg("https://test.pypi.org/simple")
+        .arg(extra_index.index_url())
         .arg("requirements.in")
         .arg("--no-deps"), @"
     exit_code: 1 (failure)
@@ -14256,6 +14657,8 @@ fn compile_index_url_fallback() -> Result<()> {
 /// preferred index.
 #[test]
 fn compile_index_url_fallback_prefer_primary() -> Result<()> {
+    let default_index = PackseServer::new("indexes/default.toml");
+    let extra_index = PackseServer::new("indexes/extra.toml");
     let context = uv_test::test_context!("3.12");
 
     let requirements_in = context.temp_dir.child("requirements.in");
@@ -14265,9 +14668,9 @@ fn compile_index_url_fallback_prefer_primary() -> Result<()> {
         .arg("--index-strategy")
         .arg("unsafe-any-match")
         .arg("--index-url")
-        .arg("https://pypi.org/simple")
+        .arg(default_index.index_url())
         .arg("--extra-index-url")
-        .arg("https://test.pypi.org/simple")
+        .arg(extra_index.index_url())
         .arg("requirements.in")
         .arg("--no-deps"), @"
     exit_code: 0 (success)
@@ -14295,6 +14698,8 @@ fn compile_index_url_fallback_prefer_primary() -> Result<()> {
 /// "extra" index being the preferred index.
 #[test]
 fn compile_index_url_unsafe_highest() -> Result<()> {
+    let default_index = PackseServer::new("indexes/default.toml");
+    let extra_index = PackseServer::new("indexes/extra.toml");
     let context = uv_test::test_context!("3.12");
 
     let requirements_in = context.temp_dir.child("requirements.in");
@@ -14304,9 +14709,9 @@ fn compile_index_url_unsafe_highest() -> Result<()> {
         .arg("--index-strategy")
         .arg("unsafe-best-match")
         .arg("--index-url")
-        .arg("https://pypi.org/simple")
+        .arg(default_index.index_url())
         .arg("--extra-index-url")
-        .arg("https://test.pypi.org/simple")
+        .arg(extra_index.index_url())
         .arg("requirements.in")
         .arg("--no-deps"), @"
     exit_code: 0 (success)
@@ -14337,6 +14742,8 @@ fn compile_index_url_unsafe_highest() -> Result<()> {
 /// `--resolution lowest`.
 #[test]
 fn compile_index_url_unsafe_lowest() -> Result<()> {
+    let default_index = PackseServer::new("indexes/default.toml");
+    let extra_index = PackseServer::new("indexes/extra.toml");
     let context = uv_test::test_context!("3.12");
 
     let requirements_in = context.temp_dir.child("requirements.in");
@@ -14348,9 +14755,9 @@ fn compile_index_url_unsafe_lowest() -> Result<()> {
         .arg("--index-strategy")
         .arg("unsafe-best-match")
         .arg("--index-url")
-        .arg("https://pypi.org/simple")
+        .arg(default_index.index_url())
         .arg("--extra-index-url")
-        .arg("https://test.pypi.org/simple")
+        .arg(extra_index.index_url())
         .arg("requirements.in")
         .arg("--no-deps"), @"
     exit_code: 0 (success)
@@ -14526,6 +14933,8 @@ fn emit_index_annotation_line() -> Result<()> {
 /// `--emit-index-annotation` where packages are pulled from two distinct indexes.
 #[test]
 fn emit_index_annotation_multiple_indexes() -> Result<()> {
+    let default_index = PackseServer::new("indexes/default.toml");
+    let extra_index = PackseServer::new("indexes/extra.toml");
     let context = uv_test::test_context!("3.12");
 
     let requirements_in = context.temp_dir.child("requirements.in");
@@ -14534,10 +14943,20 @@ fn emit_index_annotation_multiple_indexes() -> Result<()> {
         requests
     "})?;
 
-    uv_snapshot!(context.filters(), context.pip_compile()
+    let default_url = regex::escape(&default_index.index_url());
+    let extra_url = regex::escape(&extra_index.index_url());
+    let mut filters = vec![
+        (default_url.as_str(), "[DEFAULT_INDEX]"),
+        (extra_url.as_str(), "[EXTRA_INDEX]"),
+    ];
+    filters.extend(context.filters());
+
+    uv_snapshot!(filters, context.pip_compile()
         .arg("requirements.in")
+        .arg("--index-url")
+        .arg(default_index.index_url())
         .arg("--extra-index-url")
-        .arg("https://test.pypi.org/simple")
+        .arg(extra_index.index_url())
         .arg("--emit-index-annotation"), @"
     exit_code: 0 (success)
     ----- stdout -----
@@ -14545,16 +14964,16 @@ fn emit_index_annotation_multiple_indexes() -> Result<()> {
     #    uv pip compile --cache-dir [CACHE_DIR] requirements.in --emit-index-annotation
     certifi==2016.8.8
         # via httpcore
-        # from https://test.pypi.org/simple
+        # from [EXTRA_INDEX]
     h11==0.14.0
         # via httpcore
-        # from https://pypi.org/simple
+        # from [DEFAULT_INDEX]
     httpcore==1.0.4
         # via -r requirements.in
-        # from https://pypi.org/simple
+        # from [DEFAULT_INDEX]
     requests==2.5.4.1
         # via -r requirements.in
-        # from https://test.pypi.org/simple
+        # from [EXTRA_INDEX]
 
     ----- stderr -----
     Resolved 4 packages in [TIME]
@@ -14898,7 +15317,7 @@ fn git_source_missing_tag() -> Result<()> {
     ----- stderr -----
     error: Failed to download and build `uv-public-pypackage @ git+https://github.com/astral-test/uv-public-pypackage@missing`
       cause: Git operation failed
-      cause: failed to clone into: [CACHE_DIR]/git-v1/db/8dab139913c4b566
+      cause: failed to clone into: [CACHE_DIR]/git-[VERSION]/db/8dab139913c4b566
       cause: failed to fetch tag `missing`
       cause: process didn't exit successfully: `git fetch --force --update-head-ok 'https://github.com/astral-test/uv-public-pypackage' '+refs/tags/missing:refs/remotes/origin/tags/missing'` (exit status: 128)
              --- stderr
@@ -15297,6 +15716,57 @@ fn no_binary_only_binary() -> Result<()> {
     Resolved 1 package in [TIME]
     "
     );
+
+    Ok(())
+}
+
+/// Avoid enumerating missing versions when all matching dependency versions lack usable wheels.
+#[test]
+fn only_binary_unavailable_dependency_versions() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let requirements_in = context.temp_dir.child("requirements.in");
+    requirements_in.write_str("recommenders>0.7")?;
+
+    uv_snapshot!(context.filters(), context.pip_compile()
+        .stdin(fs::File::open(requirements_in)?)
+        .arg("--python-version")
+        .arg("3.12")
+        .arg("--python-platform")
+        .arg("x86_64-manylinux_2_17")
+        .arg("--only-binary")
+        .arg(":all:")
+        .arg("-")
+        .arg("--exclude-newer")
+        .arg("2024-06-27")
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because recommenders==1.0.0 has invalid metadata and only the following versions of recommenders are available:
+                 recommenders<=1.0.0
+                 recommenders>=1.1.0
+             we can conclude that recommenders>=1.0.0,<1.1.0 cannot be used. (1)
+
+             Because cornac>=1.1.2,<=1.18.0 has no usable wheels and recommenders>=1.1.0,<=1.1.1 depends on cornac>=1.1.2,<2, we can conclude that recommenders>=1.1.0,<=1.1.1 cannot be used.
+             And because we know from (1) that recommenders>=1.0.0,<1.1.0 cannot be used, we can conclude that recommenders>=1.0.0,<=1.1.1 cannot be used.
+             And because only the following versions of recommenders are available:
+                 recommenders<=1.1.1
+                 recommenders>=1.2.0
+             we can conclude that recommenders>=1.0.0,<1.2.0 cannot be used. (2)
+
+             Because cornac>=1.15.2,<=1.18.0 has no usable wheels and recommenders>=1.2.0 depends on cornac>=1.15.2,<2, we can conclude that recommenders>=1.2.0 cannot be used.
+             And because we know from (2) that recommenders>=1.0.0,<1.2.0 cannot be used, we can conclude that recommenders>=1.0.0 cannot be used.
+             And because only the following versions of recommenders are available:
+                 recommenders<=0.7
+                 recommenders>=1.0.0
+             and you require recommenders>0.7, we can conclude that your requirements are unsatisfiable.
+
+    hint: Metadata for `recommenders` (v1.0.0) could not be parsed:
+      after parsing `2.3.3`, found `<3`, which is not part of a valid version
+      pydocumentdb (>=2.3.3<3)
+                    ^^^^^^^^^
+    hint: Wheels are required for `cornac` because building from source is disabled for all packages (i.e., with `--no-build`)
+    ");
 
     Ok(())
 }
@@ -16081,18 +16551,10 @@ fn universal_required_environment() -> Result<()> {
 #[test]
 fn universal_required_environment_find_links_no_build() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "required-environment-find-links-no-build"
-
-        [root]
-
-        [expected]
-        satisfiable = false
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.a.versions."1.0.0"]
         wheel_tags = ["py3-none-manylinux_2_17_x86_64"]
     "#})?;
-    let server = PackseServer::from_scenario(&scenario);
     context
         .temp_dir
         .child("links.html")
@@ -16602,7 +17064,6 @@ fn unsupported_requires_python_dynamic_metadata() -> Result<()> {
       cause: Because source-distribution==0.0.3 requires Python >=3.10 and you require source-distribution{python_full_version >= '3.10'}==0.0.3, we can conclude that your requirements are unsatisfiable.
 
     hint: While the active Python version is 3.8, the resolution failed for other Python versions supported by your project. Consider limiting your project's supported Python versions using `requires-python`.
-
     hint: The source distribution for `source-distribution` (v0.0.3) does not include static metadata. Generating metadata for this package requires Python >=3.10, but Python 3.8.[X] is installed.
     ");
 
@@ -16647,17 +17108,21 @@ fn negation_not_imply_prerelease() -> Result<()> {
 /// See: <https://github.com/astral-sh/uv/issues/8922>
 #[test]
 fn same_version_multi_index_incompatibility() -> Result<()> {
+    let default_index = PackseServer::new("indexes/default.toml");
+    let extra_index = PackseServer::new("indexes/extra.toml");
     let context = uv_test::test_context!("3.10");
     let requirements_in = context.temp_dir.child("requirements.in");
     requirements_in.write_str("cffi==1.15.1")?;
 
-    // `cffi` is present on Test PyPI, but only as a single wheel: `cffi-1.15.1-cp311-cp311-win_arm64.whl`.
-    // If we don't check PyPI for the same version, we'll fail.
+    // The extra index only has a Windows ARM64 wheel. The default index has a compatible wheel
+    // for the same version.
     uv_snapshot!(context
         .pip_compile()
         .arg("requirements.in")
+        .arg("--index-url")
+        .arg(default_index.index_url())
         .arg("--extra-index-url")
-        .arg("https://test.pypi.org/simple")
+        .arg(extra_index.index_url())
         .arg("--index-strategy")
         .arg("unsafe-best-match")
         .arg("--python-platform")
@@ -16719,14 +17184,14 @@ fn compile_derivation_chain() -> Result<()> {
              [stderr]
              Traceback (most recent call last):
                File "<string>", line 14, in <module>
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
                  return self._get_build_requires(config_settings, requirements=['wheel'])
                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
                  self.run_setup()
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 487, in run_setup
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 487, in run_setup
                  super().run_setup(setup_script=setup_script)
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
                  exec(code, locals())
                File "<string>", line 5, in <module>
                File "[CACHE_DIR]/[TMP]/src/ez_setup/__init__.py", line 170
@@ -16735,7 +17200,6 @@ fn compile_derivation_chain() -> Result<()> {
              SyntaxError: Missing parentheses in call to 'print'. Did you mean print(...)?
 
     hint: `wsgiref` (v0.1.2) was included because `child` (v0.1.0) depends on `wsgiref`
-
     hint: Build failures usually indicate a problem with the package or the build environment
     "#
     );
@@ -16765,7 +17229,6 @@ fn invalid_platform() -> Result<()> {
              And because open3d>=0.16.0 has no wheels with a matching platform tag (e.g., `manylinux_2_17_x86_64`) and you require open3d, we can conclude that your requirements are unsatisfiable.
 
     hint: You require CPython 3.10 (`cp310`), but we only found wheels for `open3d` (v0.15.2) with the following Python ABI tags: `cp36m`, `cp37m`, `cp38`, `cp39`
-
     hint: Wheels are available for `open3d` (v0.18.0) on the following platforms: `manylinux_2_27_aarch64`, `manylinux_2_27_x86_64`, `macosx_11_0_x86_64`, `macosx_13_0_arm64`, `win_amd64`
     ");
 
@@ -18750,21 +19213,13 @@ fn pep_751_compile_url_sdist() -> Result<()> {
 fn pep_751_compile_missing_hashes() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "pylock-compile-missing-hashes"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let server = PackseServer::from_inline_toml_without_hashes(indoc! {r#"
         [packages.jinja2.versions."3.1.2"]
         requires = ["markupsafe>=2.0"]
         sdist = false
 
         [packages.markupsafe.versions."2.1.5"]
     "#})?;
-    let server = PackseServer::from_scenario_without_hashes(&scenario);
 
     let requirements_in = context.temp_dir.child("requirements.in");
     requirements_in.write_str("jinja2<=3.1.2")?;
@@ -19757,19 +20212,10 @@ fn compile_broken_active_venv() -> Result<()> {
 #[test]
 fn pubgrub_incompatible_self_dependency() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "incompatible-self-dependency"
-
-        [root]
-        requires = ["a"]
-
-        [expected]
-        satisfiable = false
-
+    let server = PackseServer::from_inline_toml(indoc! {r#"
         [packages.a.versions."1.0.0"]
         requires = ["a>=2.0.0"]
     "#})?;
-    let server = PackseServer::from_scenario(&scenario);
     context.temp_dir.child("requirements.in").write_str("a")?;
 
     uv_snapshot!(context.filters(), context.pip_compile()

@@ -17,6 +17,7 @@ use std::io::Read;
 use encoding_rs_io::DecodeReaderBytes;
 #[cfg(target_os = "linux")]
 use rustix::fs::{AtFlags, CWD as RUSTIX_CWD, StatxFlags, statx};
+pub use tempfile::TempPath;
 #[cfg(feature = "tokio")]
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, warn};
@@ -26,9 +27,9 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
 
 pub use crate::locked_file::*;
-#[cfg(feature = "tokio")]
-use crate::named_temp_file::tempfile_in_with_permissions;
-pub use crate::named_temp_file::{NamedTempFile, PersistError, tempfile_in};
+pub use crate::named_temp_file::{
+    NamedTempFile, PersistError, tempfile_in, tempfile_in_with_permissions,
+};
 pub use crate::path::*;
 pub use crate::read::ValidatedReader;
 pub use crate::space::{PhysicalSpaceError, physical_space, supports_fine_grained_accounting};
@@ -508,8 +509,18 @@ pub async fn write_atomic_preserve(
     path: impl AsRef<Path>,
     data: impl AsRef<[u8]>,
 ) -> std::io::Result<()> {
-    let mut path = path.as_ref().to_path_buf();
-    let permissions = loop {
+    write_atomic_with_permissions(path.as_ref(), data.as_ref(), None).await
+}
+
+/// Like [`write_atomic_preserve`], with optional permissions that override the target's mode.
+#[cfg(feature = "tokio")]
+pub async fn write_atomic_with_permissions(
+    path: &Path,
+    data: &[u8],
+    permissions: Option<std::fs::Permissions>,
+) -> io::Result<()> {
+    let mut path = path.to_path_buf();
+    let existing_permissions = loop {
         match fs_err::tokio::symlink_metadata(&path).await {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 path = match fs_err::tokio::canonicalize(&path).await {
@@ -540,18 +551,30 @@ pub async fn write_atomic_preserve(
         }
     };
     let parent = path.parent().expect("Write path must have a parent");
+    let permissions = permissions.or(existing_permissions);
     let temp_file = tempfile_in_with_permissions(parent, permissions.clone())?;
     // Write through the open handle: the umask may prevent reopening the temporary file.
     let mut file = fs_err::tokio::File::from_std(fs_err::File::from_parts(
         temp_file.as_file().try_clone()?,
         temp_file.as_ref(),
     ));
-    file.write_all(data.as_ref()).await?;
+    file.write_all(data).await?;
     file.flush().await?;
     if let Some(permissions) = permissions {
         temp_file.as_file().set_permissions(permissions)?;
     }
     persist_with_retry(temp_file, path).await
+}
+
+/// Write `data` to `path` without writing through existing links.
+///
+/// Only replacement is atomic. New files are written directly, so readers can see partial contents.
+pub fn write_new_or_replace(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> io::Result<()> {
+    match fs_err::File::create_new(path.as_ref()) {
+        Ok(mut file) => file.write_all(data.as_ref()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => write_atomic_sync(path, data),
+        Err(err) => Err(err),
+    }
 }
 
 /// Write `data` to `path` atomically using a temporary file and atomic rename.
@@ -567,9 +590,61 @@ pub fn write_atomic_sync(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> std:
 
 /// Copy `from` to `to` atomically using a temporary file and atomic rename.
 pub fn copy_atomic_sync(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io::Result<()> {
-    let temp_file = tempfile_in(to.as_ref().parent().expect("Write path must have a parent"))?;
-    fs_err::copy(from.as_ref(), &temp_file)?;
-    persist_with_retry_sync(temp_file, to.as_ref())
+    let from = from.as_ref();
+    let to = to.as_ref();
+    let parent = to.parent().expect("Write path must have a parent");
+
+    // On Linux, Android and FreeBSD, `fs::copy` delegates to `io::copy` after opening the destination.
+    // Pass the open files directly so Linux and Android can still use `copy_file_range`.
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    let temp_file = copy_to_tempfile(from, parent).map_err(|source| {
+        #[derive(Debug, thiserror::Error)]
+        #[error("failed to copy file from {} to {}", from.display(), to.display())]
+        struct CopyError {
+            from: PathBuf,
+            to: PathBuf,
+            source: io::Error,
+        }
+
+        io::Error::new(
+            source.kind(),
+            CopyError {
+                from: from.to_owned(),
+                to: to.to_owned(),
+                source,
+            },
+        )
+    })?;
+
+    // Keep `fs::copy` for native operations like `fcopyfile` on macOS and `CopyFileEx` on Windows.
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
+    let temp_file = {
+        let temp_file = tempfile_in(parent)?;
+        fs_err::copy(from, &temp_file)?;
+        temp_file
+    };
+
+    persist_with_retry_sync(temp_file, to)
+}
+
+/// Copy a regular file into a new temporary file in `parent` with the source permissions.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+fn copy_to_tempfile(from: &Path, parent: &Path) -> io::Result<NamedTempFile> {
+    let source = fs_err::File::open(from)?;
+    let metadata = source.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "source is not a regular file",
+        ));
+    }
+
+    let temp_file = tempfile_in_with_permissions(parent, Some(metadata.permissions()))?;
+    let mut target = temp_file.as_file();
+    // Match fs::copy even when the umask restricts the initial permissions.
+    target.set_permissions(metadata.permissions())?;
+    io::copy(&mut source.file(), &mut target)?;
+    Ok(temp_file)
 }
 
 #[cfg(windows)]
@@ -586,7 +661,19 @@ fn backoff_file_move() -> backon::ExponentialBackoff {
         .build()
 }
 
-/// Rename a file, retrying (on Windows) if it fails due to transient operating system errors.
+/// Returns whether the current process is running under WSL1.
+///
+/// WSL1 reports a kernel release like `4.4.0-20348-Microsoft`, while WSL2 reports
+/// a release like `6.18.58.1-microsoft-standard-WSL2`.
+#[cfg(all(target_os = "linux", feature = "tokio"))]
+fn is_wsl1() -> bool {
+    rustix::system::uname()
+        .release()
+        .to_bytes()
+        .ends_with(b"-Microsoft")
+}
+
+/// Rename a file or directory, retrying transient errors on Windows and WSL1.
 #[cfg(feature = "tokio")]
 pub async fn rename_with_retry(
     from: impl AsRef<Path>,
@@ -603,7 +690,7 @@ pub async fn rename_with_retry(
         let from = from.as_ref();
         let to = to.as_ref();
 
-        let rename = async || fs_err::rename(from, to);
+        let rename = || fs_err::tokio::rename(from, to);
 
         rename
             .retry(backoff_file_move())
@@ -619,7 +706,25 @@ pub async fn rename_with_retry(
             })
             .await
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let result = fs_err::tokio::rename(&from, &to).await;
+
+        // When we hardlink a file out of a directory, WSL1 can keep a handle open on
+        // that file. Windows then refuses to rename the directory. We suspect the first
+        // failed rename releases the cached handle, since one immediate retry succeeds
+        // even when waiting before the first attempt doesn't help.
+        //
+        // See <https://github.com/microsoft/WSL/issues/1420#issuecomment-264733385>.
+        if let Err(err) = &result
+            && err.kind() == io::ErrorKind::PermissionDenied
+            && is_wsl1()
+        {
+            return fs_err::tokio::rename(&from, &to).await;
+        }
+        result
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         fs_err::tokio::rename(from, to).await
     }
@@ -697,91 +802,40 @@ async fn persist_with_retry(
 ) -> Result<(), std::io::Error> {
     #[cfg(windows)]
     {
-        use backon::Retryable;
         // On Windows, antivirus software can lock files temporarily, making them inaccessible.
         // This is most common for DLLs, and the common suggestion is to retry the operation with
         // some backoff.
         //
         // See: <https://github.com/astral-sh/uv/issues/1491> & <https://github.com/astral-sh/uv/issues/9531>
         let to = to.as_ref();
+        let mut file = from;
+        let mut backoff = backoff_file_move();
 
-        // Ok there's a lot of complex ownership stuff going on here.
-        //
-        // the `NamedTempFile` `persist` method consumes `self`, and returns it back inside
-        // the Error in case of `PersistError`:
-        // https://docs.rs/tempfile/latest/tempfile/struct.NamedTempFile.html#method.persist
-        // So every time we fail, we need to reset the `NamedTempFile` to try again.
-        //
-        // Every time we (re)try we call this outer closure (`let persist = ...`), so it needs to
-        // be at least a `FnMut` (as opposed to `Fnonce`). However the closure needs to return a
-        // totally owned `Future` (so effectively it returns a `FnOnce`).
-        //
-        // But if the `Future` is totally owned it *necessarily* can't write back the `NamedTempFile`
-        // to somewhere the outer `FnMut` can see using references. So we need to use `Arc`s
-        // with interior mutability (`Mutex`) to have the closure and all the Futures it creates share
-        // a single memory location that the `NamedTempFile` can be shuttled in and out of.
-        //
-        // In spite of the Mutex all of this code will run logically serially, so there shouldn't be a
-        // chance for a race where we try to get the `NamedTempFile` but it's actually None. The code
-        // is just written pedantically/robustly.
-        let from = std::sync::Arc::new(std::sync::Mutex::new(Some(from)));
-        let persist = || {
-            // Turn our by-ref-captured Arc into an owned Arc that the Future can capture by-value
-            let from2 = from.clone();
+        // `persist` takes ownership of the file and returns it on failure so we can retry.
+        loop {
+            let path = to.to_owned();
+            let persist = tokio::task::spawn_blocking(move || file.persist(path).map(drop));
+            let Err(err) = persist.await? else {
+                return Ok(());
+            };
 
-            async move {
-                let maybe_file: Option<NamedTempFile> = from2
-                    .lock()
-                    .map_err(|_| PersistRetryError::LostState)?
-                    .take();
-                if let Some(file) = maybe_file {
-                    file.persist(to).map_err(|err| {
-                        let error_message: String = err.to_string();
-                        // Set back the `NamedTempFile` returned back by the Error
-                        if let Ok(mut guard) = from2.lock() {
-                            *guard = Some(err.file);
-                            PersistRetryError::Persist(error_message)
-                        } else {
-                            PersistRetryError::LostState
-                        }
-                    })
-                } else {
-                    Err(PersistRetryError::LostState)
-                }
-            }
-        };
-
-        let persisted = persist
-            .retry(backoff_file_move())
-            .sleep(tokio::time::sleep)
-            .when(|err| matches!(err, PersistRetryError::Persist(_)))
-            .notify(|err, _dur| {
-                if let PersistRetryError::Persist(error_message) = err {
-                    warn!(
-                        "Retrying to persist temporary file to `{}`: {}",
-                        to.display(),
-                        error_message,
-                    );
-                }
-            })
-            .await;
-
-        match persisted {
-            Ok(_) => Ok(()),
-            Err(PersistRetryError::Persist(error_message)) => Err(std::io::Error::other(format!(
-                "Failed to persist temporary file to `{}`: {}",
+            let Some(delay) = backoff.next() else {
+                return Err(io::Error::other(format!(
+                    "Failed to persist temporary file to `{}`: {err}",
+                    to.display(),
+                )));
+            };
+            warn!(
+                "Retrying to persist temporary file to `{}`: {err}",
                 to.display(),
-                error_message,
-            ))),
-            Err(PersistRetryError::LostState) => Err(std::io::Error::other(format!(
-                "Failed to retrieve temporary file while trying to persist to `{}`",
-                to.display()
-            ))),
+            );
+            file = err.file;
+            tokio::time::sleep(delay).await;
         }
     }
     #[cfg(not(windows))]
     {
-        async { fs_err::rename(from, to) }.await
+        fs_err::tokio::rename(from, to).await
     }
 }
 
@@ -793,6 +847,14 @@ pub fn persist_with_retry_sync(
     from: NamedTempFile,
     to: impl AsRef<Path>,
 ) -> Result<(), std::io::Error> {
+    persist_path_with_retry_sync(from.into_temp_path(), to)
+}
+
+/// Persist a closed temporary file, retrying transient errors on Windows.
+pub fn persist_path_with_retry_sync(
+    from: TempPath,
+    to: impl AsRef<Path>,
+) -> Result<(), std::io::Error> {
     #[cfg(windows)]
     {
         use backon::BlockingRetryable;
@@ -801,20 +863,15 @@ pub fn persist_with_retry_sync(
         // some backoff.
         //
         // See: <https://github.com/astral-sh/uv/issues/1491> & <https://github.com/astral-sh/uv/issues/9531>
-        let to = to.as_ref();
+        let to = verbatim_path(to.as_ref());
 
-        // the `NamedTempFile` `persist` method consumes `self`, and returns it back inside the Error in case of `PersistError`
-        // https://docs.rs/tempfile/latest/tempfile/struct.NamedTempFile.html#method.persist
-        // So we will update the `from` optional value in safe and borrow-checker friendly way every retry
-        // Allows us to use the NamedTempFile inside a FnMut closure used for backoff::retry
+        // `persist` consumes the path and returns it on failure so we can retry.
         let mut from = Some(from);
         let persist = || {
-            // Needed because we cannot move out of `from`, a captured variable in an `FnMut` closure, and then pass it to the async move block
-            if let Some(file) = from.take() {
-                file.persist(to).map_err(|err| {
+            if let Some(path) = from.take() {
+                path.persist(&to).map_err(|err| {
                     let error_message = err.to_string();
-                    // Set back the NamedTempFile returned back by the Error
-                    from = Some(err.file);
+                    from = Some(err.path);
                     PersistRetryError::Persist(error_message)
                 })
             } else {
@@ -838,7 +895,7 @@ pub fn persist_with_retry_sync(
             .call();
 
         match persisted {
-            Ok(_) => Ok(()),
+            Ok(()) => Ok(()),
             Err(PersistRetryError::Persist(error_message)) => Err(std::io::Error::other(format!(
                 "Failed to persist temporary file to `{}`: {}",
                 to.display(),
@@ -958,6 +1015,38 @@ pub fn is_virtualenv_base(path: impl AsRef<Path>) -> bool {
     path.as_ref().join("pyvenv.cfg").is_file()
 }
 
+/// Read a `.venv` redirect file (PEP 832), resolving relative paths from its physical parent.
+pub fn read_venv_redirect(path: &Path) -> io::Result<PathBuf> {
+    // Canonicalize now, without checking, to ensure that if we succeed then we avoid a TOCTOU
+    // when reading. Canonicalisation can fail if the result is too long, so we only require it
+    // to succeed when we need it to resolve a relative path.
+    let physical_path = fs_err::canonicalize(path);
+    let contents = fs_err::read_to_string(physical_path.as_deref().unwrap_or(path))?;
+    let line = contents
+        .strip_suffix("\r\n")
+        .or_else(|| contents.strip_suffix('\n'))
+        .unwrap_or(&contents);
+
+    if line.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Virtual environment redirect file at `{}` is empty",
+                path.user_display()
+            ),
+        ));
+    }
+
+    let target = Path::new(line);
+    if target.is_absolute() {
+        return Ok(target.to_path_buf());
+    }
+
+    let mut physical_path = physical_path?;
+    physical_path.pop();
+    Ok(physical_path.simplified().join(target))
+}
+
 /// Whether the error is due to a lock being held.
 #[cfg(feature = "tokio")]
 fn is_known_already_locked_error(err: &std::fs::TryLockError) -> bool {
@@ -965,10 +1054,7 @@ fn is_known_already_locked_error(err: &std::fs::TryLockError) -> bool {
         std::fs::TryLockError::WouldBlock => true,
         std::fs::TryLockError::Error(err) => {
             // On Windows, we've seen: Os { code: 33, kind: Uncategorized, message: "The process cannot access the file because another process has locked a portion of the file." }
-            if cfg!(windows) && err.raw_os_error() == Some(33) {
-                return true;
-            }
-            false
+            cfg!(windows) && err.raw_os_error() == Some(33)
         }
     }
 }
@@ -1104,6 +1190,8 @@ mod tests {
     #[cfg(all(unix, feature = "tokio"))]
     use std::os::unix::net::UnixListener;
 
+    use test_case::test_case;
+
     use super::*;
 
     #[cfg(all(unix, feature = "tokio"))]
@@ -1118,6 +1206,43 @@ mod tests {
             .expect_err("A socket cannot be atomically replaced");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(fs_err::metadata(&path)?.file_type().is_socket());
+        Ok(())
+    }
+
+    #[test_case("other environment"; "no_line_ending")]
+    #[test_case("other environment\n"; "lf")]
+    #[test_case("other environment\r\n"; "crlf")]
+    fn read_venv_redirect_file(contents: &str) -> io::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let directory = tempdir.path().simple_canonicalize()?;
+        let path = directory.join(".venv");
+        fs_err::write(&path, contents)?;
+        assert_eq!(
+            read_venv_redirect(&path)?,
+            directory.join("other environment")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_venv_redirect_absolute_path() -> io::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let path = tempdir.path().join(".venv");
+        let target = tempdir.path().join("environments/default");
+        fs_err::write(&path, format!("{}\n", target.display()))?;
+        assert_eq!(read_venv_redirect(&path)?, target);
+        Ok(())
+    }
+
+    #[test_case(""; "empty")]
+    #[test_case("\n"; "lf")]
+    #[test_case("\r\n"; "crlf")]
+    fn read_venv_redirect_rejects_empty_path(contents: &str) -> io::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let path = tempdir.path().join(".venv");
+        fs_err::write(&path, contents)?;
+        let error = read_venv_redirect(&path).expect_err("A redirect must contain a path");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         Ok(())
     }
 

@@ -1,20 +1,22 @@
 use std::sync::Arc;
 
 use tokio::sync::mpsc::Sender;
+use tokio::sync::oneshot;
 
 use uv_distribution_types::{
-    Dist, DistributionId, Identifier, IndexMetadata, IndexUrl, Name, ResolutionRecorder,
+    BuiltDist, Dist, DistributionId, Identifier, IndexMetadata, IndexUrl, Name, ResolutionRecorder,
 };
 use uv_normalize::PackageName;
 use uv_once_map::Registration;
 use uv_pep440::Version;
 
+use crate::preferences::PackagePreferences;
 use crate::prioritized_distribution::RegistryVariantsJson;
 use crate::pubgrub::Range;
 use crate::resolved::ResolvedDistRef;
 use crate::resolver::index::{FxRegisteredEntry, ParsedVariantsJsonResponse};
 use crate::resolver::{InMemoryIndex, MetadataResponse, Request, VersionsResponse};
-use crate::{PythonRequirement, ResolveError};
+use crate::{PythonRequirement, ResolveError, ResolverEnvironment};
 
 /// A blocking solver-side handle for requesting metadata from the asynchronous fetcher.
 #[derive(Clone)]
@@ -111,6 +113,12 @@ impl MetadataRequests {
             sender,
             recorder,
         }
+    }
+
+    /// Tell the fetcher that subsequent requests belong to a new resolver fork.
+    pub(crate) fn fork(&self) -> Result<(), ResolveError> {
+        self.sender.blocking_send(Request::Fork)?;
+        Ok(())
     }
 
     /// Schedule a package version request without retaining a handle.
@@ -228,17 +236,35 @@ impl MetadataRequests {
         Ok(RegisteredVariantsJson(entry))
     }
 
+    /// Read embedded variant metadata for a wheel being considered by the solver.
+    pub(crate) fn read_wheel_variant(
+        &self,
+        wheel: BuiltDist,
+    ) -> Result<Option<ParsedVariantsJsonResponse>, ResolveError> {
+        let (send, recv) = oneshot::channel();
+        self.sender.blocking_send(Request::WheelVariant {
+            wheel,
+            response: send,
+        })?;
+        recv.blocking_recv()
+            .map_err(|_| ResolveError::ChannelClosed)
+    }
+
     /// Schedule speculative candidate selection using an already-requested package version map.
     pub(crate) fn prefetch(
         &self,
         name: &PackageName,
         range: &Range<Version>,
         python_requirement: &PythonRequirement,
+        preferences: Option<PackagePreferences>,
+        env: &ResolverEnvironment,
     ) -> Result<(), ResolveError> {
         self.sender.blocking_send(Request::Prefetch(
             name.clone(),
             range.clone(),
             python_requirement.clone(),
+            preferences,
+            env.clone(),
         ))?;
         Ok(())
     }

@@ -14,6 +14,7 @@ on:
         default: false
 
 env:
+  UV_LOCKED: 1
   ACTIONS_CACHE_MODE: none
   DEPOT_PROJECT_PROD_UV: 7hd4vdzmw5 # prod/uv
   DEPOT_PROJECT_DEV_UV: v094vdzkdt # dev/uv
@@ -79,24 +80,21 @@ jobs:
 
       - uses: depot/setup-action@91bc8495a33ebfc504ffc89e5674379ccf23c29c # v1.7.2
 
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        with:
-          # Install a version that supports `imagetools create --metadata-file`
-          # (https://github.com/docker/buildx/issues/2407).
-          version: v0.37.1
-          cache-binary: false
-
-      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
         if: ${{ !inputs.push-dev }}
         with:
           username: astral
           password: ${{ secrets.DOCKERHUB_TOKEN_RW }}
 
-      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: $/.github/actions/setup-uv-toolchain
+        with:
+          group: jaq
 
       - name: Copy saved image and publish tags
         id: publish
@@ -105,8 +103,8 @@ jobs:
           IMAGES: "${{ env.UV_GHCR_IMAGE }} ${{ env.UV_DOCKERHUB_IMAGE }}"
         run: |
           set -euo pipefail
-          build_id=$(jq -er '.build_id | select(test("^[a-zA-Z0-9]+$"))' <<< "$IMAGE_JSON")
-          digest=$(jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))' <<< "$IMAGE_JSON")
+          build_id=$(jaq -er '.build_id | select(test("^[a-zA-Z0-9]+$"))' <<< "$IMAGE_JSON")
+          digest=$(jaq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))' <<< "$IMAGE_JSON")
 
           # Verify that the Depot build ID resolves to the recorded index digest.
           token="$(depot pull-token --project "$DEPOT_PROJECT_ID" "$build_id")"
@@ -124,13 +122,13 @@ jobs:
           annotations=()
           while IFS= read -r annotation; do
             annotations+=(--annotation "$annotation")
-          done < <(jq -r '.annotations[]' <<< "$IMAGE_JSON")
+          done < <(jaq -r '.annotations[]' <<< "$IMAGE_JSON")
 
           # Only accept tag references for the destination repositories selected
           # by this workflow.
           for image in $IMAGES; do
             readarray -t image_tags < <(
-              jq -r --arg prefix "$image:" '.tags[] | select(startswith($prefix))' <<< "$IMAGE_JSON"
+              jaq -r --arg prefix "$image:" '.tags[] | select(startswith($prefix))' <<< "$IMAGE_JSON"
             )
             if [ "${#image_tags[@]}" -eq 0 ]; then
               echo "Missing tags for $image" >&2
@@ -163,7 +161,7 @@ jobs:
             # Adding index annotations changes the digest. Read the new digest
             # from `imagetools` so the attestation cannot race a mutable tag.
             if [ "$image" == "$UV_GHCR_IMAGE" ]; then
-              final_digest=$(jq -er '."containerimage.descriptor".digest' "$RUNNER_TEMP/docker-publish-metadata.json")
+              final_digest=$(jaq -er '."containerimage.descriptor".digest' "$RUNNER_TEMP/docker-publish-metadata.json")
               echo "digest=$final_digest" >> "$GITHUB_OUTPUT"
             fi
           done

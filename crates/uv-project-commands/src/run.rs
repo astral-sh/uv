@@ -42,7 +42,9 @@ use uv_fs::{PythonExt, Simplified, create_symlink};
 use uv_install_operations::loggers::{DefaultInstallLogger, SummaryInstallLogger};
 use uv_installer::{InstallationStrategy, SatisfiesResult, SitePackages};
 use uv_lock::{Installable, Lock};
-use uv_lock_operations::{LockError, LockMode, LockOperation, LockTarget};
+use uv_lock_operations::{
+    LockError, LockMode, LockOperation, LockTarget, LockfileDowngrade, MissingLockfileSource,
+};
 use uv_normalize::{DefaultExtras, DefaultGroups, PackageName};
 use uv_preview::Preview;
 use uv_python_discovery::ConfigDiscovery;
@@ -60,12 +62,13 @@ use uv_requirements::{
     RequirementsSource, RequirementsSpecification, script_extra_build_requires,
     script_specification,
 };
+use uv_resolve_operations::Error as ResolveError;
 use uv_resolve_operations::loggers::{DefaultResolveLogger, SummaryResolveLogger};
 use uv_resolver::{DependencyMode, Preference};
 use uv_scripts::{Pep723Error, Pep723Item, Pep723Metadata, Pep723Script};
 use uv_settings::{
-    FrozenSource, LockCheck, LockedSource, MalwareCheckSettings, PythonInstallMirrors,
-    ResolverInstallerSettings, ResolverSettings,
+    FrozenSource, LockCheck, MalwareCheckSettings, PythonInstallMirrors, ResolverInstallerSettings,
+    ResolverSettings,
 };
 use uv_shell::WindowsRunnable;
 use uv_static::EnvVars;
@@ -95,6 +98,7 @@ pub async fn run(
     show_resolution: bool,
     lock_check: LockCheck,
     frozen: Option<FrozenSource>,
+    lockfile_downgrade: LockfileDowngrade,
     active: ActiveEnvironment,
     no_sync: bool,
     isolated: bool,
@@ -224,7 +228,8 @@ pub async fn run(
                 DryRun::Disabled,
                 printer,
             )
-            .await?
+            .await
+            .map_err(UvError::from)?
             .into_environment()?;
 
             let _lock = environment
@@ -262,6 +267,7 @@ pub async fn run(
                     printer,
                     preview,
                 )
+                .with_lockfile_downgrade(lockfile_downgrade)
                 .execute(target),
             )
             .await
@@ -323,40 +329,12 @@ pub async fn run(
 
             Some(environment.into_interpreter())
         } else {
-            // If no lockfile is found, error for `--locked` and `--frozen` when provided
-            // via CLI. For environment variables, warn instead to avoid
-            // breaking users who set `UV_LOCKED=1` globally.
-            if let LockCheck::Enabled(lock_check) = lock_check {
-                match lock_check {
-                    LockedSource::Cli(_) => {
-                        bail!(
-                            "Unable to find lockfile for Python script, but `{lock_check}` was provided. To create a lockfile, run `{}`.",
-                            "uv lock --script".green(),
-                        );
-                    }
-                    LockedSource::Env => {
-                        warn_user!(
-                            "No lockfile found for Python script (ignoring `{lock_check}`); run `{}` to generate a lockfile",
-                            "uv lock --script".green(),
-                        );
-                    }
-                }
-            }
-            if let Some(frozen_source) = frozen {
-                match frozen_source {
-                    FrozenSource::Cli(_) => {
-                        bail!(
-                            "Unable to find lockfile for Python script, but `{frozen_source}` was provided. To create a lockfile, run `{}`.",
-                            "uv lock --script".green(),
-                        );
-                    }
-                    FrozenSource::Env => {
-                        warn_user!(
-                            "No lockfile found for Python script (ignoring `--frozen`); run `{}` to generate a lockfile",
-                            "uv lock --script".green(),
-                        );
-                    }
-                }
+            let source = match lock_check {
+                LockCheck::Enabled(source) => Some(MissingLockfileSource::Locked(source)),
+                LockCheck::Disabled => frozen.map(MissingLockfileSource::Frozen),
+            };
+            if let Some(source) = source {
+                return Err(UvError::from(LockError::MissingScriptLockfile(source)).into());
             }
 
             // Preserve constraints for `--with` even when the script omits `dependencies`.
@@ -414,7 +392,8 @@ pub async fn run(
                 DryRun::Disabled,
                 printer,
             )
-            .await?
+            .await
+            .map_err(UvError::from)?
             .into_environment()?;
 
             let _lock = environment
@@ -637,7 +616,8 @@ pub async fn run(
                         &download_reporter,
                         &install_mirrors,
                     )
-                    .await?;
+                    .await
+                    .map_err(UvError::from)?;
 
                 // Create a virtual environment
                 temp_dir = cache.venv_dir()?;
@@ -674,7 +654,8 @@ pub async fn run(
                     LinkErrorReporting::Log,
                     printer,
                 )
-                .await?
+                .await
+                .map_err(UvError::from)?
                 .into_environment()?
             };
 
@@ -684,12 +665,13 @@ pub async fn run(
                 // If we're not syncing, we should still attempt to respect the locked preferences
                 // in any `--with` requirements.
                 if !isolated && !requirements.is_empty() {
-                    base_lock = LockTarget::from(project.workspace())
-                        .read()
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|lock| (lock, project.workspace().install_path().to_owned()));
+                    let lock = match LockTarget::from(project.workspace()).read().await {
+                        Ok(lock) => lock,
+                        Err(err @ LockError::Preview(_)) => return Err(UvError::from(err).into()),
+                        Err(_) => None,
+                    };
+                    base_lock =
+                        lock.map(|lock| (lock, project.workspace().install_path().to_owned()));
                 }
                 // `--with` may still build an overlay under `--no-sync`. Unless explicitly frozen,
                 // use the current project build constraints, not those recorded in `uv.lock`.
@@ -741,6 +723,7 @@ pub async fn run(
                         printer,
                         preview,
                     )
+                    .with_lockfile_downgrade(lockfile_downgrade)
                     .execute(project.workspace().into()),
                 )
                 .await
@@ -835,7 +818,8 @@ pub async fn run(
                     install_mirrors.mirrors(),
                     install_mirrors.python_downloads_json_url.as_deref(),
                 )
-                .await?;
+                .await
+                .map_err(UvError::from)?;
 
                 python.into_interpreter()
             };
@@ -874,8 +858,10 @@ pub async fn run(
     let spec = if requirements.is_empty() {
         None
     } else {
-        let spec =
-            RequirementsSpecification::from_simple_sources(&requirements, &client_builder).await?;
+        let spec = RequirementsSpecification::from_simple_sources(&requirements, &client_builder)
+            .await
+            .map_err(ResolveError::Requirements)
+            .map_err(UvError::from)?;
 
         Some(spec)
     };
@@ -1338,12 +1324,10 @@ fn can_skip_ephemeral(
         extra_build_variables,
     ) {
         // If the requirements are already satisfied, we're done.
-        Ok(SatisfiesResult::Fresh {
-            recursive_requirements,
-        }) => {
+        Ok(SatisfiesResult::Fresh(satisfied)) => {
             debug!(
                 "Base environment satisfies requirements: {}",
-                recursive_requirements
+                satisfied
                     .iter()
                     .map(ToString::to_string)
                     .sorted()
@@ -1568,7 +1552,7 @@ impl ParsedRunCommand {
         mut url: &SafeUrl,
         client_builder: &BaseClientBuilder<'_>,
     ) -> anyhow::Result<tempfile::NamedTempFile> {
-        let client = client_builder.build()?;
+        let client = client_builder.build().map_err(UvError::from)?;
         let mut response = client.for_host(url).get(url.clone()).send().await?;
 
         let gist_url;
@@ -1801,7 +1785,7 @@ impl RunCommand {
             | Self::Empty => None,
         };
         // The parent is `Some("")` for bare filenames.
-        parent.filter(|parent| !parent.as_os_str().is_empty())
+        parent.filter(|parent| !parent.is_empty())
     }
 }
 
@@ -1881,7 +1865,7 @@ async fn resolve_gist_url(
     // Build the API URL.
     let api_url = format!("https://api.github.com/gists/{gist_id}");
 
-    let client = client_builder.build()?;
+    let client = client_builder.build().map_err(UvError::from)?;
 
     // Build the request with appropriate headers.
     let api_url_parsed = SafeUrl::parse(&api_url)?;

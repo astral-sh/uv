@@ -17,7 +17,7 @@ use uv_build_backend::check_direct_build;
 use uv_build_frontend::SourceBuild;
 use uv_cache::{Cache, CacheBucket};
 use uv_client::{BaseClientBuilder, RegistryClientBuilder};
-use uv_command_support::{ExitStatus, Printer};
+use uv_command_support::{ExitStatus, Printer, UvError};
 use uv_configuration::{
     BuildIsolation, BuildKind, BuildOptions, BuildOutput, Concurrency, Constraints,
     DependencyGroupsWithDefaults, DependencyMode, DependencyModifiers, HashCheckingMode,
@@ -29,8 +29,9 @@ use uv_distribution_filename::{
     DistFilename, SourceDistExtension, SourceDistFilename, WheelFilename,
 };
 use uv_distribution_types::{
-    ConfigSettings, DependencyMetadata, ExtraBuildVariables, IndexLocations,
-    NameRequirementSpecification, PackageConfigSettings, Requirement, SourceDist,
+    BuildableSource, ConfigSettings, DependencyMetadata, ExtraBuildVariables, IndexLocations,
+    IsBuildBackendError, NameRequirementSpecification, PackageConfigSettings, Requirement,
+    SourceDist, SupportedVariantProperties,
 };
 use uv_errors::{Hinted, Hints};
 use uv_fs::{Simplified, normalize_path, relative_to};
@@ -133,6 +134,47 @@ impl From<PythonSelectionError> for Error {
     }
 }
 
+impl Error {
+    fn is_user_failure(&self) -> bool {
+        match self {
+            Self::BuildDispatch(error) => error.is_user_failure(),
+            Self::BuildFrontend(error) => error.is_user_failure(),
+            Self::Operations(error) => error.is_user_failure(),
+            Self::FlatIndex(error) => error.is_user_failure(),
+            Self::ClientBuild(error) => error.is_user_failure(),
+            Self::FindOrDownloadPython(error) => error.is_user_failure(),
+            Self::PythonSelection(error) => error.is_user_failure(),
+            Self::UnsatisfiedBuildRequirement(_) | Self::HashStrategy(_) => true,
+            Self::Io(_)
+            | Self::WheelFromSdistRequiresFlag
+            | Self::SdistFromSdist
+            | Self::Extract(_)
+            | Self::Join(_)
+            | Self::BuildBackend(_)
+            | Self::RequirementsCheck(_)
+            | Self::Fmt(_)
+            | Self::ListForcePep517
+            | Self::ListNonUv { .. }
+            | Self::InvalidSourceDistExt(..)
+            | Self::InvalidBuiltSourceDistFilename(_)
+            | Self::InvalidBuiltWheelFilename(_)
+            | Self::NameMismatch(..)
+            | Self::VersionMismatch(..)
+            | Self::ClearSource { .. } => false,
+        }
+    }
+}
+
+impl From<Error> for UvError {
+    fn from(error: Error) -> Self {
+        if error.is_user_failure() {
+            Self::user(error)
+        } else {
+            Self::unexpected(error.into())
+        }
+    }
+}
+
 impl Hinted for Error {
     fn hints(&self) -> Hints<'_> {
         match self {
@@ -142,27 +184,6 @@ impl Hinted for Error {
             Self::PythonSelection(err) => err.hints(),
             Self::Operations(err) => err.hints(),
             Self::Extract(uv_extract::Error::Tar(err)) => {
-                // TODO(konsti): astral-tokio-tar should use a proper error instead of
-                // encoding everything in strings
-                // NOTE(ww): We check for both messages below because they indicate
-                // different external extraction scenarios; the first is for any
-                // absolute path outside of the target directory, and the second
-                // is specifically for symlinks that point outside.
-                if err.to_string().contains("/bin/python")
-                    && std::error::Error::source(err).is_some_and(|err| {
-                        let err = err.to_string();
-                        err.ends_with("outside of the target directory")
-                            || err.ends_with("external symlinks are not allowed")
-                    })
-                {
-                    Hints::from(
-                        "The source distribution includes a virtual environment. Virtual environments must be excluded from source distributions.",
-                    )
-                } else {
-                    Hints::none()
-                }
-            }
-            Self::Extract(uv_extract::Error::TarCodec(err)) => {
                 let is_python_executable = |path: &Path| {
                     path.file_name()
                         .is_some_and(|name| name.to_string_lossy().starts_with("python"))
@@ -245,7 +266,6 @@ pub async fn build_frontend(
     workspace_cache: &WorkspaceCache,
     printer: Printer,
     preview: Preview,
-    render_error: fn(&anyhow::Error, Printer) -> std::fmt::Result,
 ) -> Result<ExitStatus> {
     // Extract the resolver settings.
     let ResolverSettings {
@@ -256,6 +276,7 @@ pub async fn build_frontend(
         prerelease: _,
         fork_strategy: _,
         dependency_metadata,
+        variants_target,
         config_setting,
         config_settings_package,
         build_isolation,
@@ -483,6 +504,7 @@ pub async fn build_frontend(
             wheel,
             list,
             dependency_metadata,
+            variants_target.as_ref(),
             *link_mode,
             config_setting,
             config_settings_package,
@@ -495,7 +517,7 @@ pub async fn build_frontend(
     }))
     .await;
 
-    let mut success = true;
+    let mut errors = Vec::new();
     for (source, result) in results {
         match result {
             Ok(messages) => {
@@ -504,19 +526,13 @@ pub async fn build_frontend(
                 }
             }
             Err(err) => {
-                let err = anyhow::Error::from(err).context(format!("Failed to build `{source}`"));
-                render_error(&err, printer)?;
-
-                success = false;
+                errors.push(UvError::from(err).context(format!("Failed to build `{source}`")));
             }
         }
     }
 
-    if success {
-        Ok(ExitStatus::Success)
-    } else {
-        Ok(ExitStatus::Error)
-    }
+    UvError::batch(errors)?;
+    Ok(ExitStatus::Success)
 }
 
 #[expect(clippy::fn_params_excessive_bools)]
@@ -556,7 +572,8 @@ async fn build_package(
     wheel: bool,
     list: bool,
     dependency_metadata: &DependencyMetadata,
-    link_mode: LinkMode,
+    variants_target: Option<&SupportedVariantProperties>,
+    link_mode: Option<LinkMode>,
     config_setting: &ConfigSettings,
     config_settings_package: &PackageConfigSettings,
     preview: Preview,
@@ -680,6 +697,7 @@ async fn build_package(
         cache,
         &build_constraints,
         &interpreter,
+        variants_target,
         index_locations,
         &flat_index,
         dependency_metadata,
@@ -830,13 +848,7 @@ async fn build_package(
             let ext = SourceDistExtension::from_path(path.as_path())
                 .map_err(|err| Error::InvalidSourceDistExt(path.user_display().to_string(), err))?;
             let temp_dir = tempfile::tempdir_in(cache.bucket(CacheBucket::SourceDistributions))?;
-            let (temp_dir, _) = uv_extract::stream::archive(
-                &mut reader,
-                ext,
-                temp_dir,
-                build_dispatch.tar_backend(),
-            )
-            .await?;
+            let (temp_dir, _) = uv_extract::stream::archive(&mut reader, ext, temp_dir).await?;
             drop(reader);
 
             // Extract the top-level directory from the archive.
@@ -949,13 +961,7 @@ async fn build_package(
                 Error::InvalidSourceDistExt(source.path().user_display().to_string(), err)
             })?;
             let temp_dir = tempfile::tempdir_in(output_dir)?;
-            let (temp_dir, _) = uv_extract::stream::archive(
-                &mut reader,
-                ext,
-                temp_dir,
-                build_dispatch.tar_backend(),
-            )
-            .await?;
+            let (temp_dir, _) = uv_extract::stream::archive(&mut reader, ext, temp_dir).await?;
             drop(reader);
 
             // If the source distribution has a normalized filename, check its identity.
@@ -1057,7 +1063,7 @@ impl BuildDependencyCheck<'_> {
             )
             .map_err(Error::RequirementsCheck)?
         {
-            SatisfiesResult::Fresh { .. } => Ok(()),
+            SatisfiesResult::Fresh(_) => Ok(()),
             SatisfiesResult::Unsatisfied(requirement) => {
                 Err(Error::UnsatisfiedBuildRequirement(Box::new(requirement)))
             }
@@ -1139,14 +1145,12 @@ async fn build_sdist(
             let source_tree = source_tree.to_path_buf();
             let output_dir_ = output_dir.to_path_buf();
             let sources_enabled = sources.is_none();
-            let tar_backend = build_dispatch.tar_backend();
             let filename = tokio::task::spawn_blocking(move || {
                 uv_build_backend::build_source_dist(
                     &source_tree,
                     &output_dir_,
                     uv_version::version(),
                     sources_enabled,
-                    tar_backend,
                 )
             })
             .await??
@@ -1179,7 +1183,7 @@ async fn build_sdist(
                     source.path(),
                     None,
                     version_id,
-                    dist,
+                    dist.map(BuildableSource::Dist).as_ref(),
                     sources,
                     BuildKind::Sdist,
                     build_output,
@@ -1292,7 +1296,7 @@ async fn build_wheel(
                     source.path(),
                     None,
                     version_id,
-                    dist,
+                    dist.map(BuildableSource::Dist).as_ref(),
                     &sources,
                     BuildKind::Wheel,
                     build_output,

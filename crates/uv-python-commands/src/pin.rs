@@ -21,8 +21,7 @@ use uv_settings::PythonInstallMirrors;
 use uv_warnings::{warn_user_once, warn_user_once_with_chain};
 use uv_workspace::{DiscoveryOptions, VirtualProject, WorkspaceCache};
 
-use uv_command_support::ExitStatus;
-use uv_command_support::Printer;
+use uv_command_support::{ExitStatus, Printer, UvError};
 use uv_python_discovery::PythonDownloadReporter;
 use uv_python_discovery::find_requires_python;
 
@@ -108,7 +107,9 @@ pub async fn pin(
                         cache,
                         install_mirrors.python_downloads_json_url.as_deref(),
                     )
-                    .await?,
+                    .await
+                    .map_err(uv_python_discovery::Error::Download)
+                    .map_err(UvError::from)?,
                 )
             } else {
                 None
@@ -168,7 +169,7 @@ pub async fn pin(
             None
         }
         // If `resolved` was requested, we must find an interpreter — fail otherwise
-        Err(err) => return Err(err.into()),
+        Err(err) => return Err(UvError::from(err).into()),
     };
 
     if let Some(virtual_project) = &virtual_project {

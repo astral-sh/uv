@@ -2,8 +2,13 @@ use std::path::{Path, PathBuf};
 use std::{env, io};
 
 use fs_err as fs;
+use uv_cache::Cache;
+use uv_fs::read_venv_redirect;
 use uv_python_interpreter::VirtualEnvError as Error;
 use uv_static::EnvVars;
+use uv_workspace::Workspace;
+
+use crate::ProjectEnvironmentCache;
 
 /// Locate an active virtual environment by inspecting environment variables.
 ///
@@ -78,10 +83,10 @@ fn is_pixi_environment(path: &Path) -> bool {
     path.join("conda-meta").join("pixi").is_file()
 }
 
-/// Locate an active conda environment by inspecting environment variables.
+/// Locate the active Conda environment using `CONDA_PREFIX`.
 ///
-/// If `base` is true, the active environment must be the base environment or `None` is returned,
-/// and vice-versa.
+/// Returns `None` if `CONDA_PREFIX` is unset or empty, or if the active environment
+/// does not match the requested [`CondaEnvironmentKind`].
 pub(crate) fn conda_environment_from_env(kind: CondaEnvironmentKind) -> Option<PathBuf> {
     let dir = env::var_os(EnvVars::CONDA_PREFIX).filter(|value| !value.is_empty())?;
     let path = PathBuf::from(dir);
@@ -93,12 +98,63 @@ pub(crate) fn conda_environment_from_env(kind: CondaEnvironmentKind) -> Option<P
     Some(path)
 }
 
+/// The workspace to check for a cached project environment during Python discovery.
+#[derive(Clone, Copy)]
+pub struct ProjectEnvironmentDiscovery<'a> {
+    pub start: &'a Path,
+    pub workspace: &'a Workspace,
+    pub cache: &'a Cache,
+}
+
+impl ProjectEnvironmentDiscovery<'_> {
+    /// Return the workspace's selected centralized environment, if any.
+    fn cached_environment(self) -> Option<PathBuf> {
+        let name = self
+            .workspace
+            .pyproject_toml()
+            .project
+            .as_ref()
+            .map(|project| project.name.as_ref());
+        ProjectEnvironmentCache::new(self.workspace.install_path(), name, self.cache)
+            .resolve_current()
+    }
+
+    /// Search for a virtual environment containing the starting directory, up to the workspace root.
+    fn containing_environment(self) -> Option<PathBuf> {
+        let workspace_root = self.workspace.install_path();
+        for dir in self.start.ancestors() {
+            if uv_fs::is_virtualenv_base(dir) {
+                return Some(dir.to_path_buf());
+            }
+            if uv_fs::is_same_file_allow_missing(dir, workspace_root) == Some(true) {
+                break;
+            }
+        }
+        None
+    }
+}
+
+/// Locate a virtual environment for the project or the current working directory.
+///
+/// A cached selection supersedes local `.venv` entries. Within the workspace, a virtual
+/// environment containing the starting directory still takes precedence.
+pub(crate) fn virtualenv_from_project_or_working_dir(
+    project: Option<ProjectEnvironmentDiscovery<'_>>,
+) -> Result<Option<PathBuf>, Error> {
+    if let Some(project) = project
+        && let Some(selected) = project.cached_environment()
+    {
+        return Ok(Some(project.containing_environment().unwrap_or(selected)));
+    }
+    virtualenv_from_working_dir()
+}
+
 /// Locate a virtual environment by searching the file system.
 ///
-/// Searches for a `.venv` directory or symlink in the current or any parent directory. If the
-/// current directory is itself a virtual environment (or a subdirectory of a virtual environment),
-/// the containing virtual environment is returned.
-pub(crate) fn virtualenv_from_working_dir() -> Result<Option<PathBuf>, Error> {
+/// Searches for a `.venv` directory, directory link, or redirect file in the current or any parent
+/// directory. If the current directory is itself a virtual environment (or a subdirectory of a
+/// virtual environment), the containing virtual environment is returned.
+fn virtualenv_from_working_dir() -> Result<Option<PathBuf>, Error> {
     let current_dir = crate::current_dir()?;
 
     for dir in current_dir.ancestors() {
@@ -107,19 +163,24 @@ pub(crate) fn virtualenv_from_working_dir() -> Result<Option<PathBuf>, Error> {
             return Ok(Some(dir.to_path_buf()));
         }
 
-        // Otherwise, search for a `.venv` directory.
+        // Otherwise, search for a `.venv` directory or redirect file.
         let dot_venv = dir.join(".venv");
         let metadata = match fs::symlink_metadata(&dot_venv) {
             Ok(metadata) => metadata,
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => return Err(err.into()),
         };
-        if metadata.is_dir() || metadata.file_type().is_symlink() {
-            if !uv_fs::is_virtualenv_base(&dot_venv) {
-                return Err(Error::MissingPyVenvCfg(dot_venv));
-            }
-            return Ok(Some(dot_venv));
+        let root = if dot_venv.is_file() {
+            read_venv_redirect(&dot_venv)?
+        } else if metadata.is_dir() || metadata.is_symlink() {
+            dot_venv
+        } else {
+            continue;
+        };
+        if !uv_fs::is_virtualenv_base(&root) {
+            return Err(Error::MissingPyVenvCfg(root));
         }
+        return Ok(Some(root));
     }
 
     Ok(None)

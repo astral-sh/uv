@@ -7,6 +7,7 @@ use uv_distribution::{LoweredExtraBuildDependencies, LoweredRequirement, Lowerin
 use uv_distribution_types::{
     ExtraBuildRequirement, ExtraBuildRequires, IndexLocations, IndexUrlError,
 };
+use uv_errors::{Hinted, Hints};
 use uv_scripts::Pep723ItemRef;
 use uv_workspace::WorkspaceCache;
 use uv_workspace::pyproject::ExtraBuildDependency;
@@ -24,6 +25,15 @@ pub enum ScriptRequirementsError {
 
     #[error(transparent)]
     Lowering(#[from] Box<LoweringError>),
+}
+
+impl Hinted for ScriptRequirementsError {
+    fn hints(&self) -> Hints<'_> {
+        match self {
+            Self::Lowering(error) => error.hints(),
+            Self::Io(_) | Self::IndexUrl(_) => Hints::none(),
+        }
+    }
 }
 
 impl From<LoweringError> for ScriptRequirementsError {

@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::env;
 use std::io::Write;
 use std::path::Path;
@@ -21,9 +20,9 @@ use uv_configuration::{KeyringProviderType, TargetTriple};
 use uv_dispatch::{BuildDispatch, SharedState};
 use uv_distribution::LoweredExtraBuildDependencies;
 use uv_distribution_types::{
-    ConfigSettings, DependencyMetadata, ExtraBuildVariables, HashCollection, Index, IndexLocations,
-    IndexUrl, MinimumLibcVersion, NameRequirementSpecification, Origin, PackageConfigSettings,
-    Requirement, RequiresPython, Verbatim,
+    ConfigSettings, DependencyMetadata, ExtraBuildVariables, HashOutput, IndexUrl,
+    MinimumLibcVersion, NameRequirementSpecification, PackageConfigSettings, Requirement,
+    RequiresPython, SupportedVariantProperties, Verbatim,
 };
 use uv_fs::{CWD, Simplified};
 use uv_git::ResolvedRepositoryReference;
@@ -37,7 +36,7 @@ use uv_python_discovery::PythonInstallation;
 use uv_python_interpreter::PythonEnvironment;
 use uv_python_types::{
     EnvironmentPreference, PythonArchitecture, PythonDownloads, PythonPreference, PythonRequest,
-    PythonVersion, VersionRequest,
+    PythonVersion, SystemPythonRequest, VersionRequest,
 };
 use uv_requirements::{
     GroupsSpecification, RequirementsSource, RequirementsSpecification, is_pylock_toml,
@@ -47,7 +46,7 @@ use uv_resolver::{
     InMemoryIndex, OptionsBuilder, Prerelease, PythonRequirement, ResolutionMode,
     ResolverEnvironment,
 };
-use uv_settings::PythonInstallMirrors;
+use uv_settings::{PipIndexOptions, PythonInstallMirrors};
 use uv_static::EnvVars;
 use uv_torch::{AmdGpuArchitecture, TorchMode, TorchStrategy};
 use uv_types::{HashStrategy, SourceTreeEditablePolicy};
@@ -56,13 +55,14 @@ use uv_workspace::WorkspaceCache;
 use uv_workspace::pyproject::ExtraBuildDependencies;
 
 use uv_command_support::Printer;
-use uv_command_support::{ExitStatus, OutputWriter, UvError};
+use uv_command_support::{ExitStatus, OutputStyle, OutputWriter, UvError};
 use uv_python_discovery::PythonDownloadReporter;
+use uv_resolve_operations::Error as ResolveError;
 use uv_resolve_operations::locked_requirements::{
     LockedRequirements, read_pylock_toml_requirements, read_requirements_txt,
 };
 use uv_resolve_operations::loggers::DefaultResolveLogger;
-use uv_resolve_operations::{resolution_markers, resolution_tags};
+use uv_resolve_operations::{ResolveResult, resolution_markers, resolution_tags};
 
 /// Resolve a set of requirements into a set of pinned versions.
 #[expect(clippy::fn_params_excessive_bools)]
@@ -101,13 +101,14 @@ pub async fn pip_compile(
     include_build_options: bool,
     include_marker_expression: bool,
     include_index_annotation: bool,
-    index_locations: IndexLocations,
+    index_options: PipIndexOptions,
     index_strategy: IndexStrategy,
     torch_backend: Option<TorchMode>,
     torch_backend_index: Option<IndexUrl>,
     cuda_driver_version: Option<Version>,
     amd_gpu_architecture: Option<AmdGpuArchitecture>,
     dependency_metadata: DependencyMetadata,
+    variants_target: Option<&SupportedVariantProperties>,
     keyring_provider: KeyringProviderType,
     client_builder: &BaseClientBuilder<'_>,
     config_settings: ConfigSettings,
@@ -124,9 +125,9 @@ pub async fn pip_compile(
     exclude_newer: ExcludeNewer,
     sources: NoSources,
     annotation_style: AnnotationStyle,
-    link_mode: LinkMode,
+    link_mode: Option<LinkMode>,
     mut python: Option<String>,
-    system: bool,
+    system: SystemPythonRequest,
     python_preference: PythonPreference,
     python_arch: Option<PythonArchitecture>,
     concurrency: Concurrency,
@@ -234,7 +235,9 @@ pub async fn pip_compile(
         Some(&groups),
         &client_builder,
     )
-    .await?;
+    .await
+    .map_err(ResolveError::Requirements)
+    .map_err(UvError::from)?;
 
     override_dependencies.extend(overrides_from_workspace);
 
@@ -263,7 +266,8 @@ pub async fn pip_compile(
     // Read build constraints.
     let build_constraints = Constraints::from_specifications(
         uv_resolve_operations::read_constraints(build_constraints, &client_builder)
-            .await?
+            .await
+            .map_err(UvError::from)?
             .into_iter()
             .chain(build_constraints_from_workspace),
     );
@@ -327,7 +331,8 @@ pub async fn pip_compile(
             install_mirrors.python_downloads_json_url.as_deref(),
         )
         .await
-    }?
+    }
+    .map_err(UvError::from)?
     .into_interpreter();
 
     debug!(
@@ -418,26 +423,14 @@ pub async fn pip_compile(
     // Collect, but don't enforce hashes for the requirements. PEP 751 _requires_ a hash to be
     // present, but otherwise, we omit them by default.
     let hasher = if generate_hashes || matches!(format, PipCompileFormat::PylockToml) {
-        HashStrategy::collect(HashCollection::All)
+        HashStrategy::collect(HashOutput::All)
     } else {
         HashStrategy::default()
     };
 
     // Incorporate any index locations from the provided sources.
-    let index_locations = index_locations.combine(
-        extra_index_urls
-            .into_iter()
-            .map(Index::from_extra_index_url)
-            .chain(index_url.map(Index::from_index_url))
-            .map(|index| index.with_origin(Origin::RequirementsTxt))
-            .collect(),
-        find_links
-            .into_iter()
-            .map(Index::from_find_links)
-            .map(|index| index.with_origin(Origin::RequirementsTxt))
-            .collect(),
-        no_index,
-    );
+    let index_locations =
+        index_options.with_requirements(index_url, extra_index_urls, find_links, no_index)?;
 
     // Determine the PyTorch backend.
     let torch_backend = torch_backend
@@ -463,7 +456,8 @@ pub async fn pip_compile(
         .torch_backend(torch_backend.clone())
         .markers(interpreter.markers())
         .platform(interpreter.platform())
-        .build()?;
+        .build()
+        .map_err(UvError::from)?;
 
     // Read the lockfile, if present.
     let LockedRequirements { preferences, git } =
@@ -523,6 +517,7 @@ pub async fn pip_compile(
         &cache,
         &build_constraints,
         &interpreter,
+        variants_target,
         &index_locations,
         &flat_index,
         &dependency_metadata,
@@ -572,7 +567,11 @@ pub async fn pip_compile(
         .build();
 
     // Resolve the requirements.
-    let mut resolution = match uv_resolve_operations::resolve(
+    let ResolveResult {
+        mut resolution,
+        omitted_markers,
+        ..
+    } = uv_resolve_operations::resolve(
         requirements,
         constraints,
         overrides,
@@ -580,7 +579,7 @@ pub async fn pip_compile(
         excludes,
         source_trees,
         project,
-        BTreeMap::default(),
+        None,
         &extras,
         &groups,
         preferences,
@@ -604,19 +603,18 @@ pub async fn pip_compile(
         printer,
     )
     .await
-    {
-        Ok((resolution, _)) => resolution,
-        Err(err) => {
-            return Err(UvError::from(err).into());
-        }
-    };
+    .map_err(UvError::from)?;
 
     if generate_hashes && preview.is_enabled(PreviewFeature::ArtifactHashFiltering) {
         resolution.retain_allowed_distribution_hashes(&build_options);
     }
 
     // Write the resolved dependencies to the output channel.
-    let mut writer = OutputWriter::new(!quiet || output_file.is_none(), output_file);
+    let mut writer = OutputWriter::new(
+        !quiet || output_file.is_none(),
+        output_file,
+        OutputStyle::Styled,
+    );
 
     if include_header {
         writeln!(
@@ -643,8 +641,11 @@ pub async fn pip_compile(
         PipCompileFormat::RequirementsTxt => {
             if include_marker_expression {
                 if let Some(marker_env) = resolver_env.marker_environment() {
-                    let relevant_markers =
-                        resolution.marker_tree(top_level_index.distributions(), marker_env)?;
+                    let relevant_markers = resolution.marker_tree(
+                        top_level_index.distributions(),
+                        marker_env,
+                        &omitted_markers,
+                    )?;
                     if let Some(relevant_markers) = relevant_markers.contents() {
                         writeln!(
                             writer,
@@ -681,32 +682,27 @@ pub async fn pip_compile(
                 }
             }
 
-            // If necessary, include the `--no-binary` and `--only-binary` options.
             if include_build_options {
-                match build_options.no_binary() {
-                    NoBinary::None => {}
-                    NoBinary::All => {
-                        writeln!(writer, "--no-binary :all:")?;
+                // pip clears earlier exceptions when it reads `:all:`, so emit global
+                // restrictions before any package names.
+                if let NoBinary::All = build_options.no_binary() {
+                    writeln!(writer, "--no-binary :all:")?;
+                    wrote_preamble = true;
+                }
+                if let NoBuild::All = build_options.no_build() {
+                    writeln!(writer, "--only-binary :all:")?;
+                    wrote_preamble = true;
+                }
+                if let NoBinary::Packages(packages) = build_options.no_binary() {
+                    for package in packages {
+                        writeln!(writer, "--no-binary {package}")?;
                         wrote_preamble = true;
-                    }
-                    NoBinary::Packages(packages) => {
-                        for package in packages {
-                            writeln!(writer, "--no-binary {package}")?;
-                            wrote_preamble = true;
-                        }
                     }
                 }
-                match build_options.no_build() {
-                    NoBuild::None => {}
-                    NoBuild::All => {
-                        writeln!(writer, "--only-binary :all:")?;
+                if let NoBuild::Packages(packages) = build_options.no_build() {
+                    for package in packages {
+                        writeln!(writer, "--only-binary {package}")?;
                         wrote_preamble = true;
-                    }
-                    NoBuild::Packages(packages) => {
-                        for package in packages {
-                            writeln!(writer, "--only-binary {package}")?;
-                            wrote_preamble = true;
-                        }
                     }
                 }
             }
@@ -773,6 +769,7 @@ pub async fn pip_compile(
                 install_path,
                 tags.as_deref(),
                 &build_options,
+                &index_locations,
             )?;
 
             // Registries don't always provide hashes, but `packages.*.hashes` is a required
@@ -904,12 +901,6 @@ fn cmd(
 
             // Always skip the `--no-progress` flag.
             if arg == "--no-progress" {
-                *skip_next = None;
-                return Some(None);
-            }
-
-            // Always skip the `--native-tls` flag.
-            if arg == "--native-tls" {
                 *skip_next = None;
                 return Some(None);
             }

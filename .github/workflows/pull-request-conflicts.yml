@@ -1,32 +1,46 @@
 name: Rebase conflicted pull requests
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
-      pull_request:
+      pull-request:
         description: "The pull request number to rebase"
         required: false
         type: string
-      head_sha:
+      head-sha:
         description: "The expected pull request head SHA"
         required: false
         type: string
-      base_previous_ref:
+      base-previous-ref:
         description: "The previous base branch of a retargeted pull request"
         required: false
         type: string
-      base_previous_sha:
+      base-previous-sha:
         description: "The previous base SHA from the signed base-change event"
+        required: false
+        type: string
+      # Remove these aliases once all dispatchers send kebab-case inputs.
+      pull_request:
+        description: "Legacy alias for pull-request"
+        required: false
+        type: string
+      head_sha:
+        description: "Legacy alias for head-sha"
+        required: false
+        type: string
+      base_previous_ref:
+        description: "Legacy alias for base-previous-ref"
+        required: false
+        type: string
+      base_previous_sha:
+        description: "Legacy alias for base-previous-sha"
         required: false
         type: string
 
 permissions: {}
 
 concurrency:
-  group: pull-request-conflicts-${{ inputs.pull_request || 'main' }}
-  # Let an in-progress rebase finish; newer pushes replace the single pending run.
+  group: pull-request-conflicts-${{ inputs.pull-request || inputs.pull_request || 'main' }}
   cancel-in-progress: false
 
 env:
@@ -36,8 +50,11 @@ jobs:
   identify:
     name: Identify conflicted pull requests
     if: >-
-      github.repository == 'astral-sh/uv' ||
-      (github.repository == 'astral-sh/uv-dev' && github.event_name == 'workflow_dispatch')
+      (github.repository == 'astral-sh/uv' || github.repository == 'astral-sh/uv-dev') &&
+      !(inputs.pull-request && inputs.pull_request) &&
+      !(inputs.head-sha && inputs.head_sha) &&
+      !(inputs.base-previous-ref && inputs.base_previous_ref) &&
+      !(inputs.base-previous-sha && inputs.base_previous_sha)
     runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-2' || 'ubuntu-slim' }}
     timeout-minutes: 5
     permissions:
@@ -51,15 +68,19 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: $/.github/actions/setup-uv-toolchain
+        with:
+          group: jaq
+
       - name: Identify conflicted pull requests
         id: identify
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          EXPECTED_HEAD_SHA: ${{ inputs.head_sha }}
-          BASE_PREVIOUS_REF: ${{ inputs.base_previous_ref }}
-          BASE_PREVIOUS_SHA: ${{ inputs.base_previous_sha }}
-          PULL_REQUEST_NUMBER: ${{ inputs.pull_request }}
+          EXPECTED_HEAD_SHA: ${{ inputs.head-sha || inputs.head_sha }}
+          BASE_PREVIOUS_REF: ${{ inputs.base-previous-ref || inputs.base_previous_ref }}
+          BASE_PREVIOUS_SHA: ${{ inputs.base-previous-sha || inputs.base_previous_sha }}
+          PULL_REQUEST_NUMBER: ${{ inputs.pull-request || inputs.pull_request }}
         run: |
           if [ -n "$PULL_REQUEST_NUMBER" ]; then
             if ! [[ "$PULL_REQUEST_NUMBER" =~ ^[1-9][0-9]*$ ]] || ! [[ "$EXPECTED_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
@@ -68,7 +89,7 @@ jobs:
             fi
 
             pull_request=$(gh api "repos/$GH_REPO/pulls/$PULL_REQUEST_NUMBER")
-            if ! jq --exit-status \
+            if ! jaq --exit-status \
               --arg repository "$GH_REPO" \
               --argjson repository_id "$GITHUB_REPOSITORY_ID" \
               --arg head_sha "$EXPECTED_HEAD_SHA" \
@@ -90,7 +111,7 @@ jobs:
             fi
 
             pull_requests=$(
-              jq --compact-output \
+              jaq --compact-output \
                 --arg base_previous_sha "$base_previous_sha" \
                 '[{number, url: .html_url, base_ref: .base.ref, base_previous_sha: $base_previous_sha, head_ref: .head.ref, head_sha: .head.sha, head_repository: .head.repo.full_name}]' \
                 <<< "$pull_request"
@@ -104,14 +125,17 @@ jobs:
             pull_requests=$(./scripts/find-conflicted-pull-requests.sh)
           fi
 
-          pull_request_count=$(jq 'length' <<< "$pull_requests")
+          pull_request_count=$(jaq 'length' <<< "$pull_requests")
           rebasable_pull_requests=$(
-            jq --compact-output \
+            jaq --compact-output \
               --arg repository "$GH_REPO" \
-              '[.[] | select(.head_repository == $repository or .head_repository == "astral-sh/uv-dev")]' \
+              '[.[] | select(
+                .head_ref != "main" and
+                (.head_repository == $repository or .head_repository == "astral-sh/uv-dev")
+              )]' \
               <<< "$pull_requests"
           )
-          rebasable=$(jq 'length' <<< "$rebasable_pull_requests")
+          rebasable=$(jaq 'length' <<< "$rebasable_pull_requests")
           unavailable=$(( pull_request_count - rebasable ))
 
           if (( rebasable > 256 )); then
@@ -119,7 +143,7 @@ jobs:
             exit 1
           fi
 
-          matrix=$(jq --compact-output '{include: [.[] | {number, base_ref, base_previous_sha: (.base_previous_sha // ""), head_ref, head_sha, head_repository}]}' <<< "$rebasable_pull_requests")
+          matrix=$(jaq --compact-output '{include: [.[] | {number, base_ref, base_previous_sha: (.base_previous_sha // ""), head_ref, head_sha, head_repository}]}' <<< "$rebasable_pull_requests")
           {
             echo "matrix=$matrix"
             echo "rebasable=$rebasable"
@@ -132,12 +156,12 @@ jobs:
 
             if (( unavailable > 0 )); then
               echo
-              echo "Skipping $unavailable pull requests whose heads cannot be updated by the rebase app token."
+              echo "Skipping $unavailable pull requests with main as the head branch or an unsupported head repository."
             fi
 
             if (( pull_request_count > 0 )); then
               echo
-              jq --raw-output '.[] | "- \(.url)"' <<< "$pull_requests"
+              jaq --raw-output '.[] | "- \(.url)"' <<< "$pull_requests"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -153,7 +177,10 @@ jobs:
       max-parallel: 4
       matrix: ${{ fromJSON(needs.identify.outputs.matrix) }}
     uses: $/.github/workflows/rebase-conflicted-pull-request.yml
-    secrets: inherit
+    secrets:
+      OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
+      OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
+      STS_API_URL: ${{ secrets.STS_API_URL }}
     with:
       number: ${{ matrix.number }}
       base-ref: ${{ matrix.base_ref }}
@@ -163,9 +190,9 @@ jobs:
       head-repository: ${{ matrix.head_repository }}
 
   remove-rebase-label:
-    name: "Remove rebase label from pull request #${{ inputs.pull_request }}"
+    name: "Remove rebase label from pull request #${{ inputs.pull-request || inputs.pull_request }}"
     needs: rebase-and-push
-    if: inputs.pull_request != ''
+    if: (inputs.pull-request || inputs.pull_request) != ''
     runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-2' || 'ubuntu-slim' }}
     timeout-minutes: 5
     permissions:
@@ -174,7 +201,7 @@ jobs:
       - name: Remove rebase label
         env:
           GH_TOKEN: ${{ github.token }}
-          PULL_REQUEST_NUMBER: ${{ inputs.pull_request }}
+          PULL_REQUEST_NUMBER: ${{ inputs.pull-request || inputs.pull_request }}
         run: |
           rebase_requested=$(
             gh api "repos/$GITHUB_REPOSITORY/issues/$PULL_REQUEST_NUMBER" \

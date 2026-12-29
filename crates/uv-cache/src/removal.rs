@@ -10,6 +10,7 @@ use std::path::Path;
 
 use tracing::debug;
 use uv_fs::PhysicalSpaceError;
+use uv_fs::cachedir::has_cachedir_tag;
 
 use crate::CleanReporter;
 
@@ -50,10 +51,10 @@ impl Remover {
     pub(crate) fn rm_rf(
         &self,
         path: impl AsRef<Path>,
-        skip_locked_file: bool,
+        preserve_cache_root: bool,
     ) -> io::Result<Removal> {
         let mut removal = Removal::new(self.removal_accounting);
-        removal.rm_rf(path.as_ref(), self.reporter.as_deref(), skip_locked_file)?;
+        removal.rm_rf(path.as_ref(), self.reporter.as_deref(), preserve_cache_root)?;
         Ok(removal)
     }
 }
@@ -74,6 +75,39 @@ fn file_size(metadata: &Metadata) -> u64 {
     metadata.len()
 }
 
+/// The estimated physical space reclaimed by a cache removal.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum PhysicalBytes {
+    /// Physical accounting was disabled or unsupported.
+    #[default]
+    Unavailable,
+    /// Every removed file contributed a measurement.
+    Measured(u64),
+    /// Some files could not be measured.
+    LowerBound(u64),
+}
+
+impl PhysicalBytes {
+    fn mark_incomplete(&mut self) {
+        if let Self::Measured(bytes) = *self {
+            *self = Self::LowerBound(bytes);
+        }
+    }
+
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unavailable, _) | (_, Self::Unavailable) => Self::Unavailable,
+            (Self::Measured(left), Self::Measured(right)) => {
+                Self::Measured(left.saturating_add(right))
+            }
+            (Self::LowerBound(left), Self::Measured(right) | Self::LowerBound(right))
+            | (Self::Measured(left), Self::LowerBound(right)) => {
+                Self::LowerBound(left.saturating_add(right))
+            }
+        }
+    }
+}
+
 /// A removal operation with statistics on the number of files and directories removed.
 #[derive(Debug, Default)]
 pub struct Removal {
@@ -83,19 +117,17 @@ pub struct Removal {
     pub num_dirs: u64,
     /// The coarse estimate of the number of bytes occupied by the removed files.
     pub coarse_bytes: u64,
-    /// The fine-grained estimate of reclaimed physical file data, when available.
-    pub fine_bytes: Option<u64>,
-    /// Whether any removed entries could not be measured, making the fine-grained count a lower bound.
-    pub fine_bytes_incomplete: bool,
+    /// The fine-grained estimate of reclaimed physical file data.
+    pub physical_bytes: PhysicalBytes,
 }
 
 impl Removal {
     /// Create an empty removal summary with the requested storage accounting.
     pub(crate) fn new(removal_accounting: RemovalAccounting) -> Self {
         Self {
-            fine_bytes: match removal_accounting {
-                RemovalAccounting::Coarse => None,
-                RemovalAccounting::Fine => Some(0),
+            physical_bytes: match removal_accounting {
+                RemovalAccounting::Coarse => PhysicalBytes::Unavailable,
+                RemovalAccounting::Fine => PhysicalBytes::Measured(0),
             },
             ..Self::default()
         }
@@ -105,25 +137,26 @@ impl Removal {
     fn add_file(&mut self, path: &Path, metadata: &Metadata) {
         self.coarse_bytes += file_size(metadata);
 
-        if let Some(fine_bytes) = self.fine_bytes {
+        if let PhysicalBytes::Measured(total) | PhysicalBytes::LowerBound(total) =
+            &mut self.physical_bytes
+        {
             match uv_fs::physical_space(path, metadata) {
                 Ok(bytes) => {
-                    self.fine_bytes = Some(fine_bytes.saturating_add(bytes));
+                    *total = total.saturating_add(bytes);
                 }
                 Err(PhysicalSpaceError::UnsupportedFilesystem) => {
                     debug!(
                         "Fine-grained space accounting is unsupported for `{}`; falling back to coarse accounting",
                         path.display()
                     );
-                    self.fine_bytes = None;
-                    self.fine_bytes_incomplete = false;
+                    self.physical_bytes = PhysicalBytes::Unavailable;
                 }
                 Err(PhysicalSpaceError::UnmeasurableFile(error)) => {
                     debug!(
                         "Failed to measure physical space for `{}`: {error}",
                         path.display()
                     );
-                    self.fine_bytes_incomplete = true;
+                    self.physical_bytes.mark_incomplete();
                 }
             }
         }
@@ -134,7 +167,7 @@ impl Removal {
         &mut self,
         path: &Path,
         reporter: Option<&dyn CleanReporter>,
-        skip_locked_file: bool,
+        preserve_cache_root: bool,
     ) -> io::Result<()> {
         let path = uv_fs::verbatim_path(path);
 
@@ -159,10 +192,10 @@ impl Removal {
                         } else {
                             remove_file(&path)?;
                         }
-                    },
+                    }
                     _ => {
                         remove_file(&path)?;
-                    },
+                    }
                 }
             } else {
                 remove_file(&path)?;
@@ -184,7 +217,7 @@ impl Removal {
                         if set_readable(dir).unwrap_or(false) {
                             // Retry the operation; if we _just_ `self.rm_rf(dir)` and continue,
                             // `walkdir` may give us duplicate entries for the directory.
-                            return self.rm_rf(&path, reporter, skip_locked_file);
+                            return self.rm_rf(&path, reporter, preserve_cache_root);
                         }
                     }
                 }
@@ -192,15 +225,17 @@ impl Removal {
 
             let entry = entry?;
 
-            // Keep the root lock in place for other uv processes.
-            if skip_locked_file
-                && entry.file_name() == ".lock"
-                && entry
-                    .path()
-                    .strip_prefix(&path)
-                    .is_ok_and(|suffix| suffix == Path::new(".lock"))
-            {
-                continue;
+            if preserve_cache_root && entry.depth() == 1 {
+                // Waiters need the same lock.
+                if entry.file_name() == ".lock" {
+                    continue;
+                }
+                // Cache initialization only creates a cache directory tag if it's missing,
+                // so we have to remove invalid tags. On I/O errors, leave the tag in place
+                // since we can't tell whether it's valid.
+                if entry.file_name() == "CACHEDIR.TAG" && has_cachedir_tag(&path).unwrap_or(true) {
+                    continue;
+                }
             }
 
             if entry.file_type().is_symlink() && {
@@ -218,7 +253,7 @@ impl Removal {
                 remove_dir(entry.path())?;
             } else if entry.file_type().is_dir() {
                 // Keep the root directory containing the lock, too.
-                if skip_locked_file && entry.path() == path.as_ref() {
+                if preserve_cache_root && entry.path() == path.as_ref() {
                     continue;
                 }
 
@@ -234,8 +269,8 @@ impl Removal {
                 // Remove the file.
                 if let Ok(metadata) = entry.metadata() {
                     self.add_file(entry.path(), &metadata);
-                } else if self.fine_bytes.is_some() {
-                    self.fine_bytes_incomplete = true;
+                } else {
+                    self.physical_bytes.mark_incomplete();
                 }
                 remove_file(entry.path())?;
             }
@@ -254,12 +289,7 @@ impl std::ops::AddAssign for Removal {
         self.num_files += other.num_files;
         self.num_dirs += other.num_dirs;
         self.coarse_bytes += other.coarse_bytes;
-        self.fine_bytes = self
-            .fine_bytes
-            .zip(other.fine_bytes)
-            .map(|(left, right)| left.saturating_add(right));
-        self.fine_bytes_incomplete = self.fine_bytes.is_some()
-            && (self.fine_bytes_incomplete || other.fine_bytes_incomplete);
+        self.physical_bytes = self.physical_bytes.combine(other.physical_bytes);
     }
 }
 
@@ -337,5 +367,20 @@ fn remove_dir_all(path: &Path) -> io::Result<()> {
             fs_err::remove_dir_all(path)
         }
         Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PhysicalBytes::{LowerBound, Measured, Unavailable};
+
+    #[test]
+    fn combine_physical_bytes() {
+        assert_eq!(Measured(2).combine(Measured(3)), Measured(5));
+        assert_eq!(LowerBound(2).combine(Measured(3)), LowerBound(5));
+        assert_eq!(Measured(2).combine(LowerBound(3)), LowerBound(5));
+        assert_eq!(LowerBound(2).combine(LowerBound(3)), LowerBound(5));
+        assert_eq!(LowerBound(2).combine(Unavailable), Unavailable);
+        assert_eq!(Unavailable.combine(Measured(3)), Unavailable);
     }
 }

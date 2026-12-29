@@ -1,6 +1,6 @@
 //! Resolve command settings from CLI arguments, environment variables, and configuration files.
 
-use std::env::VarError;
+use std::env::{VarError, current_dir};
 use std::ffi::OsString;
 use std::fmt;
 use std::num::NonZeroUsize;
@@ -15,41 +15,44 @@ use rustc_hash::FxHashSet;
 use uv_audit::{VulnerabilityID, VulnerabilityServiceFormat};
 use uv_auth::Service;
 use uv_cache::{CacheArgs, Refresh};
-use uv_client::{Certificates, Connectivity, MetadataRangeRequest};
+use uv_client::{Certificates, Connectivity, MetadataRangeRequest, TlsCaStores};
 use uv_configuration::{
-    ActiveEnvironment, AddBoundsKind, AnnotationStyle, BuildIsolation, BuildOptions, Concurrency,
-    DependencyGroups, DependencyMode, DevMode, DryRun, EditableMode, EnvFile, ExcludeDependency,
-    ExcludeNewer, ExcludeNewerPackage, ExportFormat, ExtrasSpecification, ForkStrategy,
-    GitLfsSetting, HashCheckingMode, IndexStrategy, InitKind, InitProjectKind, InstallOptions,
+    ActiveEnvironment, AddBoundsKind, AnnotationStyle, Attestations, BreakSystemPackagesRequest,
+    BuildIsolation, BuildOptions, CompileBytecodeRequest, Concurrency, DependencyGroups,
+    DependencyMode, DevMode, DryRun, EditableMode, EnvFile, ExcludeDependency, ExcludeNewer,
+    ExcludeNewerPackage, ExportFormat, ExtrasSpecification, ForkStrategy, GitLfsSetting,
+    HashCheckingMode, IndexStrategy, InitKind, InitProjectKind, InstallOptions,
     KeyringProviderType, MetadataOutputVersion, Modifications, NoBinary, NoBuild, NoSources,
-    Override, PackageOverride, PipCompileFormat, Prerelease, ProjectBuildBackend, ProxyUrl,
-    PythonUpgrade, PythonUpgradeSource, Reinstall, RequiredVersion, RequirementsInput,
-    ResolutionMode, TargetTriple, ToolRunCommand, TrustedHost, TrustedPublishing, Upgrade,
-    VersionControlSystem,
+    Override, PackageNameSpecifier, PackageOverride, PipCompileFormat, Prerelease,
+    ProjectBuildBackend, ProxyUrl, PythonUpgrade, PythonUpgradeSource, Reinstall, RequiredVersion,
+    RequirementsInput, ResolutionMode, TargetTriple, ToolRunCommand, TrustedHost,
+    TrustedPublishing, Upgrade, VersionControlSystem,
 };
 use uv_distribution_types::{
     ConfigSettings, DependencyMetadata, ExcludeNewerOverride, ExtraBuildVariables, Index,
     IndexLocations, IndexUrl, MinimumLibcVersion, NameRequirementSpecification,
-    PackageConfigSettings, Requirement,
+    PackageConfigSettings, Requirement, SupportedVariantProperties,
 };
 use uv_install_wheel::LinkMode;
 use uv_normalize::{ExtraName, PackageName, PipGroupName};
 use uv_pep440::Version;
 use uv_pep508::{MarkerTree, RequirementOrigin};
-use uv_preview::Preview;
+use uv_preview::{Preview, PreviewFeature};
 use uv_pypi_types::SupportedEnvironments;
 use uv_python_types::{
-    Prefix, PythonArchitecture, PythonDownloads, PythonPreference, PythonVersion, Target,
+    Prefix, PythonArchitecture, PythonDownloads, PythonPreference, PythonVersion,
+    SystemPythonRequest, Target,
 };
 use uv_redacted::SafeUrl;
 use uv_settings::{
     Combine, EnvFlag, EnvironmentOptions, FilesystemOptions, FrozenFlag, FrozenSource,
-    IndexOptions, LockCheck, LockedFlag, LockedSource, MalwareCheckSettings, Options, PipOptions,
-    PreviewFeaturesOption, PreviewOption, PublishOptions, PythonInstallMirrors, PythonListKinds,
-    ResolverInstallerOptions, ResolverInstallerSchema, ResolverInstallerSettings, ResolverOptions,
-    ResolverSettings, resolve_build_hash_checking, resolve_prerelease,
+    IndexOptions, LockCheck, LockedFlag, LockedSource, MalwareCheckSettings, Options,
+    PipIndexOptions, PipOptions, PreviewFeaturesOption, PreviewOption, PublishOptions,
+    PythonInstallMirrors, PythonListKinds, ResolverInstallerOptions, ResolverInstallerSchema,
+    ResolverInstallerSettings, ResolverSettings, TlsCaStore, resolve_build_hash_checking,
+    resolve_prerelease,
 };
-use uv_static::EnvVars;
+use uv_static::{EnvVars, parse_boolish_environment_variable};
 use uv_torch::{AmdGpuArchitecture, TorchMode};
 use uv_warnings::warn_user_once;
 use uv_workspace::pyproject::{DependencyType, ExtraBuildDependencies, OverrideDependency};
@@ -57,22 +60,22 @@ use uv_workspace::pyproject::{DependencyType, ExtraBuildDependencies, OverrideDe
 use crate::comma::CommaSeparatedRequirements;
 use crate::{
     AddArgs, AuditArgs, AuditCommonArgs, AuditOutputFormat, AuthLoginArgs, AuthLogoutArgs,
-    AuthTokenArgs, ColorChoice, DependencyConstraintsArgs, ExternalCommand, GlobalArgs, InitArgs,
-    ListFormat, LockArgs, Maybe, MetadataArgs, PipCheckArgs, PipCompileArgs, PipFreezeArgs,
-    PipInstallArgs, PipInstallFormat, PipListArgs, PipShowArgs, PipSyncArgs, PipTreeArgs,
-    PipUninstallArgs, ProjectDependencyGroupsArgs, PythonFindArgs, PythonInstallArgs,
+    AuthTokenArgs, ColorChoice, CompileBytecodeArgs, DependencyConstraintsArgs, ExternalCommand,
+    GlobalArgs, InitArgs, ListFormat, LockArgs, Maybe, MetadataArgs, PipCheckArgs, PipCompileArgs,
+    PipFreezeArgs, PipInstallArgs, PipInstallFormat, PipListArgs, PipShowArgs, PipSyncArgs,
+    PipTreeArgs, PipUninstallArgs, ProjectDependencyGroupsArgs, PythonFindArgs, PythonInstallArgs,
     PythonListArgs, PythonListFormat, PythonPinArgs, PythonUninstallArgs, PythonUpgradeArgs,
     RemoveArgs, RunArgs, SyncArgs, SyncFormat, ToolAuditArgs, ToolDirArgs, ToolInstallArgs,
     ToolListArgs, ToolRunArgs, ToolUninstallArgs, TreeArgs, TreeFormat, UpgradeArgs, VenvArgs,
     VersionArgs, VersionBumpSpec, VersionFormat,
 };
 use crate::{
-    AuthorFrom, BuildArgs, BuildOptionsArgs, CheckArgs, ExcludeNewerArgs, ExportArgs, FormatArgs,
-    HashCheckingArgs, PackageExcludeNewerArgs, PublishArgs, PythonDirArgs, RegistryClientArgs,
-    ResolverArgs, ResolverInstallerArgs, ToolUpgradeArgs,
+    AuthorFrom, BreakSystemPackagesArgs, BuildArgs, BuildOptionsArgs, CheckArgs, ExcludeNewerArgs,
+    ExportArgs, FormatArgs, HashCheckingArgs, PackageExcludeNewerArgs, PublishArgs, PythonDirArgs,
+    RegistryClientArgs, ResolverArgs, ResolverInstallerArgs, ToolUpgradeArgs,
     options::{
-        Flag, FlagSource, IntoPipOptions, check_conflicts, flag, resolve_flag, resolve_flag_pair,
-        resolver_installer_options, resolver_options, upgrade_options,
+        Flag, FlagSource, IntoPipOptions, SystemPythonArgs, check_conflicts, flag, resolve_flag,
+        resolve_flag_pair, resolver_installer_options, resolver_options, upgrade_options,
     },
 };
 
@@ -105,8 +108,14 @@ impl GlobalSettings {
         environment: &EnvironmentOptions,
         custom_certificate_file: Option<&Path>,
     ) -> anyhow::Result<Self> {
-        let network_settings =
-            NetworkSettings::resolve(args, workspace, environment, custom_certificate_file)?;
+        let preview = resolve_preview(args, workspace, environment)?;
+        let network_settings = NetworkSettings::resolve(
+            args,
+            workspace,
+            environment,
+            preview,
+            custom_certificate_file,
+        )?;
         let python_preference = resolve_python_preference(args, workspace, environment)?;
         let color = resolve_color(args);
         Ok(Self {
@@ -142,7 +151,7 @@ impl GlobalSettings {
                     .unwrap_or(Concurrency::DEFAULT_CACHE_READS),
             ),
             show_settings: args.show_settings,
-            preview: resolve_preview(args, workspace, environment)?,
+            preview,
             python_preference,
             python_arch: environment.python_arch,
             python_downloads: flag(
@@ -280,8 +289,7 @@ pub fn resolve_preview(
 pub struct NetworkSettings {
     pub connectivity: Connectivity,
     offline: Flag,
-    pub system_certs: bool,
-    pub custom_certificates: Option<Certificates>,
+    pub certificates: CertificateSettings,
     pub http_proxy: Option<ProxyUrl>,
     pub https_proxy: Option<ProxyUrl>,
     pub no_proxy: Option<Vec<String>>,
@@ -293,11 +301,11 @@ pub struct NetworkSettings {
 }
 
 impl NetworkSettings {
-    #[allow(deprecated)]
     fn resolve(
         args: &GlobalArgs,
         workspace: Option<&FilesystemOptions>,
         environment: &EnvironmentOptions,
+        preview: Preview,
         custom_certificate_file: Option<&Path>,
     ) -> anyhow::Result<Self> {
         // Resolve offline flag from CLI, environment variable, and workspace config.
@@ -328,55 +336,13 @@ impl NetworkSettings {
             Connectivity::Online
         };
 
-        if args.native_tls {
-            warn_user_once!(
-                "The `--native-tls` flag is deprecated and will be removed in a future release. Use `--system-certs` instead."
-            );
-        }
-        if args.no_native_tls {
-            warn_user_once!(
-                "The `--no-native-tls` flag is deprecated and will be removed in a future release. Use `--no-system-certs` instead."
-            );
-        }
-        if environment.native_tls.value.is_some() && environment.system_certs.value.is_none() {
-            warn_user_once!(
-                "The `UV_NATIVE_TLS` environment variable is deprecated and will be removed in a future release. Use `UV_SYSTEM_CERTS` instead."
-            );
-        }
-        if let Some(workspace) = workspace
-            && workspace.globals.native_tls.is_some()
-            && workspace.globals.system_certs.is_none()
-        {
-            warn_user_once!(
-                "The `native-tls` setting is deprecated and will be removed in a future release. Use `system-certs` instead."
-            );
-        }
-
-        // Resolve whether to use system certificates.
-        //
-        // `--native-tls` is a legacy alias for `--system-certs` — it enables system certificates
-        // but does NOT change the TLS backend. Any explicit CLI setting should take precedence
-        // over environment variables and workspace configuration, regardless of which spelling is
-        // used.
-        let system_certs =
-            if let Some(value) = flag(args.system_certs, args.no_system_certs, "system-certs")? {
-                value
-            } else if let Some(value) = flag(args.native_tls, args.no_native_tls, "native-tls")? {
-                value
-            } else if let Some(value) = environment.system_certs.value {
-                value
-            } else if let Some(value) = environment.native_tls.value {
-                value
-            } else {
-                workspace
-                    .and_then(|workspace| {
-                        workspace
-                            .globals
-                            .system_certs
-                            .or(workspace.globals.native_tls)
-                    })
-                    .unwrap_or(false)
-            };
+        let certificates = CertificateSettings::resolve(
+            args,
+            workspace,
+            environment,
+            preview,
+            custom_certificate_file,
+        )?;
 
         let allow_insecure_host = args
             .allow_insecure_host
@@ -399,16 +365,10 @@ impl NetworkSettings {
         let https_proxy = workspace.and_then(|workspace| workspace.globals.https_proxy.clone());
         let no_proxy = workspace.and_then(|workspace| workspace.globals.no_proxy.clone());
 
-        let custom_certificates = custom_certificate_file
-            .map(Certificates::from_file)
-            .transpose()?
-            .or_else(Certificates::from_env);
-
         Ok(Self {
             connectivity,
             offline,
-            system_certs,
-            custom_certificates,
+            certificates,
             http_proxy,
             https_proxy,
             no_proxy,
@@ -436,6 +396,63 @@ impl NetworkSettings {
         }
         Ok(())
     }
+}
+
+/// The certificate sources used for TLS verification.
+#[derive(Debug, Clone)]
+pub struct CertificateSettings {
+    /// A custom CA bundle overrides both the system and bundled roots.
+    pub custom: Option<Certificates>,
+    pub stores: TlsCaStores,
+}
+
+impl CertificateSettings {
+    fn resolve(
+        args: &GlobalArgs,
+        workspace: Option<&FilesystemOptions>,
+        environment: &EnvironmentOptions,
+        preview: Preview,
+        custom_certificate_file: Option<&Path>,
+    ) -> anyhow::Result<Self> {
+        let stores = resolve_tls_ca_stores(args, workspace, environment, preview)?;
+        let custom = custom_certificate_file
+            .map(Certificates::from_file)
+            .transpose()?
+            .or_else(Certificates::from_env);
+
+        Ok(Self { custom, stores })
+    }
+}
+
+fn resolve_tls_ca_stores(
+    args: &GlobalArgs,
+    workspace: Option<&FilesystemOptions>,
+    environment: &EnvironmentOptions,
+    preview: Preview,
+) -> anyhow::Result<TlsCaStores> {
+    let configured = workspace.and_then(|workspace| workspace.globals.tls.resolve());
+
+    // Global flags can appear on either side of a subcommand. Clap only checks
+    // conflicts between arguments at the same level.
+    if let Some(stores) = &args.tls_ca_store {
+        for (enabled, name) in [
+            (args.system_certs, "system-certs"),
+            (args.no_system_certs, "no-system-certs"),
+        ] {
+            if enabled {
+                check_conflicts(Flag::from_cli("tls-ca-store"), Flag::from_cli(name))?;
+            }
+        }
+        return Ok(TlsCaStore::resolve(stores));
+    }
+
+    if let Some(system) = flag(args.system_certs, args.no_system_certs, "system-certs")? {
+        return Ok(TlsCaStores::from_system_certs(system));
+    }
+    Ok(environment
+        .tls_ca_stores()?
+        .or(configured)
+        .unwrap_or_else(|| TlsCaStores::platform_default(preview)))
 }
 
 /// The resolved cache settings to use for any invocation of the CLI.
@@ -495,7 +512,6 @@ impl InitSettings {
         let InitArgs {
             path,
             name,
-            r#virtual,
             package,
             no_package,
             bare,
@@ -517,9 +533,7 @@ impl InitSettings {
 
         let bare = resolve_flag(bare, "bare", environment.init_bare).is_enabled();
 
-        let filesystem_install_mirrors = filesystem
-            .map(|fs| fs.install_mirrors.clone())
-            .unwrap_or_default();
+        let filesystem_install_mirrors = filesystem.map_or_default(|fs| fs.install_mirrors.clone());
 
         let no_description = no_description || (bare && description.is_none());
 
@@ -527,22 +541,11 @@ impl InitSettings {
         // `--script` instead of conflicting with them like `--build-backend` does.
         let build_backend = match build_backend {
             Some(build_backend) => Some(build_backend),
-            None if script || no_package || r#virtual => None,
+            None if script || no_package => None,
             None => environment.init_build_backend,
         };
 
-        if r#virtual && lib {
-            bail!("`--virtual` and `--lib` are mutually exclusive");
-        }
-        if r#virtual && build_backend.is_some() {
-            bail!("`--virtual` and `--build-backend` are mutually exclusive");
-        }
-
-        let package = flag(
-            package || build_backend.is_some(),
-            no_package || r#virtual,
-            "virtual",
-        )?;
+        let package = flag(package || build_backend.is_some(), no_package, "package")?;
 
         let kind = if script {
             InitKind::Script
@@ -787,8 +790,7 @@ impl RunSettings {
 
         let filesystem_install_mirrors = filesystem
             .as_ref()
-            .map(|fs| fs.install_mirrors.clone())
-            .unwrap_or_default();
+            .map_or_default(|fs| fs.install_mirrors.clone());
 
         // Resolve flags from CLI and environment variables.
         let locked = resolve_lock_check(locked, no_locked, LockedFlag::Locked, environment.locked);
@@ -976,31 +978,15 @@ impl ToolRunSettings {
             }
         }
 
-        let filesystem_options = filesystem.map(FilesystemOptions::into_options);
-
-        let options = resolver_installer_options_with_environment(
-            resolver_installer_options(
-                installer,
-                build,
-                filesystem_options
-                    .as_ref()
-                    .and_then(|options| options.top_level.index.as_deref())
-                    .unwrap_or_default(),
-            )?,
+        let filesystem_install_mirrors = filesystem
+            .as_ref()
+            .map_or_default(|options| options.install_mirrors.clone());
+        let options = combine_resolver_installer_options(
+            resolver_installer_options(installer, build, configured_indexes(filesystem.as_ref()))?,
+            filesystem,
             &environment,
-        )
-        .combine(ResolverInstallerOptions::from(
-            filesystem_options
-                .as_ref()
-                .map(|options| options.top_level.clone())
-                .unwrap_or_default(),
-        ));
-
-        let filesystem_install_mirrors = filesystem_options
-            .map(|options| options.install_mirrors.clone())
-            .unwrap_or_default();
-
-        let mut settings = ResolverInstallerSettings::from(options.clone());
+        );
+        let mut settings = ResolverInstallerSettings::try_from(options.clone())?;
         if torch_backend.is_some() {
             settings.resolver.torch_backend = torch_backend;
         }
@@ -1108,31 +1094,15 @@ impl ToolInstallSettings {
             torch_backend_index,
         } = args;
 
-        let filesystem_options = filesystem.map(FilesystemOptions::into_options);
-
-        let options = resolver_installer_options_with_environment(
-            resolver_installer_options(
-                installer,
-                build,
-                filesystem_options
-                    .as_ref()
-                    .and_then(|options| options.top_level.index.as_deref())
-                    .unwrap_or_default(),
-            )?,
+        let filesystem_install_mirrors = filesystem
+            .as_ref()
+            .map_or_default(|options| options.install_mirrors.clone());
+        let options = combine_resolver_installer_options(
+            resolver_installer_options(installer, build, configured_indexes(filesystem.as_ref()))?,
+            filesystem,
             &environment,
-        )
-        .combine(ResolverInstallerOptions::from(
-            filesystem_options
-                .as_ref()
-                .map(|options| options.top_level.clone())
-                .unwrap_or_default(),
-        ));
-
-        let filesystem_install_mirrors = filesystem_options
-            .map(|options| options.install_mirrors.clone())
-            .unwrap_or_default();
-
-        let mut settings = ResolverInstallerSettings::from(options.clone());
+        );
+        let mut settings = ResolverInstallerSettings::try_from(options.clone())?;
         if torch_backend.is_some() {
             settings.resolver.torch_backend = torch_backend;
         }
@@ -1246,27 +1216,21 @@ impl ToolUpgradeSettings {
             sources,
         };
 
-        let args = resolver_installer_options_with_environment(
+        // Upgrade merges each saved receipt between the CLI and filesystem options.
+        let args = apply_resolver_installer_env_defaults(
             resolver_installer_options(installer, build, configured_indexes(filesystem.as_ref()))?,
             environment,
         );
-        let filesystem = filesystem.map(FilesystemOptions::into_options);
         let filesystem_install_mirrors = filesystem
             .as_ref()
-            .map(|options| options.install_mirrors.clone())
-            .unwrap_or_default();
-        let top_level = ResolverInstallerOptions::from(
-            filesystem
-                .map(|options| options.top_level)
-                .unwrap_or_default(),
-        );
+            .map_or_default(|options| options.install_mirrors.clone());
 
         Ok(Self {
             names: if all { vec![] } else { name },
             python: python.and_then(Maybe::into_option),
             python_platform,
             args,
-            filesystem: top_level,
+            filesystem: configured_resolver_installer_options(filesystem, environment),
             install_mirrors: environment
                 .install_mirrors
                 .clone()
@@ -1293,6 +1257,7 @@ impl ToolListSettings {
     pub fn resolve(
         args: ToolListArgs,
         filesystem: Option<FilesystemOptions>,
+        environment: &EnvironmentOptions,
     ) -> anyhow::Result<Self> {
         let ToolListArgs {
             show_paths,
@@ -1311,17 +1276,15 @@ impl ToolListSettings {
             no_python_downloads: _,
         } = args;
 
-        let top_level = filesystem
-            .map(FilesystemOptions::into_options)
-            .map(|options| options.top_level)
-            .unwrap_or_default();
+        let configured = configured_resolver_installer_options(filesystem, environment);
         let filesystem = ResolverInstallerOptions {
             indexes: IndexOptions {
-                index: top_level.index,
+                index: configured.indexes.index,
+                proxy_index: configured.indexes.proxy_index,
                 ..IndexOptions::default()
             },
-            exclude_newer: top_level.exclude_newer,
-            exclude_newer_package: top_level.exclude_newer_package,
+            exclude_newer: configured.exclude_newer,
+            exclude_newer_package: configured.exclude_newer_package,
             ..ResolverInstallerOptions::default()
         };
 
@@ -1356,7 +1319,11 @@ pub struct ToolAuditSettings {
 
 impl ToolAuditSettings {
     /// Resolve the [`ToolAuditSettings`] from the CLI and user-level configuration.
-    pub fn resolve(args: ToolAuditArgs, filesystem: Option<FilesystemOptions>) -> Self {
+    pub fn resolve(
+        args: ToolAuditArgs,
+        filesystem: Option<FilesystemOptions>,
+        environment: &EnvironmentOptions,
+    ) -> Self {
         let ToolAuditArgs {
             name,
             all,
@@ -1374,10 +1341,6 @@ impl ToolAuditSettings {
         let audit = filesystem
             .as_ref()
             .and_then(|options| options.audit.clone())
-            .unwrap_or_default();
-        let filesystem = filesystem
-            .map(FilesystemOptions::into_options)
-            .map(|options| ResolverInstallerOptions::from(options.top_level))
             .unwrap_or_default();
 
         let ignore = ignore
@@ -1398,7 +1361,7 @@ impl ToolAuditSettings {
             service_url,
             ignore,
             ignore_until_fixed,
-            filesystem,
+            filesystem: configured_resolver_installer_options(filesystem, environment),
         }
     }
 }
@@ -1468,9 +1431,7 @@ impl PythonListSettings {
             python_downloads_json_url: python_downloads_json_url_arg,
         } = args;
 
-        let filesystem_install_mirrors = filesystem
-            .map(|fs| fs.install_mirrors.clone())
-            .unwrap_or_default();
+        let filesystem_install_mirrors = filesystem.map_or_default(|fs| fs.install_mirrors.clone());
 
         let install_mirrors = PythonInstallMirrors {
             python_downloads_json_url: python_downloads_json_url_arg,
@@ -1528,7 +1489,7 @@ pub struct PythonInstallSettings {
     pub registry: Option<bool>,
     pub install_mirrors: PythonInstallMirrors,
     pub default: bool,
-    pub compile_bytecode: bool,
+    pub compile_bytecode: CompileBytecodeRequest,
 }
 
 impl PythonInstallSettings {
@@ -1538,9 +1499,7 @@ impl PythonInstallSettings {
         filesystem: Option<FilesystemOptions>,
         environment: EnvironmentOptions,
     ) -> anyhow::Result<Self> {
-        let filesystem_install_mirrors = filesystem
-            .map(|fs| fs.install_mirrors.clone())
-            .unwrap_or_default();
+        let filesystem_install_mirrors = filesystem.map_or_default(|fs| fs.install_mirrors.clone());
 
         let install_mirrors = args
             .install_mirrors()
@@ -1589,18 +1548,14 @@ impl PythonInstallSettings {
             },
             install_mirrors,
             default,
-            compile_bytecode: flag(
-                compile_bytecode.compile_bytecode,
-                compile_bytecode.no_compile_bytecode,
-                "compile-bytecode",
-            )?
-            .unwrap_or_default(),
+            compile_bytecode: CompileBytecodeArgs::from(compile_bytecode)
+                .resolve()?
+                .unwrap_or_default(),
         })
     }
 }
 
 /// The resolved settings to use for a `python upgrade` invocation.
-#[expect(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone)]
 pub struct PythonUpgradeSettings {
     pub install_dir: Option<PathBuf>,
@@ -1611,7 +1566,7 @@ pub struct PythonUpgradeSettings {
     pub reinstall: bool,
     pub default: bool,
     pub bin: Option<bool>,
-    pub compile_bytecode: bool,
+    pub compile_bytecode: CompileBytecodeRequest,
 }
 
 impl PythonUpgradeSettings {
@@ -1621,9 +1576,7 @@ impl PythonUpgradeSettings {
         filesystem: Option<FilesystemOptions>,
         environment: EnvironmentOptions,
     ) -> anyhow::Result<Self> {
-        let filesystem_install_mirrors = filesystem
-            .map(|fs| fs.install_mirrors.clone())
-            .unwrap_or_default();
+        let filesystem_install_mirrors = filesystem.map_or_default(|fs| fs.install_mirrors.clone());
 
         let install_mirrors = args
             .install_mirrors()
@@ -1662,12 +1615,9 @@ impl PythonUpgradeSettings {
             reinstall,
             default,
             bin,
-            compile_bytecode: flag(
-                compile_bytecode.compile_bytecode,
-                compile_bytecode.no_compile_bytecode,
-                "compile-bytecode",
-            )?
-            .unwrap_or_default(),
+            compile_bytecode: CompileBytecodeArgs::from(compile_bytecode)
+                .resolve()?
+                .unwrap_or_default(),
         })
     }
 }
@@ -1704,7 +1654,7 @@ pub struct PythonFindSettings {
     pub show_version: bool,
     pub resolve_links: bool,
     pub no_project: bool,
-    pub system: bool,
+    pub system: SystemPythonRequest,
     pub python_downloads_json_url: Option<String>,
 }
 
@@ -1722,13 +1672,11 @@ impl PythonFindSettings {
             no_project,
             system,
             no_system,
-            script: _,
+            script,
             python_downloads_json_url,
         } = args;
 
-        let filesystem_install_mirrors = filesystem
-            .map(|fs| fs.install_mirrors.clone())
-            .unwrap_or_default();
+        let filesystem_install_mirrors = filesystem.map_or_default(|fs| fs.install_mirrors.clone());
 
         let install_mirrors = PythonInstallMirrors {
             python_downloads_json_url,
@@ -1750,7 +1698,14 @@ impl PythonFindSettings {
             show_version,
             resolve_links,
             no_project,
-            system: flag(system, no_system, "system")?.unwrap_or_default(),
+            // Script discovery uses the script's environment, not the interpreter search mode.
+            system: if script.is_some() {
+                SystemPythonRequest::default()
+            } else {
+                SystemPythonArgs { system, no_system }
+                    .resolve()?
+                    .unwrap_or_default()
+            },
             python_downloads_json_url,
         })
     }
@@ -1784,9 +1739,7 @@ impl PythonPinSettings {
             python_downloads_json_url,
         } = args;
 
-        let filesystem_install_mirrors = filesystem
-            .map(|fs| fs.install_mirrors.clone())
-            .unwrap_or_default();
+        let filesystem_install_mirrors = filesystem.map_or_default(|fs| fs.install_mirrors.clone());
 
         let install_mirrors = PythonInstallMirrors {
             python_downloads_json_url,
@@ -1887,8 +1840,7 @@ impl SyncSettings {
         } = args;
         let filesystem_install_mirrors = filesystem
             .as_ref()
-            .map(|fs| fs.install_mirrors.clone())
-            .unwrap_or_default();
+            .map_or_default(|fs| fs.install_mirrors.clone());
 
         let malware_settings = MalwareCheckSettings::resolve(filesystem.as_ref(), &environment);
         let settings =
@@ -2062,8 +2014,7 @@ impl LockSettings {
 
         let filesystem_install_mirrors = filesystem
             .as_ref()
-            .map(|fs| fs.install_mirrors.clone())
-            .unwrap_or_default();
+            .map_or_default(|fs| fs.install_mirrors.clone());
 
         // Resolve flags from CLI and environment variables.
         let locked = resolve_lock_check(
@@ -2122,11 +2073,11 @@ impl UpgradeSettings {
     ) -> anyhow::Result<Self> {
         let filesystem_install_mirrors = filesystem
             .as_ref()
-            .map(|fs| fs.install_mirrors.clone())
-            .unwrap_or_default();
+            .map_or_default(|fs| fs.install_mirrors.clone());
         let (packages, exclude, options) =
             upgrade_options(args, configured_indexes(filesystem.as_ref()))?;
-        let mut settings = combine_resolver_settings(options, filesystem, &environment);
+        let mut settings =
+            combine_resolver_installer_settings(options, filesystem, &environment)?.resolver;
         settings.upgrade = if packages.is_empty() {
             Upgrade::default()
         } else {
@@ -2186,8 +2137,7 @@ impl MetadataSettings {
 
         let filesystem_install_mirrors = filesystem
             .as_ref()
-            .map(|fs| fs.install_mirrors.clone())
-            .unwrap_or_default();
+            .map_or_default(|fs| fs.install_mirrors.clone());
 
         // Resolve flags from CLI and environment variables.
         let locked = resolve_lock_check(locked, no_locked, LockedFlag::Locked, environment.locked);
@@ -2395,8 +2345,7 @@ impl AddSettings {
 
         let filesystem_install_mirrors = filesystem
             .as_ref()
-            .map(|fs| fs.install_mirrors.clone())
-            .unwrap_or_default();
+            .map_or_default(|fs| fs.install_mirrors.clone());
 
         let bounds = bounds.or(filesystem.as_ref().and_then(|fs| fs.add.add_bounds));
         let lfs = GitLfsSetting::new(lfs.then_some(true), environment.lfs);
@@ -2487,7 +2436,7 @@ impl AddSettings {
             extras: extra.unwrap_or_default(),
             refresh,
             indexes,
-            settings: combine_resolver_installer_settings(options, filesystem, &environment),
+            settings: combine_resolver_installer_settings(options, filesystem, &environment)?,
             install_mirrors: environment
                 .install_mirrors
                 .combine(filesystem_install_mirrors),
@@ -2556,8 +2505,7 @@ impl RemoveSettings {
 
         let filesystem_install_mirrors = filesystem
             .as_ref()
-            .map(|fs| fs.install_mirrors.clone())
-            .unwrap_or_default();
+            .map_or_default(|fs| fs.install_mirrors.clone());
 
         let packages = packages
             .into_iter()
@@ -2650,8 +2598,7 @@ impl VersionSettings {
 
         let filesystem_install_mirrors = filesystem
             .as_ref()
-            .map(|fs| fs.install_mirrors.clone())
-            .unwrap_or_default();
+            .map_or_default(|fs| fs.install_mirrors.clone());
 
         // Resolve flags from CLI and environment variables.
         let locked = resolve_lock_check(locked, no_locked, LockedFlag::Locked, environment.locked);
@@ -2751,8 +2698,7 @@ impl TreeSettings {
 
         let filesystem_install_mirrors = filesystem
             .as_ref()
-            .map(|fs| fs.install_mirrors.clone())
-            .unwrap_or_default();
+            .map_or_default(|fs| fs.install_mirrors.clone());
 
         // Resolve flags from CLI and environment variables.
         let locked = resolve_lock_check(locked, no_locked, LockedFlag::Locked, environment.locked);
@@ -2895,8 +2841,7 @@ impl ExportSettings {
         } = args;
         let filesystem_install_mirrors = filesystem
             .as_ref()
-            .map(|fs| fs.install_mirrors.clone())
-            .unwrap_or_default();
+            .map_or_default(|fs| fs.install_mirrors.clone());
 
         // Resolve flags from CLI and environment variables.
         let locked = resolve_lock_check(locked, no_locked, LockedFlag::Locked, environment.locked);
@@ -3106,8 +3051,7 @@ impl CheckSettings {
 
         let filesystem_install_mirrors = filesystem
             .as_ref()
-            .map(|fs| fs.install_mirrors.clone())
-            .unwrap_or_default();
+            .map_or_default(|fs| fs.install_mirrors.clone());
 
         let locked = resolve_lock_check(locked, no_locked, LockedFlag::Locked, environment.locked);
         let frozen = resolve_frozen(frozen, no_frozen, FrozenFlag::Frozen, environment.frozen);
@@ -3237,8 +3181,7 @@ impl AuditSettings {
 
         let filesystem_install_mirrors = filesystem
             .as_ref()
-            .map(|fs| fs.install_mirrors.clone())
-            .unwrap_or_default();
+            .map_or_default(|fs| fs.install_mirrors.clone());
 
         let filesystem_audit = filesystem
             .as_ref()
@@ -3382,7 +3325,7 @@ impl PipCompileSettings {
     pub fn resolve(
         args: PipCompileArgs,
         filesystem: Option<FilesystemOptions>,
-        environment: &EnvironmentOptions,
+        environment: EnvironmentOptions,
     ) -> anyhow::Result<Self> {
         let PipCompileArgs {
             src_file,
@@ -3420,10 +3363,7 @@ impl PipCompileSettings {
             no_system,
             generate_hashes,
             no_generate_hashes,
-            no_build,
             build,
-            no_binary,
-            only_binary,
             python_version,
             python_platform,
             universal,
@@ -3523,7 +3463,7 @@ impl PipCompileSettings {
                     "require-build-hashes",
                 )?,
                 filesystem.as_ref(),
-                environment,
+                &environment,
             ),
             overrides: requirement_files(overrides, environment.overrides.clone()),
             excludes: requirement_files(excludes, environment.excludes.clone()),
@@ -3538,10 +3478,7 @@ impl PipCompileSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
-                    no_build: flag(no_build, build, "build")?,
-                    no_binary,
-                    only_binary,
+                    system: SystemPythonArgs { system, no_system }.resolve()?,
                     extra,
                     all_extras: flag(all_extras, no_all_extras, "all-extras")?,
                     no_deps: flag(no_deps, deps, "deps")?,
@@ -3577,11 +3514,12 @@ impl PipCompileSettings {
                     annotation_style,
                     torch_backend,
                     ..resolver.into_pip_options(configured_indexes(filesystem.as_ref()))?
-                },
+                }
+                .combine(PipOptions::try_from(build)?),
                 torch_backend_index,
                 filesystem,
                 environment,
-            ),
+            )?,
         })
     }
 }
@@ -3604,7 +3542,7 @@ impl PipSyncSettings {
     pub fn resolve(
         args: Box<PipSyncArgs>,
         filesystem: Option<FilesystemOptions>,
-        environment: &EnvironmentOptions,
+        environment: EnvironmentOptions,
     ) -> anyhow::Result<Self> {
         let PipSyncArgs {
             src_file,
@@ -3618,26 +3556,16 @@ impl PipSyncSettings {
             group,
             installer,
             refresh,
-            hash_checking:
-                HashCheckingArgs {
-                    require_hashes,
-                    no_require_hashes,
-                    verify_hashes,
-                    no_verify_hashes,
-                },
+            hash_checking,
             python,
             system,
             no_system,
             break_system_packages,
-            no_break_system_packages,
             target,
             prefix,
             allow_empty_requirements,
             no_allow_empty_requirements,
-            no_build,
             build,
-            no_binary,
-            only_binary,
             python_version,
             python_platform,
             strict,
@@ -3664,7 +3592,7 @@ impl PipSyncSettings {
                     "require-build-hashes",
                 )?,
                 filesystem.as_ref(),
-                environment,
+                &environment,
             ),
             dry_run: if check {
                 DryRun::Check
@@ -3676,19 +3604,12 @@ impl PipSyncSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
-                    break_system_packages: flag(
-                        break_system_packages,
-                        no_break_system_packages,
-                        "break-system-packages",
-                    )?,
+                    system: SystemPythonArgs { system, no_system }.resolve()?,
+                    break_system_packages: break_system_packages.resolve()?,
                     target,
                     prefix,
-                    require_hashes: flag(require_hashes, no_require_hashes, "require-hashes")?,
-                    verify_hashes: flag(verify_hashes, no_verify_hashes, "verify-hashes")?,
-                    no_build: flag(no_build, build, "build")?,
-                    no_binary,
-                    only_binary,
+                    require_hashes: hash_checking.require_hashes()?,
+                    verify_hashes: hash_checking.verify_hashes()?,
                     allow_empty_requirements: flag(
                         allow_empty_requirements,
                         no_allow_empty_requirements,
@@ -3702,11 +3623,12 @@ impl PipSyncSettings {
                     group: Some(group),
                     torch_backend,
                     ..installer.into_pip_options(configured_indexes(filesystem.as_ref()))?
-                },
+                }
+                .combine(PipOptions::try_from(build)?),
                 torch_backend_index,
                 filesystem,
                 environment,
-            ),
+            )?,
         })
     }
 }
@@ -3739,7 +3661,7 @@ impl PipInstallSettings {
     pub fn resolve(
         args: PipInstallArgs,
         filesystem: Option<FilesystemOptions>,
-        environment: &EnvironmentOptions,
+        environment: EnvironmentOptions,
     ) -> anyhow::Result<Self> {
         let PipInstallArgs {
             package,
@@ -3764,24 +3686,14 @@ impl PipInstallSettings {
             no_deps,
             deps,
             group,
-            hash_checking:
-                HashCheckingArgs {
-                    require_hashes,
-                    no_require_hashes,
-                    verify_hashes,
-                    no_verify_hashes,
-                },
+            hash_checking,
             python,
             system,
             no_system,
             break_system_packages,
-            no_break_system_packages,
             target,
             prefix,
-            no_build,
             build,
-            no_binary,
-            only_binary,
             python_version,
             python_platform,
             inexact,
@@ -3859,7 +3771,7 @@ impl PipInstallSettings {
                     "require-build-hashes",
                 )?,
                 filesystem.as_ref(),
-                environment,
+                &environment,
             ),
             dry_run: if check {
                 DryRun::Check
@@ -3888,17 +3800,10 @@ impl PipInstallSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
-                    break_system_packages: flag(
-                        break_system_packages,
-                        no_break_system_packages,
-                        "break-system-packages",
-                    )?,
+                    system: SystemPythonArgs { system, no_system }.resolve()?,
+                    break_system_packages: break_system_packages.resolve()?,
                     target,
                     prefix,
-                    no_build: flag(no_build, build, "build")?,
-                    no_binary,
-                    only_binary,
                     strict: flag(strict, no_strict, "strict")?,
                     extra,
                     all_extras: flag(all_extras, no_all_extras, "all-extras")?,
@@ -3906,15 +3811,16 @@ impl PipInstallSettings {
                     no_deps: flag(no_deps, deps, "deps")?,
                     python_version,
                     python_platform,
-                    require_hashes: flag(require_hashes, no_require_hashes, "require-hashes")?,
-                    verify_hashes: flag(verify_hashes, no_verify_hashes, "verify-hashes")?,
+                    require_hashes: hash_checking.require_hashes()?,
+                    verify_hashes: hash_checking.verify_hashes()?,
                     torch_backend,
                     ..installer.into_pip_options(configured_indexes(filesystem.as_ref()))?
-                },
+                }
+                .combine(PipOptions::try_from(build)?),
                 torch_backend_index,
                 filesystem,
                 environment,
-            ),
+            )?,
         })
     }
 }
@@ -3933,7 +3839,7 @@ impl PipUninstallSettings {
     pub fn resolve(
         args: PipUninstallArgs,
         filesystem: Option<FilesystemOptions>,
-        environment: &EnvironmentOptions,
+        environment: EnvironmentOptions,
     ) -> anyhow::Result<Self> {
         let PipUninstallArgs {
             package,
@@ -3943,7 +3849,6 @@ impl PipUninstallSettings {
             system,
             no_system,
             break_system_packages,
-            no_break_system_packages,
             target,
             prefix,
             dry_run,
@@ -3957,12 +3862,8 @@ impl PipUninstallSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
-                    break_system_packages: flag(
-                        break_system_packages,
-                        no_break_system_packages,
-                        "break-system-packages",
-                    )?,
+                    system: SystemPythonArgs { system, no_system }.resolve()?,
+                    break_system_packages: break_system_packages.resolve()?,
                     target,
                     prefix,
                     keyring_provider,
@@ -3971,7 +3872,7 @@ impl PipUninstallSettings {
                 None,
                 filesystem,
                 environment,
-            ),
+            )?,
         })
     }
 }
@@ -3990,7 +3891,7 @@ impl PipFreezeSettings {
     pub fn resolve(
         args: PipFreezeArgs,
         filesystem: Option<FilesystemOptions>,
-        environment: &EnvironmentOptions,
+        environment: EnvironmentOptions,
     ) -> anyhow::Result<Self> {
         let PipFreezeArgs {
             exclude_editable,
@@ -4013,7 +3914,7 @@ impl PipFreezeSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: SystemPythonArgs { system, no_system }.resolve()?,
                     strict: flag(strict, no_strict, "strict")?,
                     target,
                     prefix,
@@ -4022,7 +3923,7 @@ impl PipFreezeSettings {
                 None,
                 filesystem,
                 environment,
-            ),
+            )?,
         })
     }
 }
@@ -4042,7 +3943,7 @@ impl PipListSettings {
     pub fn resolve(
         args: PipListArgs,
         filesystem: Option<FilesystemOptions>,
-        environment: &EnvironmentOptions,
+        environment: EnvironmentOptions,
     ) -> anyhow::Result<Self> {
         let PipListArgs {
             editable,
@@ -4070,7 +3971,7 @@ impl PipListSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: SystemPythonArgs { system, no_system }.resolve()?,
                     strict: flag(strict, no_strict, "strict")?,
                     target,
                     prefix,
@@ -4079,7 +3980,7 @@ impl PipListSettings {
                 None,
                 filesystem,
                 environment,
-            ),
+            )?,
         })
     }
 }
@@ -4097,7 +3998,7 @@ impl PipShowSettings {
     pub fn resolve(
         args: PipShowArgs,
         filesystem: Option<FilesystemOptions>,
-        environment: &EnvironmentOptions,
+        environment: EnvironmentOptions,
     ) -> anyhow::Result<Self> {
         let PipShowArgs {
             package,
@@ -4118,7 +4019,7 @@ impl PipShowSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: SystemPythonArgs { system, no_system }.resolve()?,
                     strict: flag(strict, no_strict, "strict")?,
                     target,
                     prefix,
@@ -4127,7 +4028,7 @@ impl PipShowSettings {
                 None,
                 filesystem,
                 environment,
-            ),
+            )?,
         })
     }
 }
@@ -4150,7 +4051,7 @@ impl PipTreeSettings {
     pub fn resolve(
         args: PipTreeArgs,
         filesystem: Option<FilesystemOptions>,
-        environment: &EnvironmentOptions,
+        environment: EnvironmentOptions,
     ) -> anyhow::Result<Self> {
         let PipTreeArgs {
             show_version_specifiers,
@@ -4175,14 +4076,14 @@ impl PipTreeSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: SystemPythonArgs { system, no_system }.resolve()?,
                     strict: flag(strict, no_strict, "strict")?,
                     ..fetch.into_pip_options(configured_indexes(filesystem.as_ref()))?
                 },
                 None,
                 filesystem,
                 environment,
-            ),
+            )?,
         })
     }
 }
@@ -4198,7 +4099,7 @@ impl PipCheckSettings {
     pub fn resolve(
         args: PipCheckArgs,
         filesystem: Option<FilesystemOptions>,
-        environment: &EnvironmentOptions,
+        environment: EnvironmentOptions,
     ) -> anyhow::Result<Self> {
         let PipCheckArgs {
             python,
@@ -4212,7 +4113,7 @@ impl PipCheckSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
+                    system: SystemPythonArgs { system, no_system }.resolve()?,
                     python_version,
                     python_platform,
                     ..PipOptions::default()
@@ -4220,7 +4121,7 @@ impl PipCheckSettings {
                 None,
                 filesystem,
                 environment,
-            ),
+            )?,
         })
     }
 }
@@ -4268,13 +4169,7 @@ impl BuildSettings {
             force_pep517,
             clear,
             build_constraints,
-            hash_checking:
-                HashCheckingArgs {
-                    require_hashes,
-                    no_require_hashes,
-                    verify_hashes,
-                    no_verify_hashes,
-                },
+            hash_checking,
             build_logs,
             no_build_logs,
             create_gitignore,
@@ -4328,8 +4223,8 @@ impl BuildSettings {
             ),
             build_constraints_from_workspace,
             hash_checking: HashCheckingMode::from_args(
-                flag(require_hashes, no_require_hashes, "require-hashes")?,
-                flag(verify_hashes, no_verify_hashes, "verify-hashes")?,
+                hash_checking.require_hashes()?,
+                hash_checking.verify_hashes()?,
             ),
             python: python.and_then(Maybe::into_option),
             refresh: Refresh::try_from(refresh)?,
@@ -4364,12 +4259,10 @@ impl VenvSettings {
     pub fn resolve(
         args: VenvArgs,
         filesystem: Option<FilesystemOptions>,
-        environment: &EnvironmentOptions,
+        environment: EnvironmentOptions,
     ) -> anyhow::Result<Self> {
         let VenvArgs {
             python,
-            system,
-            no_system,
             seed,
             allow_existing,
             clear,
@@ -4432,7 +4325,6 @@ impl VenvSettings {
             settings: PipSettings::combine(
                 PipOptions {
                     python: python.and_then(Maybe::into_option),
-                    system: flag(system, no_system, "system")?,
                     index_strategy,
                     keyring_provider,
                     exclude_newer,
@@ -4444,8 +4336,33 @@ impl VenvSettings {
                 None,
                 filesystem,
                 environment,
-            ),
+            )?,
         })
+    }
+}
+
+impl HashCheckingArgs {
+    fn require_hashes(&self) -> Result<Option<bool>> {
+        flag(
+            self.require_hashes,
+            self.no_require_hashes,
+            "require-hashes",
+        )
+    }
+
+    fn verify_hashes(&self) -> Result<Option<bool>> {
+        flag(self.verify_hashes, self.no_verify_hashes, "verify-hashes")
+    }
+}
+
+impl BreakSystemPackagesArgs {
+    fn resolve(self) -> Result<Option<BreakSystemPackagesRequest>> {
+        let enabled = flag(
+            self.break_system_packages,
+            self.no_break_system_packages,
+            "break-system-packages",
+        )?;
+        Ok(enabled.map(BreakSystemPackagesRequest::from))
     }
 }
 
@@ -4469,6 +4386,69 @@ fn resolve_pip_build_hash_checking(
     )
 }
 
+/// Return whether the CLI overrides the defaults for `--no-binary` or `--only-binary`.
+///
+/// `:all:` and `:none:` replace the defaults from the environment and configuration.
+/// Package names alone extend them.
+fn overrides_pip_build_defaults(specifiers: &[PackageNameSpecifier]) -> bool {
+    specifiers.iter().any(|specifier| match specifier {
+        PackageNameSpecifier::All | PackageNameSpecifier::None => true,
+        PackageNameSpecifier::Package(_) => false,
+    })
+}
+
+fn resolve_pip_no_binary(
+    no_binary: Option<Vec<PackageNameSpecifier>>,
+    environment_packages: Option<Vec<PackageName>>,
+    configured: NoBinary,
+) -> Result<NoBinary> {
+    let Some(specifiers) = no_binary else {
+        return Ok(configured);
+    };
+    // With `UV_NO_BINARY_PACKAGE=foo`, `--no-binary bar` keeps the wheel ban for `foo`,
+    // but `--no-binary :none:,bar` clears it. Check for the reset before
+    // `NoBinary::from_pip_args` turns both arguments into the same list.
+    let defaults = if overrides_pip_build_defaults(&specifiers) {
+        NoBinary::None
+    } else {
+        match parse_boolish_environment_variable(EnvVars::UV_NO_BINARY)? {
+            Some(true) => NoBinary::All,
+            Some(false) => NoBinary::None,
+            None => NoBinary::from_args(None, environment_packages.unwrap_or_default())
+                .combine(configured),
+        }
+    };
+    Ok(NoBinary::from_pip_args(specifiers).combine(defaults))
+}
+
+fn resolve_pip_no_build(
+    no_build: Option<bool>,
+    only_binary: Option<Vec<PackageNameSpecifier>>,
+    environment_packages: Option<Vec<PackageName>>,
+    configured: NoBuild,
+) -> Result<NoBuild> {
+    if let Some(no_build) = no_build {
+        return Ok(NoBuild::from_pip_args(
+            only_binary.unwrap_or_default(),
+            no_build,
+        ));
+    }
+    let Some(specifiers) = only_binary else {
+        return Ok(configured);
+    };
+    let defaults = if overrides_pip_build_defaults(&specifiers) {
+        NoBuild::None
+    } else {
+        match parse_boolish_environment_variable(EnvVars::UV_NO_BUILD)? {
+            Some(true) => NoBuild::All,
+            Some(false) => NoBuild::None,
+            None => NoBuild::from_args(None, environment_packages.unwrap_or_default())
+                .combine(configured),
+        }
+    };
+    Ok(NoBuild::from_pip_args(specifiers, false).combine(defaults))
+}
+
 /// Return the indexes from the effective filesystem configuration.
 fn configured_indexes(filesystem: Option<&FilesystemOptions>) -> &[Index] {
     filesystem
@@ -4483,45 +4463,8 @@ fn resolve_resolver_settings(
     filesystem: Option<FilesystemOptions>,
     environment: &EnvironmentOptions,
 ) -> Result<ResolverSettings> {
-    let args = resolver_options(args, build, configured_indexes(filesystem.as_ref()))?;
-
-    Ok(combine_resolver_settings(args, filesystem, environment))
-}
-
-/// Resolve the [`ResolverSettings`] from the CLI and filesystem configuration.
-fn combine_resolver_settings(
-    mut args: ResolverOptions,
-    filesystem: Option<FilesystemOptions>,
-    environment: &EnvironmentOptions,
-) -> ResolverSettings {
-    args.require_build_hashes = args
-        .require_build_hashes
-        .or(environment.require_build_hashes);
-    args.no_binary_package = args
-        .no_binary_package
-        .or(environment.no_binary_package.clone());
-    args.no_build_package = args
-        .no_build_package
-        .or(environment.no_build_package.clone());
-    args.no_sources_package = args
-        .no_sources_package
-        .or(environment.no_sources_package.clone());
-
-    // The problem is that for `upgrade`... we want to combine the two `Upgrade` structs,
-    // not the individual fields.
-    let options = args.combine(ResolverOptions::from(
-        filesystem
-            .map(FilesystemOptions::into_options)
-            .map(|options| options.top_level)
-            .unwrap_or_default(),
-    ));
-
-    ResolverSettings {
-        torch_backend_index: environment.torch_backend_index.clone(),
-        cuda_driver_version: environment.cuda_driver_version.clone(),
-        amd_gpu_architecture: environment.amd_gpu_architecture,
-        ..ResolverSettings::from(options)
-    }
+    let options = resolver_options(args, build, configured_indexes(filesystem.as_ref()))?;
+    Ok(combine_resolver_installer_settings(options, filesystem, environment)?.resolver)
 }
 
 /// Resolve the [`ResolverInstallerSettings`] from CLI, environment, and filesystem options.
@@ -4533,11 +4476,7 @@ fn resolve_resolver_installer_settings(
 ) -> Result<ResolverInstallerSettings> {
     let args = resolver_installer_options(args, build, configured_indexes(filesystem.as_ref()))?;
 
-    Ok(combine_resolver_installer_settings(
-        args,
-        filesystem,
-        environment,
-    ))
+    combine_resolver_installer_settings(args, filesystem, environment)
 }
 
 /// Reconcile the [`ResolverInstallerSettings`] from the CLI and filesystem configuration.
@@ -4545,18 +4484,10 @@ fn combine_resolver_installer_settings(
     args: ResolverInstallerOptions,
     filesystem: Option<FilesystemOptions>,
     environment: &EnvironmentOptions,
-) -> ResolverInstallerSettings {
-    let options = resolver_installer_options_with_environment(args, environment).combine(
-        ResolverInstallerOptions::from(
-            filesystem
-                .map(FilesystemOptions::into_options)
-                .map(|options| options.top_level)
-                .unwrap_or_default(),
-        ),
-    );
-
-    let base = ResolverInstallerSettings::from(options);
-    ResolverInstallerSettings {
+) -> Result<ResolverInstallerSettings> {
+    let options = combine_resolver_installer_options(args, filesystem, environment);
+    let base = ResolverInstallerSettings::try_from(options)?;
+    Ok(ResolverInstallerSettings {
         resolver: ResolverSettings {
             torch_backend_index: environment.torch_backend_index.clone(),
             cuda_driver_version: environment.cuda_driver_version.clone(),
@@ -4564,22 +4495,51 @@ fn combine_resolver_installer_settings(
             ..base.resolver
         },
         ..base
+    })
+}
+
+fn combine_resolver_installer_options(
+    args: ResolverInstallerOptions,
+    filesystem: Option<FilesystemOptions>,
+    environment: &EnvironmentOptions,
+) -> ResolverInstallerOptions {
+    let args = apply_resolver_installer_env_defaults(args, environment);
+    args.combine(configured_resolver_installer_options(
+        filesystem,
+        environment,
+    ))
+}
+
+fn configured_resolver_installer_options(
+    filesystem: Option<FilesystemOptions>,
+    environment: &EnvironmentOptions,
+) -> ResolverInstallerOptions {
+    let options = filesystem
+        .map(FilesystemOptions::into_options)
+        .map(|options| ResolverInstallerOptions::from(options.top_level))
+        .unwrap_or_default();
+    ResolverInstallerOptions {
+        indexes: environment.indexes.clone().combine(options.indexes),
+        ..options
     }
 }
 
-fn resolver_installer_options_with_environment(
+fn apply_resolver_installer_env_defaults(
     mut options: ResolverInstallerOptions,
     environment: &EnvironmentOptions,
 ) -> ResolverInstallerOptions {
+    options.variants_target = options
+        .variants_target
+        .or_else(|| environment.variants_target.clone());
     options.require_build_hashes = options
         .require_build_hashes
         .or(environment.require_build_hashes);
     options.no_binary_package = options
         .no_binary_package
-        .or(environment.no_binary_package.clone());
+        .combine(environment.no_binary_package.clone().map(Into::into));
     options.no_build_package = options
         .no_build_package
-        .or(environment.no_build_package.clone());
+        .combine(environment.no_build_package.clone().map(Into::into));
     options.no_sources_package = options
         .no_sources_package
         .or(environment.no_sources_package.clone());
@@ -4592,13 +4552,13 @@ fn resolver_installer_options_with_environment(
 /// settings contained in the `[tool.uv.pip]` table.
 #[derive(Debug, Clone)]
 pub struct PipSettings {
-    pub index_locations: IndexLocations,
+    pub index_options: PipIndexOptions,
     pub python: Option<String>,
     pub install_mirrors: PythonInstallMirrors,
-    pub system: bool,
+    pub system: SystemPythonRequest,
     pub extras: ExtrasSpecification,
     pub groups: Vec<PipGroupName>,
-    pub break_system_packages: bool,
+    pub break_system_packages: BreakSystemPackagesRequest,
     pub target: Option<Target>,
     pub prefix: Option<Prefix>,
     pub index_strategy: IndexStrategy,
@@ -4617,6 +4577,7 @@ pub struct PipSettings {
     pub resolution: ResolutionMode,
     pub prerelease: Prerelease,
     pub fork_strategy: ForkStrategy,
+    pub variants_target: Option<SupportedVariantProperties>,
     pub dependency_metadata: DependencyMetadata,
     pub output_file: Option<PathBuf>,
     pub no_strip_extras: bool,
@@ -4638,8 +4599,8 @@ pub struct PipSettings {
     pub emit_marker_expression: bool,
     pub emit_index_annotation: bool,
     pub annotation_style: AnnotationStyle,
-    pub link_mode: LinkMode,
-    pub compile_bytecode: bool,
+    pub link_mode: Option<LinkMode>,
+    pub compile_bytecode: CompileBytecodeRequest,
     pub sources: NoSources,
     pub hash_checking: Option<HashCheckingMode>,
     pub upgrade: Upgrade,
@@ -4647,13 +4608,13 @@ pub struct PipSettings {
 }
 
 impl PipSettings {
-    /// Resolve the [`PipSettings`] from the CLI and filesystem configuration.
+    /// Resolve the [`PipSettings`] from the CLI, environment, and filesystem configuration.
     fn combine(
         args: PipOptions,
         torch_backend_index: Option<IndexUrl>,
         filesystem: Option<FilesystemOptions>,
-        environment: &EnvironmentOptions,
-    ) -> Self {
+        environment: EnvironmentOptions,
+    ) -> Result<Self> {
         let Options {
             top_level,
             pip,
@@ -4670,6 +4631,7 @@ impl PipSettings {
             target,
             prefix,
             index,
+            proxy_index,
             index_url,
             extra_index_url,
             no_index,
@@ -4732,6 +4694,7 @@ impl PipSettings {
 
         let ResolverInstallerSchema {
             index: top_level_index,
+            proxy_index: top_level_proxy_index,
             index_url: top_level_index_url,
             extra_index_url: top_level_extra_index_url,
             no_index: top_level_no_index,
@@ -4772,6 +4735,7 @@ impl PipSettings {
         //
         // For example, prefer `tool.uv.pip.index-url` over `tool.uv.index-url`.
         let index = index.combine(top_level_index);
+        let proxy_index = proxy_index.combine(top_level_proxy_index);
         let no_index = no_index.combine(top_level_no_index);
         let index_url = index_url.combine(top_level_index_url);
         let extra_index_url = extra_index_url.combine(top_level_extra_index_url);
@@ -4806,6 +4770,19 @@ impl PipSettings {
             .unwrap_or_default();
         let link_mode = link_mode.combine(top_level_link_mode);
         let compile_bytecode = compile_bytecode.combine(top_level_compile_bytecode);
+        let no_binary =
+            NoBinary::from_pip_args(no_binary.unwrap_or_default()).combine(NoBinary::from_args(
+                top_level_no_binary,
+                top_level_no_binary_package.unwrap_or_default(),
+            ));
+        let no_build = NoBuild::from_pip_args(
+            only_binary.unwrap_or_default(),
+            no_build.unwrap_or_default(),
+        )
+        .combine(NoBuild::from_args(
+            top_level_no_build,
+            top_level_no_build_package.unwrap_or_default(),
+        ));
         let no_sources = no_sources.combine(top_level_no_sources);
         let no_sources_package = no_sources_package.combine(top_level_no_sources_package);
         let upgrade = upgrade.combine(top_level_upgrade);
@@ -4817,25 +4794,26 @@ impl PipSettings {
             .no_sources_package
             .or(environment.no_sources_package.clone());
 
-        Self {
-            index_locations: IndexLocations::new(
+        // Keep all CLI indexes ahead of file-based indexes, including the legacy URL options.
+        let indexes = IndexOptions {
+            index: Some(
                 args.index
                     .into_iter()
                     .flatten()
                     .chain(args.extra_index_url.into_iter().flatten().map(Index::from))
                     .chain(args.index_url.into_iter().map(Index::from))
                     .chain(index.into_iter().flatten())
-                    .chain(extra_index_url.into_iter().flatten().map(Index::from))
-                    .chain(index_url.into_iter().map(Index::from))
                     .collect(),
-                args.find_links
-                    .combine(find_links)
-                    .into_iter()
-                    .flatten()
-                    .map(Index::from)
-                    .collect(),
-                args.no_index.combine(no_index).unwrap_or_default(),
             ),
+            extra_index_url,
+            index_url,
+            proxy_index: args.proxy_index.combine(proxy_index),
+            find_links: args.find_links.combine(find_links),
+            no_index: args.no_index.combine(no_index),
+        };
+
+        Ok(Self {
+            index_options: environment.pip_indexes(indexes)?,
             extras: ExtrasSpecification::from_args(
                 args.extra.combine(extra).unwrap_or_default(),
                 args.no_extra.combine(no_extra).unwrap_or_default(),
@@ -4861,6 +4839,7 @@ impl PipSettings {
                 .fork_strategy
                 .combine(fork_strategy)
                 .unwrap_or_default(),
+            variants_target: environment.variants_target,
             dependency_metadata: DependencyMetadata::from_entries(
                 args.dependency_metadata
                     .combine(dependency_metadata)
@@ -4924,7 +4903,7 @@ impl PipSettings {
                 .combine(config_settings_package)
                 .unwrap_or_default(),
             torch_backend: args.torch_backend.combine(torch_backend),
-            torch_backend_index: torch_backend_index.or(environment.torch_backend_index.clone()),
+            torch_backend_index: torch_backend_index.or(environment.torch_backend_index),
             cuda_driver_version: environment.cuda_driver_version.clone(),
             amd_gpu_architecture: environment.amd_gpu_architecture,
             python_version: args.python_version.combine(python_version),
@@ -4958,7 +4937,7 @@ impl PipSettings {
                 .emit_index_annotation
                 .combine(emit_index_annotation)
                 .unwrap_or_default(),
-            link_mode: args.link_mode.combine(link_mode).unwrap_or_default(),
+            link_mode: args.link_mode.combine(link_mode),
             hash_checking: HashCheckingMode::from_args(
                 args.require_hashes.combine(require_hashes),
                 args.verify_hashes.combine(verify_hashes),
@@ -5011,25 +4990,18 @@ impl PipSettings {
             ))
             .unwrap_or_default(),
             build_options: BuildOptions::new(
-                NoBinary::from_pip_args(args.no_binary.combine(no_binary).unwrap_or_default())
-                    .combine(NoBinary::from_args(
-                        top_level_no_binary,
-                        top_level_no_binary_package.unwrap_or_default(),
-                    )),
-                NoBuild::from_pip_args(
-                    args.only_binary.combine(only_binary).unwrap_or_default(),
-                    args.no_build.combine(no_build).unwrap_or_default(),
-                )
-                .combine(NoBuild::from_args(
-                    top_level_no_build,
-                    top_level_no_build_package.unwrap_or_default(),
-                )),
+                resolve_pip_no_binary(args.no_binary, environment.no_binary_package, no_binary)?,
+                resolve_pip_no_build(
+                    args.no_build,
+                    args.only_binary,
+                    environment.no_build_package,
+                    no_build,
+                )?,
             ),
             install_mirrors: environment
                 .install_mirrors
-                .clone()
                 .combine(filesystem_install_mirrors),
-        }
+        })
     }
 }
 
@@ -5047,6 +5019,7 @@ pub struct PublishSettings {
     // Both CLI and configuration.
     pub publish_url: SafeUrl,
     pub trusted_publishing: TrustedPublishing,
+    pub attestations: Attestations,
     pub keyring_provider: KeyringProviderType,
     pub check_url: Option<IndexUrl>,
 
@@ -5065,6 +5038,7 @@ impl fmt::Debug for PublishSettings {
             .field("no_attestations", &self.no_attestations)
             .field("publish_url", &self.publish_url)
             .field("trusted_publishing", &self.trusted_publishing)
+            .field("attestations", &self.attestations)
             .field("keyring_provider", &self.keyring_provider)
             .field("check_url", &self.check_url)
             .field("index_locations", &self.index_locations)
@@ -5074,7 +5048,11 @@ impl fmt::Debug for PublishSettings {
 
 impl PublishSettings {
     /// Resolve the [`PublishSettings`] from the CLI and filesystem configuration.
-    pub fn resolve(args: PublishArgs, filesystem: Option<FilesystemOptions>) -> Self {
+    pub fn resolve(
+        args: PublishArgs,
+        filesystem: Option<FilesystemOptions>,
+        environment: &EnvironmentOptions,
+    ) -> Result<Self> {
         let Options {
             publish, top_level, ..
         } = filesystem
@@ -5084,15 +5062,25 @@ impl PublishSettings {
         let PublishOptions {
             publish_url,
             trusted_publishing,
+            attestations,
             check_url,
         } = publish;
         let ResolverInstallerSchema {
             keyring_provider,
             index,
+            proxy_index,
             extra_index_url,
             index_url,
             ..
         } = top_level;
+
+        let indexes = IndexOptions {
+            index,
+            proxy_index,
+            extra_index_url,
+            index_url,
+            ..IndexOptions::default()
+        };
 
         // Tokens are encoded in the same way as username/password
         let (username, password) = if let Some(token) = args.token {
@@ -5101,7 +5089,19 @@ impl PublishSettings {
             (args.username, args.password)
         };
 
-        Self {
+        let attestations = args.attestations.combine(attestations);
+        let attestations = if args.no_attestations {
+            Attestations::Never
+        } else if uv_preview::is_enabled(PreviewFeature::PypiAttestations) {
+            attestations.unwrap_or_default()
+        } else {
+            if attestations.is_some_and(|policy| policy != Attestations::Never) {
+                bail!("Generating attestations requires `--preview-features pypi-attestations`");
+            }
+            Attestations::Never
+        };
+
+        Ok(Self {
             files: args.files,
             username,
             password,
@@ -5115,23 +5115,21 @@ impl PublishSettings {
                 .trusted_publishing
                 .combine(trusted_publishing)
                 .unwrap_or_default(),
+            attestations,
             keyring_provider: args
                 .keyring_provider
                 .combine(keyring_provider)
                 .unwrap_or_default(),
-            check_url: args.check_url.combine(check_url),
+            // `--check-url` and `UV_PUBLISH_CHECK_URL` are parsed before `--directory` takes
+            // effect, so resolve local paths again in the new working directory.
+            check_url: args
+                .check_url
+                .map(|url| url.relative_to(&current_dir()?))
+                .transpose()?
+                .combine(check_url),
             index: args.index,
-            index_locations: IndexLocations::new(
-                index
-                    .into_iter()
-                    .flatten()
-                    .chain(extra_index_url.into_iter().flatten().map(Index::from))
-                    .chain(index_url.into_iter().map(Index::from))
-                    .collect(),
-                Vec::new(),
-                false,
-            ),
-        }
+            index_locations: environment.resolve_index_locations(indexes)?,
+        })
     }
 }
 

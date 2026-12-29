@@ -6,7 +6,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use fs_err::{File, OpenOptions};
-use uv_cache::Cache;
+use uv_cache::{Cache, Error};
 
 /// Return the file's metadata after syncing its allocated blocks.
 fn synced_metadata(path: &Path) -> io::Result<Metadata> {
@@ -17,15 +17,17 @@ fn synced_metadata(path: &Path) -> io::Result<Metadata> {
 }
 
 #[test]
-fn remove_path_allocated_blocks() -> io::Result<()> {
+fn remove_path_allocated_blocks() -> Result<(), Error> {
     let cache = Cache::temp()?;
     let path = cache.root().join("cached.bin");
     fs_err::write(&path, [0])?;
-    // Some filesystems store small files inline without allocating a block.
+    // Some filesystems store small files inline without allocating a block. Skip the test
+    // if our one-byte file has no blocks to count.
     if synced_metadata(&path)?.blocks() == 0 {
         return Ok(());
     }
 
+    let cache = cache.into_cleanup(false)?;
     let summary = cache.remove_path(&path)?;
     assert_eq!(summary.num_files, 1);
     // File-length accounting would report one byte instead.
@@ -36,7 +38,7 @@ fn remove_path_allocated_blocks() -> io::Result<()> {
 }
 
 #[test]
-fn prune_sparse_file() -> io::Result<()> {
+fn prune_sparse_file() -> Result<(), Error> {
     let cache = Cache::temp()?;
     // Prune treats unknown top-level directories as stale cache buckets.
     let stale = cache.root().join("stale-v0");
@@ -50,12 +52,14 @@ fn prune_sparse_file() -> io::Result<()> {
     let sparse = nested.join("sparse.bin");
     File::create(&sparse)?.set_len(1024 * 1024)?;
     let sparse_metadata = synced_metadata(&sparse)?;
-    // Some filesystems, including HFS+, allocate the entire extended file.
+    // Some filesystems, including HFS+, allocate the entire file when it grows. Skip the
+    // test if there is no hole to distinguish allocated bytes from file length.
     if sparse_metadata.blocks() >= sparse_metadata.len() / 512 {
         return Ok(());
     }
 
     // File-length accounting would include the hole and report 1 MiB plus one byte.
+    let cache = cache.into_cleanup(false)?;
     let summary = cache.prune(false)?;
     assert_eq!(summary.num_files, 2);
     assert_eq!(summary.num_dirs, 2);
@@ -67,10 +71,9 @@ fn prune_sparse_file() -> io::Result<()> {
 }
 
 #[test]
-fn remove_path_retained_hardlink() -> io::Result<()> {
+fn remove_path_retained_hardlink() -> Result<(), Error> {
     let root = tempfile::tempdir()?;
-    let cache = Cache::from_path(root.path().join("cache"));
-    fs_err::create_dir(cache.root())?;
+    let cache = Cache::temp()?;
 
     let retained = root.path().join("retained.bin");
     fs_err::write(&retained, vec![0; 1024 * 1024])?;
@@ -79,6 +82,7 @@ fn remove_path_retained_hardlink() -> io::Result<()> {
     fs_err::hard_link(&retained, &cached)?;
 
     // Ignoring the remaining hardlink would report the file's allocated bytes instead of zero.
+    let cache = cache.into_cleanup(false)?;
     let summary = cache.remove_path(&cached)?;
     assert_eq!(summary.num_files, 1);
     assert_eq!(summary.coarse_bytes, 0);
@@ -89,7 +93,7 @@ fn remove_path_retained_hardlink() -> io::Result<()> {
 }
 
 #[test]
-fn prune_hardlinks_once() -> io::Result<()> {
+fn prune_hardlinks_once() -> Result<(), Error> {
     let cache = Cache::temp()?;
     let first = cache.root().join("stale-v0");
     let second = cache.root().join("stale-v1");
@@ -106,6 +110,7 @@ fn prune_hardlinks_once() -> io::Result<()> {
     fs_err::hard_link(&original, second.join("cached.bin"))?;
 
     // Counting each path separately would report at least 2 MiB.
+    let cache = cache.into_cleanup(false)?;
     let summary = cache.prune(false)?;
     assert_eq!(summary.num_files, 2);
     assert_eq!(summary.num_dirs, 2);

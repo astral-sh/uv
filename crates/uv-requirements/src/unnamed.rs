@@ -11,9 +11,9 @@ use url::Host;
 use uv_distribution::{DistributionDatabase, Reporter};
 use uv_distribution_filename::{DistExtension, SourceDistFilename, WheelFilename};
 use uv_distribution_types::{
-    BuildableSource, DirectSourceUrl, DirectorySourceUrl, GitDirectorySourceUrl, GitPathSourceUrl,
-    Identifier, PathSourceUrl, RemoteSource, Requirement, SourceUrl, UnresolvedRequirement,
-    UnresolvedRequirementSpecification,
+    ArchiveHashOptions, BuildableSource, DirectSourceUrl, DirectorySourceUrl,
+    GitDirectorySourceUrl, GitPathSourceUrl, Identifier, PathSourceUrl, RemoteSource, Requirement,
+    SourceUrl, UnresolvedRequirement, UnresolvedRequirementSpecification,
 };
 use uv_fs::Simplified;
 use uv_normalize::PackageName;
@@ -213,7 +213,10 @@ impl<'a, Context: BuildContext> NamedRequirementsResolver<'a, Context> {
                 // Attempt to read a `setup.cfg` from the directory.
                 if let Ok(contents) =
                     fs_err::read_to_string(parsed_directory_url.install_path.join("setup.cfg"))
-                    && let Ok(setup_cfg) = Options::default().case_sensitive(true).parse(&contents)
+                    && let Ok(setup_cfg) = Options::default()
+                        .case_sensitive(true)
+                        .universal_newlines(true)
+                        .parse(&contents)
                     && let Some(name) = setup_cfg.get("metadata", "name")
                     && let Ok(name) = PackageName::from_str(name)
                 {
@@ -299,7 +302,10 @@ impl<'a, Context: BuildContext> NamedRequirementsResolver<'a, Context> {
                 archive.metadata.name.clone()
             } else {
                 // Run the PEP 517 build process to extract metadata from the source distribution.
-                let hashes = hasher.metadata_policy_for_url(source.url());
+                let hashes = ArchiveHashOptions {
+                    expected: hasher.expected_for_url(source.url()),
+                    output: hasher.output(),
+                };
                 let source = BuildableSource::Url(source);
                 let archive = database
                     .build_wheel_metadata(&source, hashes)

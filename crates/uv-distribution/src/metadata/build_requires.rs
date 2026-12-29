@@ -13,6 +13,7 @@ use uv_workspace::{
     DiscoveryOptions, MemberDiscovery, ProjectWorkspace, Workspace, WorkspaceCache,
 };
 
+use crate::metadata::lowering::ProjectIndexes;
 use crate::metadata::{LoweredRequirement, MetadataError};
 
 /// Lowered requirements from a `[build-system.requires]` field in a `pyproject.toml` file.
@@ -92,20 +93,11 @@ impl BuildRequires {
         workspace_cache: &WorkspaceCache,
         credentials_cache: &CredentialsCache,
     ) -> Result<Self, MetadataError> {
-        // Collect any `tool.uv.index` entries.
-        let empty = vec![];
-        let project_indexes = if sources.all() {
-            &empty
-        } else {
-            project_workspace
-                .current_project()
-                .pyproject_toml()
-                .tool
-                .as_ref()
-                .and_then(|tool| tool.uv.as_ref())
-                .and_then(|uv| uv.index.as_deref())
-                .unwrap_or(&empty)
-        };
+        let indexes = ProjectIndexes::new(
+            project_workspace.current_project().pyproject_toml(),
+            project_workspace.workspace(),
+            locations,
+        );
 
         // Collect any `tool.uv.sources` and `tool.uv.dev_dependencies` from `pyproject.toml`.
         let empty = BTreeMap::default();
@@ -139,10 +131,9 @@ impl BuildRequires {
                     metadata.name.as_ref(),
                     project_workspace.project_root(),
                     project_sources,
-                    project_indexes,
+                    &indexes,
                     extra.as_deref(),
                     None,
-                    locations,
                     project_workspace.workspace(),
                     None,
                     editable,
@@ -178,15 +169,7 @@ impl BuildRequires {
         workspace_cache: &WorkspaceCache,
         credentials_cache: &CredentialsCache,
     ) -> Result<Self, MetadataError> {
-        // Collect any `tool.uv.index` entries.
-        let empty = vec![];
-        let project_indexes = workspace
-            .pyproject_toml()
-            .tool
-            .as_ref()
-            .and_then(|tool| tool.uv.as_ref())
-            .and_then(|uv| uv.index.as_deref())
-            .unwrap_or(&empty);
+        let indexes = ProjectIndexes::new(workspace.pyproject_toml(), workspace, locations);
 
         // Collect any `tool.uv.sources` and `tool.uv.dev_dependencies` from `pyproject.toml`.
         let empty = BTreeMap::default();
@@ -215,10 +198,9 @@ impl BuildRequires {
                     None,
                     workspace.install_path(),
                     project_sources,
-                    project_indexes,
+                    &indexes,
                     extra.as_deref(),
                     None,
-                    locations,
                     workspace,
                     None,
                     true,
@@ -270,14 +252,8 @@ impl LoweredExtraBuildDependencies {
     ) -> Result<Self, MetadataError> {
         match source_strategy {
             NoSources::None => {
-                // Collect project sources and indexes
-                let project_indexes = workspace
-                    .pyproject_toml()
-                    .tool
-                    .as_ref()
-                    .and_then(|tool| tool.uv.as_ref())
-                    .and_then(|uv| uv.index.as_deref())
-                    .unwrap_or(&[]);
+                let indexes =
+                    ProjectIndexes::new(workspace.pyproject_toml(), workspace, index_locations);
 
                 let empty_sources = BTreeMap::default();
                 let project_sources = workspace
@@ -306,10 +282,9 @@ impl LoweredExtraBuildDependencies {
                                 None,
                                 workspace.install_path(),
                                 project_sources,
-                                project_indexes,
+                                &indexes,
                                 extra.as_deref(),
                                 None,
-                                index_locations,
                                 workspace,
                                 None,
                                 true,

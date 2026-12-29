@@ -17,6 +17,7 @@ use uv_pypi_types::ConflictItemRef;
 
 use crate::python_requirement::PythonRequirement;
 use crate::resolver::environment::ResolverEnvironment;
+use crate::resolver::expansion::{CheckRecorder, RequirementCheck};
 
 /// The dependency scope whose requirements are being expanded.
 #[derive(Clone, Copy)]
@@ -65,7 +66,7 @@ pub(super) struct RequirementExpander<'a> {
     modifiers: &'a DependencyModifiers,
     env: &'a ResolverEnvironment,
     python_requirement: &'a PythonRequirement,
-    python_marker: MarkerTree,
+    recorder: Option<&'a CheckRecorder>,
 }
 
 impl<'a> RequirementExpander<'a> {
@@ -80,8 +81,73 @@ impl<'a> RequirementExpander<'a> {
             modifiers,
             env,
             python_requirement,
-            python_marker: python_requirement.to_marker_tree(),
+            recorder: None,
         }
+    }
+
+    pub(super) fn with_recorder(self, recorder: &'a CheckRecorder) -> Self {
+        Self {
+            recorder: Some(recorder),
+            ..self
+        }
+    }
+
+    /// In a platform-specific resolution we evaluate markers against a concrete
+    /// environment. Those evaluations aren't among the checks we record.
+    pub(super) fn is_universal(&self) -> bool {
+        self.env.marker_environment().is_none()
+    }
+
+    /// Does this fork make the same decisions as the fork that recorded these checks?
+    ///
+    /// Stop at the first disagreement. Subsequent checks may depend on an extra
+    /// that this fork would never activate.
+    pub(super) fn agrees_with(&self, checks: &[RequirementCheck]) -> bool {
+        checks.iter().all(|check| match *check {
+            RequirementCheck::RequiresPython { marker, included } => {
+                self.included_by_python(marker) == included
+            }
+            RequirementCheck::Marker { marker, included } => {
+                self.included_by_marker(marker) == included
+            }
+            RequirementCheck::Group {
+                ref group,
+                included,
+            } => self.included_by_group(group.as_ref()) == included,
+        })
+    }
+
+    fn included_by_python(&self, marker: MarkerTree) -> bool {
+        let included = !self.python_requirement.to_marker_tree().is_disjoint(marker);
+
+        if let Some(recorder) = self.recorder {
+            recorder.record(RequirementCheck::RequiresPython { marker, included });
+        }
+
+        included
+    }
+
+    fn included_by_marker(&self, marker: MarkerTree) -> bool {
+        let included = self.env.included_by_marker(marker);
+
+        if let Some(recorder) = self.recorder {
+            recorder.record(RequirementCheck::Marker { marker, included });
+        }
+
+        included
+    }
+
+    fn included_by_group(&self, group: ConflictItemRef<'_>) -> bool {
+        let included = self.env.included_by_group(group);
+
+        if let Some(recorder) = self.recorder {
+            recorder.record(RequirementCheck::Group {
+                group: group.to_owned(),
+                included,
+            });
+        }
+
+        included
     }
 
     /// Expand applicable dependencies, including recursively activated extras and constraints.
@@ -102,14 +168,13 @@ impl<'a> RequirementExpander<'a> {
         };
         if !dependencies
             .iter()
+            .chain(self.modifiers.scoped_overrides_for(name, version))
             .any(|requirement| name == &requirement.name && !requirement.extras.is_empty())
         {
             // If the project doesn't define any recursive dependencies, take the fast path.
             return Either::Left(requirements);
         }
 
-        let python_marker = self.python_marker;
-        let env = self.env;
         let mut requirements = requirements.collect::<Vec<_>>();
 
         // Transitively process all extras that are recursively included, starting with the current
@@ -157,8 +222,8 @@ impl<'a> RequirementExpander<'a> {
                     .marker
                     .simplify_extras(slice::from_ref(&extra))
                     .simplify_not_extras_with(|candidate| candidate != &extra);
-                if python_marker.is_disjoint(applicable_marker)
-                    || !env.included_by_marker(applicable_marker)
+                if !self.included_by_python(applicable_marker)
+                    || !self.included_by_marker(applicable_marker)
                 {
                     continue;
                 }
@@ -217,27 +282,7 @@ impl<'a> RequirementExpander<'a> {
         self.modifiers
             .apply(context.modifier_scope(), dependencies)
             .map(move |mut requirement| {
-                // Split the marker into production and optional components. If we have e.g.
-                // `foo; sys_platform == 'win32' or extra == 'feature'`
-                // we split it into
-                // `foo; sys_platform == 'win32'` (production) when `extra` is `None`,
-                // `foo; extra == 'feature'` (optional) when `extra` is `Some("feature")`.
-                // The requirements are then separately tracked in production and optional
-                // dependencies respectively.
-
-                let marker = match extra {
-                    Some(extra) => requirement
-                        .marker
-                        .simplify_extras(slice::from_ref(extra))
-                        .simplify_not_extras_with(|candidate| candidate != extra)
-                        .and(
-                            requirement
-                                .marker
-                                .simplify_not_extras_with(|_| true)
-                                .negate(),
-                        ),
-                    None => requirement.marker.simplify_not_extras_with(|_| true),
-                };
+                let marker = requirement.marker.for_dependency_extra(extra);
 
                 if requirement.marker != marker {
                     requirement.to_mut().marker = marker;
@@ -260,30 +305,22 @@ impl<'a> RequirementExpander<'a> {
         extra: Option<&ExtraName>,
     ) -> bool {
         let env = self.env;
-        let python_marker = self.python_marker;
         let python_requirement = self.python_requirement;
-        // If the requirement isn't relevant for the current platform, skip it.
-        match extra {
-            Some(source_extra) => {
-                if !requirement.evaluate_markers(env.marker_environment(), &[]) {
-                    return false;
-                }
 
-                if !env.included_by_group(ConflictItemRef::from((&requirement.name, source_extra)))
-                {
-                    return false;
-                }
-            }
-            None => {
-                if !requirement.evaluate_markers(env.marker_environment(), &[]) {
-                    return false;
-                }
-            }
+        // If the requirement isn't relevant for the current platform, skip it.
+        let extras = extra.map_or(&[][..], slice::from_ref);
+        if !requirement.evaluate_markers(env.marker_environment(), extras) {
+            return false;
+        }
+        if let Some(source_extra) = extra
+            && !self.included_by_group(ConflictItemRef::from((&requirement.name, source_extra)))
+        {
+            return false;
         }
 
         // If the requirement would not be selected with any Python version
         // supported by the root, skip it.
-        if python_marker.is_disjoint(requirement.marker) {
+        if !self.included_by_python(requirement.marker) {
             trace!(
                 "Skipping {requirement} because of Requires-Python: {requires_python}",
                 requires_python = python_requirement.target(),
@@ -293,7 +330,7 @@ impl<'a> RequirementExpander<'a> {
 
         // If we're in a fork in universal mode, ignore any dependency that isn't part of
         // this fork (but will be part of another fork).
-        if !env.included_by_marker(requirement.marker) {
+        if !self.included_by_marker(requirement.marker) {
             trace!("Skipping {requirement} because of {env}");
             return false;
         }
@@ -311,113 +348,28 @@ impl<'a> RequirementExpander<'a> {
     where
         'data: 'parameters,
     {
-        let env = self.env;
-        let python_marker = self.python_marker;
-        let python_requirement = self.python_requirement;
         self.constraints
             .get(&requirement.name)
             .into_iter()
             .flatten()
             .filter_map(move |constraint| {
-                // If the requirement would not be selected with any Python version
-                // supported by the root, skip it.
-                let constraint = if constraint.marker.is_true() {
-                    // Additionally, if the requirement is `requests ; sys_platform == 'darwin'`
-                    // and the constraint is `requests ; python_version == '3.6'`, the
-                    // constraint should only apply when _both_ markers are true.
-                    if requirement.marker.is_true() {
-                        Cow::Borrowed(constraint)
-                    } else {
-                        let mut marker = constraint.marker;
-                        marker = marker.and(requirement.marker);
-
-                        if marker.is_false() {
-                            trace!(
-                                "Skipping {constraint} because of disjoint markers: `{:?}` vs. `{:?}`",
-                                constraint.marker,
-                                requirement.marker,
-                            );
-                            return None;
-                        }
-
-                        Cow::Owned(Requirement {
-                            name: constraint.name.clone(),
-                            extras: constraint.extras.clone(),
-                            groups: constraint.groups.clone(),
-                            source: constraint.source.clone(),
-                            scope: constraint.scope.clone(),
-                            origin: constraint.origin.clone(),
-                            marker,
-                        })
-                    }
-                } else {
-                    let requires_python = python_requirement.target();
-
-                    let mut marker = constraint.marker;
-                    marker = marker.and(requirement.marker);
-
-                    if marker.is_false() {
-                        trace!(
-                            "Skipping {constraint} because of disjoint markers: `{:?}` vs. `{:?}`",
-                            constraint.marker,
-                            requirement.marker,
-                        );
-                        return None;
-                    }
-
-                    // Additionally, if the requirement is `requests ; sys_platform == 'darwin'`
-                    // and the constraint is `requests ; python_version == '3.6'`, the
-                    // constraint should only apply when _both_ markers are true.
-                    if python_marker.is_disjoint(marker) {
-                        trace!(
-                            "Skipping constraint {requirement} because of Requires-Python: {requires_python}"
-                        );
-                        return None;
-                    }
-
-                    if marker == constraint.marker {
-                        Cow::Borrowed(constraint)
-                    } else {
-                        Cow::Owned(Requirement {
-                            name: constraint.name.clone(),
-                            extras: constraint.extras.clone(),
-                            groups: constraint.groups.clone(),
-                            source: constraint.source.clone(),
-                            scope: constraint.scope.clone(),
-                            origin: constraint.origin.clone(),
-                            marker,
-                        })
-                    }
-                };
-
-                // If we're in a fork in universal mode, ignore any dependency that isn't part of
-                // this fork (but will be part of another fork).
-                if !env.included_by_marker(constraint.marker) {
-                    trace!("Skipping {constraint} because of {env}");
+                let marker = requirement
+                    .marker
+                    .and(constraint.marker.for_constraint_extra(extra));
+                if marker.is_false() {
+                    trace!("Skipping {constraint} because it does not overlap {requirement}");
                     return None;
                 }
 
-                // If the constraint isn't relevant for the current platform, skip it.
-                match extra {
-                    Some(source_extra) => {
-                        if !constraint
-                            .evaluate_markers(env.marker_environment(), slice::from_ref(source_extra))
-                        {
-                            return None;
-                        }
-                        if !env.included_by_group(ConflictItemRef::from((&requirement.name, source_extra)))
-                        {
-                            return None;
-                        }
-                    }
-                    None => {
-                        if !constraint.evaluate_markers(env.marker_environment(), &[]) {
-                            return None;
-                        }
-                    }
+                let mut constraint = Cow::Borrowed(constraint);
+                if marker != constraint.marker {
+                    constraint.to_mut().marker = marker;
                 }
-
-                Some(constraint)
+                if self.is_requirement_applicable(&constraint, extra) {
+                    Some(constraint)
+                } else {
+                    None
+                }
             })
     }
 }

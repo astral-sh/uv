@@ -25,13 +25,13 @@ use uv_normalize::PackageName;
 use uv_pep440::Version;
 use uv_python_discovery::find_environment;
 use uv_python_types::{
-    EnvironmentPreference, Prefix, PythonArchitecture, PythonPreference, PythonRequest, Target,
+    EnvironmentPreference, Prefix, PythonArchitecture, PythonPreference, PythonRequest,
+    SystemPythonRequest, Target,
 };
 use uv_resolver::{ExcludeNewer, Prerelease};
 
 use crate::reporters::report_target_environment;
-use uv_command_support::ExitStatus;
-use uv_command_support::Printer;
+use uv_command_support::{ExitStatus, Printer, UvError};
 use uv_resolve_operations::latest::LatestClient;
 use uv_resolve_operations::reporters::LatestVersionReporter;
 
@@ -52,7 +52,7 @@ pub async fn pip_list(
     exclude_newer: ExcludeNewer,
     dependency_metadata: &DependencyMetadata,
     python: Option<&str>,
-    system: bool,
+    system: SystemPythonRequest,
     target: Option<Target>,
     prefix: Option<Prefix>,
     cache: &Cache,
@@ -118,7 +118,8 @@ pub async fn pip_list(
         .index_strategy(index_strategy)
         .markers(environment.interpreter().markers())
         .platform(environment.interpreter().platform())
-        .build()?;
+        .build()
+        .map_err(UvError::from)?;
         let download_concurrency = concurrency.downloads_semaphore.clone();
 
         // Determine the platform tags.
@@ -203,7 +204,7 @@ pub async fn pip_list(
                 })
                 .collect_vec();
             let output = serde_json::to_string(&rows)?;
-            writeln!(printer.stdout_important(), "{output}")?;
+            printer.write_json(&output)?;
         }
         ListFormat::Columns if results.is_empty() => {}
         ListFormat::Columns => {

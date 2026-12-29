@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::process::Command;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use assert_cmd::assert::OutputAssertExt;
 #[cfg(feature = "test-git")]
 use assert_fs::fixture::ChildPath;
@@ -16,12 +16,13 @@ use indoc::indoc;
 use insta::{allow_duplicates, assert_snapshot};
 use predicates::prelude::predicate;
 use sha2::{Digest, Sha256};
+use uv_cache::CacheBucket;
 #[cfg(windows)]
 use uv_fs::Simplified;
 use uv_static::EnvVars;
 
-use uv_test::packse::{PackseServer, WheelBuilder, scenario::Scenario};
-use uv_test::{copy_dir_ignore, uv_snapshot};
+use uv_test::packse::{PackseServer, WheelBuilder};
+use uv_test::{TestContext, copy_dir_ignore, make_project, site_packages_path, uv_snapshot};
 
 #[cfg(feature = "test-git")]
 fn tool_install_git_path(bin_dir: &ChildPath) -> OsString {
@@ -47,6 +48,45 @@ fn tool_install_git_path(bin_dir: &ChildPath) -> OsString {
     }
 
     std::env::join_paths(paths).unwrap()
+}
+
+/// A symlink loop produces a lookup error even when the tests run as root.
+#[cfg(unix)]
+#[test]
+fn tool_install_inaccessible_unnamed_requirement() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_tool_dirs()
+        .with_filter((
+            r"(?:Too many levels of symbolic links|Symbolic link loop) \(os error \d+\)",
+            "Too many levels of symbolic links",
+        ));
+    fs_err::os::unix::fs::symlink("loop", context.temp_dir.join("loop"))?;
+    uv_snapshot!(context.filters(), context.tool_install().arg("./loop/source.tar.gz"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to inspect source distribution
+      cause: failed to query metadata of file `[TEMP_DIR]/loop/source.tar.gz`: Too many levels of symbolic links
+    ");
+    Ok(())
+}
+
+/// A local path requires a registry client to resolve the tool name before installation.
+#[test]
+fn tool_install_unnamed_invalid_index_credentials() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    make_project(&context.temp_dir.join("tool"), "tool", "")?;
+
+    uv_snapshot!(context.filters(), context.tool_install()
+        .arg("./tool")
+        .args(["--index", "https://user:%FF@example.com/simple"])
+        .arg("--offline"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to parse credentials in index URL: https://user:****@example.com/simple
+      cause: URL password contains invalid UTF-8
+      cause: invalid utf-8 sequence of 1 bytes from index 0
+    ");
+    Ok(())
 }
 
 #[test]
@@ -196,6 +236,47 @@ fn tool_install() {
         exclude-newer = "2024-03-25T00:00:00Z"
         "#);
     });
+}
+
+/// A wheel can install a hardlinked file at the path where uv writes the tool receipt.
+#[test]
+fn tool_receipt_preserves_hardlinked_files() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+    let (filename, wheel) = WheelBuilder::new(&"demo".parse()?, &"1.0.0".parse()?)
+        .entry_points(&["demo".to_string()])
+        .files(&[("demo-1.0.0.data/data/uv-receipt.toml", "")])
+        .build();
+    context
+        .temp_dir
+        .child("wheels")
+        .child(filename)
+        .write_binary(&wheel)?;
+
+    uv_snapshot!(context.filters(), context.tool_install()
+        .arg("demo")
+        .args(["--no-index", "--find-links", "wheels"])
+        .args(["--link-mode", "hardlink"])
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + demo==1.0.0
+    Installed 1 executable: demo
+    ");
+
+    let cached = context
+        .cache_files(CacheBucket::Archive)?
+        .into_iter()
+        .find(|path| path.ends_with("uv-receipt.toml"))
+        .context("missing wheel-provided receipt")?;
+    assert_eq!(context.read(cached), "");
+    assert!(!context.read("tools/demo/uv-receipt.toml").is_empty());
+    Ok(())
 }
 
 #[test]
@@ -444,12 +525,38 @@ fn tool_install_from_directory_uses_global_pin_within_requires_python_range() {
     ");
 }
 
+/// Provide a named tool that reports the interpreter used by its installed entry point.
+fn with_python_version_tool(context: TestContext) -> Result<TestContext> {
+    let wheels = context.temp_dir.child("wheels");
+    let (filename, wheel) = WheelBuilder::new(&"show-python".parse()?, &"1.0.0".parse()?)
+        .files(&[
+            (
+                "show_python/cli.py",
+                indoc! {r#"
+                    import sys
+
+                    def main():
+                        print(f"{sys.version_info.major}.{sys.version_info.minor}")
+                "#},
+            ),
+            (
+                "show_python-1.0.0.dist-info/entry_points.txt",
+                "[console_scripts]\nshow-python = show_python.cli:main\n",
+            ),
+        ])
+        .build();
+    wheels.child(filename).write_binary(&wheel)?;
+    Ok(context
+        .with_env(EnvVars::UV_OFFLINE, "1")
+        .with_env(EnvVars::UV_FIND_LINKS, "wheels"))
+}
+
 #[test]
-fn tool_install_python_from_global_version_file() {
+fn tool_install_python_from_global_version_file() -> Result<()> {
     let context = uv_test::test_context_with_versions!(&["3.11", "3.12", "3.13"])
-        .with_filtered_counts()
         .with_filtered_exe_suffix()
         .with_tool_dirs();
+    let context = with_python_version_tool(context)?;
     let bin_dir = context.temp_dir.child("bin");
 
     // Pin to 3.12
@@ -462,30 +569,22 @@ fn tool_install_python_from_global_version_file() {
 
     // Install a tool
     uv_snapshot!(context.filters(), context.tool_install()
-        .arg("flask")
+        .arg("show-python")
         .env(EnvVars::PATH, bin_dir.as_os_str()), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolved [N] packages in [TIME]
-    Prepared [N] packages in [TIME]
-    Installed [N] packages in [TIME]
-     + blinker==1.7.0
-     + click==8.1.7
-     + flask==3.0.2
-     + itsdangerous==2.1.2
-     + jinja2==3.1.3
-     + markupsafe==2.1.5
-     + werkzeug==3.0.1
-    Installed 1 executable: flask
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + show-python==1.0.0
+    Installed 1 executable: show-python
     ");
 
     // It should use the version from the global file
-    uv_snapshot!(context.filters(), Command::new("flask").arg("--version").env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    uv_snapshot!(context.filters(), Command::new("show-python").env(EnvVars::PATH, bin_dir.as_os_str()), @"
     exit_code: 0 (success)
     ----- stdout -----
-    Python 3.12.[X]
-    Flask 3.0.2
-    Werkzeug 3.0.1
+    3.12
     ");
 
     // Change global version
@@ -496,142 +595,115 @@ fn tool_install_python_from_global_version_file() {
         .assert()
         .success();
 
-    // Installing flask again should be a no-op, even though the global pin changed
+    // Installing show-python again should be a no-op, even though the global pin changed
     uv_snapshot!(context.filters(), context.tool_install()
-        .arg("flask")
+        .arg("show-python")
         .env(EnvVars::PATH, bin_dir.as_os_str()), @"
     exit_code: 0 (success)
     ----- stderr -----
-    `flask` is already installed
+    `show-python` is already installed
     ");
 
-    uv_snapshot!(context.filters(), Command::new("flask").arg("--version").env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    uv_snapshot!(context.filters(), Command::new("show-python").env(EnvVars::PATH, bin_dir.as_os_str()), @"
     exit_code: 0 (success)
     ----- stdout -----
-    Python 3.12.[X]
-    Flask 3.0.2
-    Werkzeug 3.0.1
+    3.12
     ");
 
     // Using `--upgrade` forces us to check the environment
     uv_snapshot!(context.filters(), context.tool_install()
-        .arg("flask")
+        .arg("show-python")
         .arg("--upgrade")
         .env(EnvVars::PATH, bin_dir.as_os_str()), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolved [N] packages in [TIME]
-    Checked [N] packages in [TIME]
-    Installed 1 executable: flask
+    Resolved 1 package in [TIME]
+    Checked 1 package in [TIME]
+    Installed 1 executable: show-python
     ");
 
     // This will not change to the new global pin, since there was not a reinstall request
-    uv_snapshot!(context.filters(), Command::new("flask").arg("--version").env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    uv_snapshot!(context.filters(), Command::new("show-python").env(EnvVars::PATH, bin_dir.as_os_str()), @"
     exit_code: 0 (success)
     ----- stdout -----
-    Python 3.12.[X]
-    Flask 3.0.2
-    Werkzeug 3.0.1
+    3.12
     ");
 
-    // Using `--reinstall` forces us to install flask again
+    // Using `--reinstall` forces us to install show-python again
     uv_snapshot!(context.filters(), context.tool_install()
-        .arg("flask")
+        .arg("show-python")
         .arg("--reinstall")
         .env(EnvVars::PATH, bin_dir.as_os_str()), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Ignoring existing environment for `flask`: the Python interpreter does not match the environment interpreter
-    Resolved [N] packages in [TIME]
-    Prepared [N] packages in [TIME]
-    Installed [N] packages in [TIME]
-     + blinker==1.7.0
-     + click==8.1.7
-     + flask==3.0.2
-     + itsdangerous==2.1.2
-     + jinja2==3.1.3
-     + markupsafe==2.1.5
-     + werkzeug==3.0.1
-    Installed 1 executable: flask
+    Ignoring existing environment for `show-python`: the Python interpreter does not match the environment interpreter
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + show-python==1.0.0
+    Installed 1 executable: show-python
     ");
 
     // This will change to the new global pin, since there was not an explicit request recorded in
     // the receipt
-    uv_snapshot!(context.filters(), Command::new("flask").arg("--version").env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    uv_snapshot!(context.filters(), Command::new("show-python").env(EnvVars::PATH, bin_dir.as_os_str()), @"
     exit_code: 0 (success)
     ----- stdout -----
-    Python 3.13.[X]
-    Flask 3.0.2
-    Werkzeug 3.0.1
+    3.13
     ");
 
     // If we request a specific Python version, it takes precedence over the pin
     uv_snapshot!(context.filters(), context.tool_install()
-        .arg("flask")
+        .arg("show-python")
         .arg("--python")
         .arg("3.11")
         .env(EnvVars::PATH, bin_dir.as_os_str()), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Ignoring existing environment for `flask`: the requested Python interpreter does not match the environment interpreter
-    Resolved [N] packages in [TIME]
-    Prepared [N] packages in [TIME]
-    Installed [N] packages in [TIME]
-     + blinker==1.7.0
-     + click==8.1.7
-     + flask==3.0.2
-     + itsdangerous==2.1.2
-     + jinja2==3.1.3
-     + markupsafe==2.1.5
-     + werkzeug==3.0.1
-    Installed 1 executable: flask
+    Ignoring existing environment for `show-python`: the requested Python interpreter does not match the environment interpreter
+    Resolved 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + show-python==1.0.0
+    Installed 1 executable: show-python
     ");
 
-    uv_snapshot!(context.filters(), Command::new("flask").arg("--version").env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    uv_snapshot!(context.filters(), Command::new("show-python").env(EnvVars::PATH, bin_dir.as_os_str()), @"
     exit_code: 0 (success)
     ----- stdout -----
-    Python 3.11.[X]
-    Flask 3.0.2
-    Werkzeug 3.0.1
+    3.11
     ");
 
-    // Use `--reinstall` to install flask again
+    // Use `--reinstall` to install show-python again
     uv_snapshot!(context.filters(), context.tool_install()
-        .arg("flask")
+        .arg("show-python")
         .arg("--reinstall")
         .env(EnvVars::PATH, bin_dir.as_os_str()), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolved [N] packages in [TIME]
-    Prepared [N] packages in [TIME]
-    Uninstalled [N] packages in [TIME]
-    Installed [N] packages in [TIME]
-     ~ blinker==1.7.0
-     ~ click==8.1.7
-     ~ flask==3.0.2
-     ~ itsdangerous==2.1.2
-     ~ jinja2==3.1.3
-     ~ markupsafe==2.1.5
-     ~ werkzeug==3.0.1
-    Installed 1 executable: flask
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Uninstalled 1 package in [TIME]
+    Installed 1 package in [TIME]
+     ~ show-python==1.0.0
+    Installed 1 executable: show-python
     ");
 
     // We should continue to use the version from the install, not the global pin
-    uv_snapshot!(context.filters(), Command::new("flask").arg("--version").env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    uv_snapshot!(context.filters(), Command::new("show-python").env(EnvVars::PATH, bin_dir.as_os_str()), @"
     exit_code: 0 (success)
     ----- stdout -----
-    Python 3.11.[X]
-    Flask 3.0.2
-    Werkzeug 3.0.1
+    3.11
     ");
+
+    Ok(())
 }
 
 #[test]
-fn tool_install_force_respects_global_python_change() {
+fn tool_install_force_respects_global_python_change() -> Result<()> {
     let context = uv_test::test_context_with_versions!(&["3.11", "3.12", "3.13"])
-        .with_filtered_counts()
         .with_filtered_exe_suffix()
         .with_tool_dirs();
+    let context = with_python_version_tool(context)?;
     let bin_dir = context.temp_dir.child("bin");
 
     context
@@ -642,29 +714,21 @@ fn tool_install_force_respects_global_python_change() {
         .success();
 
     uv_snapshot!(context.filters(), context.tool_install()
-        .arg("flask")
+        .arg("show-python")
         .env(EnvVars::PATH, bin_dir.as_os_str()), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolved [N] packages in [TIME]
-    Prepared [N] packages in [TIME]
-    Installed [N] packages in [TIME]
-     + blinker==1.7.0
-     + click==8.1.7
-     + flask==3.0.2
-     + itsdangerous==2.1.2
-     + jinja2==3.1.3
-     + markupsafe==2.1.5
-     + werkzeug==3.0.1
-    Installed 1 executable: flask
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + show-python==1.0.0
+    Installed 1 executable: show-python
     ");
 
-    uv_snapshot!(context.filters(), Command::new("flask").arg("--version").env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    uv_snapshot!(context.filters(), Command::new("show-python").env(EnvVars::PATH, bin_dir.as_os_str()), @"
     exit_code: 0 (success)
     ----- stdout -----
-    Python 3.12.[X]
-    Flask 3.0.2
-    Werkzeug 3.0.1
+    3.12
     ");
 
     context
@@ -675,31 +739,24 @@ fn tool_install_force_respects_global_python_change() {
         .success();
 
     uv_snapshot!(context.filters(), context.tool_install()
-        .arg("flask")
+        .arg("show-python")
         .arg("--force")
         .env(EnvVars::PATH, bin_dir.as_os_str()), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolved [N] packages in [TIME]
-    Prepared [N] packages in [TIME]
-    Installed [N] packages in [TIME]
-     + blinker==1.7.0
-     + click==8.1.7
-     + flask==3.0.2
-     + itsdangerous==2.1.2
-     + jinja2==3.1.3
-     + markupsafe==2.1.5
-     + werkzeug==3.0.1
-    Installed 1 executable: flask
+    Resolved 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + show-python==1.0.0
+    Installed 1 executable: show-python
     ");
 
-    uv_snapshot!(context.filters(), Command::new("flask").arg("--version").env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    uv_snapshot!(context.filters(), Command::new("show-python").env(EnvVars::PATH, bin_dir.as_os_str()), @"
     exit_code: 0 (success)
     ----- stdout -----
-    Python 3.13.[X]
-    Flask 3.0.2
-    Werkzeug 3.0.1
+    3.13
     ");
+
+    Ok(())
 }
 
 #[test]
@@ -1572,7 +1629,8 @@ fn tool_install_with_incompatible_build_constraints() -> Result<()> {
 
 #[test]
 fn tool_install_suggest_other_packages_with_executable() {
-    // FastAPI 0.111 is only available from this date onwards.
+    // FastAPI 0.111.1 relies on fastapi-cli for the executable. Starting in 0.112.0,
+    // FastAPI provides its own.
     let context = uv_test::test_context!("3.12")
         .with_exclude_newer("2024-05-04T00:00:00Z")
         .with_filtered_exe_suffix()
@@ -1580,22 +1638,24 @@ fn tool_install_suggest_other_packages_with_executable() {
         .with_tool_dirs();
 
     uv_snapshot!(context.filters(), context.tool_install()
-        .arg("fastapi==0.111.0"), @"
+        .arg("--exclude-newer-package")
+        .arg("fastapi=2024-07-16T00:00:00Z")
+        .arg("fastapi==0.111.1"), @"
     exit_code: 2 (failure)
     ----- stdout -----
     No executables are provided by package `fastapi`; removing tool
 
     ----- stderr -----
-    Resolved 35 packages in [TIME]
-    Prepared 35 packages in [TIME]
-    Installed 35 packages in [TIME]
+    Resolved 33 packages in [TIME]
+    Prepared 33 packages in [TIME]
+    Installed 33 packages in [TIME]
      + annotated-types==0.6.0
      + anyio==4.3.0
      + certifi==2024.2.2
      + click==8.1.7
      + dnspython==2.6.1
      + email-validator==2.1.1
-     + fastapi==0.111.0
+     + fastapi==0.111.1
      + fastapi-cli==0.0.2
      + h11==0.14.0
      + httpcore==1.0.5
@@ -1606,7 +1666,6 @@ fn tool_install_suggest_other_packages_with_executable() {
      + markdown-it-py==3.0.0
      + markupsafe==2.1.5
      + mdurl==0.1.2
-     + orjson==3.10.3
      + pydantic==2.7.1
      + pydantic-core==2.18.2
      + pygments==2.17.2
@@ -1619,7 +1678,6 @@ fn tool_install_suggest_other_packages_with_executable() {
      + starlette==0.37.2
      + typer==0.12.3
      + typing-extensions==4.11.0
-     + ujson==5.9.0
      + uvicorn==0.29.0
      + watchfiles==0.21.0
      + websockets==12.0
@@ -2440,6 +2498,25 @@ fn tool_install_from() {
     ----- stderr -----
     error: Package requirement (`black==24.3.0`) provided with `--from` conflicts with install request (`black==24.2.0`)
     ");
+}
+
+/// A matching receipt can still have a missing `REQUESTED` marker.
+#[test]
+fn tool_install_requested_metadata() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let context = with_python_version_tool(context)?;
+
+    context.tool_install().arg("show-python").assert().success();
+
+    let tool = context.temp_dir.child("tools/show-python");
+    let site_packages = site_packages_path(&tool, "python3.12");
+    let marker = site_packages.join("show_python-1.0.0.dist-info/REQUESTED");
+    fs_err::remove_file(&marker)?;
+
+    context.tool_install().arg("show-python").assert().success();
+    assert!(marker.is_file());
+
+    Ok(())
 }
 
 /// Test installing and reinstalling an already installed tool
@@ -3972,7 +4049,8 @@ fn tool_install_requirements_txt_arguments() {
         .env(EnvVars::PATH, bin_dir.as_os_str()), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: Ignoring `--index-url` value `https://test.pypi.org/simple` from requirements file. Instead, use the `--index-url` command-line argument, or set `index-url` in a `uv.toml` or `pyproject.toml` file.
+    warning: Ignoring `--index-url` value `https://test.pypi.org/simple` from requirements file
+      hint: Pass `--index-url` on the command line or set `index-url` in `uv.toml` or `pyproject.toml`
     Resolved 7 packages in [TIME]
     Prepared 7 packages in [TIME]
     Installed 7 packages in [TIME]
@@ -4456,7 +4534,8 @@ fn tool_install_warn_path() {
      + pathspec==0.12.1
      + platformdirs==4.2.0
     Installed 2 executables: black, blackd
-    warning: `[TEMP_DIR]/bin` is not on your PATH. To use installed tools, run `export PATH="[TEMP_DIR]/bin:$PATH"` or `uv tool update-shell`.
+    warning: `[TEMP_DIR]/bin` is not on your PATH
+      hint: To use installed tools, run `export PATH="[TEMP_DIR]/bin:$PATH"` or `uv tool update-shell`
     "#);
 }
 
@@ -5407,7 +5486,7 @@ async fn tool_install_default_credentials() -> Result<()> {
     uv_snapshot!(context.filters(), context.tool_upgrade()
         .arg("executable-application")
         .env(EnvVars::PATH, bin_dir.as_os_str()), @"
-    exit_code: 1 (failure)
+    exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to upgrade executable-application
       cause: Failed to fetch: http://[LOCALHOST]/basic-auth/simple/executable-application/
@@ -5497,14 +5576,7 @@ fn tool_install_publish_url_receipt() -> Result<()> {
 /// Test installing a tool with `--with-executables-from`.
 #[test]
 fn tool_install_with_executables_from() -> Result<()> {
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "tool-executables"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let index = PackseServer::from_inline_toml(indoc! {r#"
         [packages.main-tool.versions."1.0.0"]
         requires_python = ">=3.11"
         sdist = false
@@ -5521,7 +5593,6 @@ fn tool_install_with_executables_from() -> Result<()> {
         sdist = false
         entry_points = ["extra"]
     "#})?;
-    let index = PackseServer::from_scenario(&scenario);
     let context = uv_test::test_context!("3.12")
         .with_filtered_counts()
         .with_filtered_exe_suffix()
@@ -5590,19 +5661,11 @@ fn tool_install_with_executables_from() -> Result<()> {
 
 #[test]
 fn tool_install_sdist_entry_point() -> Result<()> {
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "sdist-entry-point"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    let index = PackseServer::from_inline_toml(indoc! {r#"
         [packages.scenario-tool.versions."1.0.0"]
         wheel = false
         entry_points = ["scenario.tool"]
     "#})?;
-    let index = PackseServer::from_scenario(&scenario);
     let context = uv_test::test_context!("3.12").with_tool_dirs();
     let bin_dir = context.temp_dir.child("bin");
 
@@ -5941,6 +6004,45 @@ fn tool_install_locks_are_preview() {
     });
 }
 
+/// Adding or dropping `--with` can change the direct requirements without changing any wheels.
+#[test]
+fn tool_install_lock_requested_metadata() -> Result<()> {
+    let index = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.demo.versions."1.0.0"]
+        entry_points = ["demo"]
+        requires = ["child"]
+
+        [packages.child.versions."1.0.0"]
+    "#})?;
+    let context = uv_test::test_context!("3.12")
+        .with_tool_dirs()
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "tool-install-locks")
+        .with_env(EnvVars::UV_DEFAULT_INDEX, index.index_url());
+
+    context.tool_install().arg("demo").assert().success();
+
+    let tool = context.temp_dir.child("tools/demo");
+    let site_packages = site_packages_path(&tool, "python3.12");
+    let child = site_packages.join("child-1.0.0.dist-info");
+    let marker = child.join("REQUESTED");
+
+    assert!(child.is_dir());
+    assert!(!marker.exists());
+
+    context
+        .tool_install()
+        .args(["demo", "--with", "child"])
+        .assert()
+        .success();
+    assert!(marker.is_file());
+
+    context.tool_install().arg("demo").assert().success();
+    assert!(child.is_dir());
+    assert!(!marker.exists());
+
+    Ok(())
+}
+
 #[test]
 fn tool_install_lock_repeated_requirements() {
     let context = uv_test::test_context!("3.12")
@@ -5966,6 +6068,131 @@ fn tool_install_lock_repeated_requirements() {
      + simple-launcher==0.1.0
     Installed 1 executable: simple_launcher
     ");
+}
+
+/// Packse sdists use Hatchling to build. The universal lock includes the stub Hatchling
+/// wheel for Python 3.13, but the build on Python 3.12 needs the vendored backend.
+#[test]
+fn tool_install_lock_build_requirements_use_host_tags() -> Result<()> {
+    let index = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.demo.versions."1.0.0"]
+        wheel = false
+        entry_points = ["demo"]
+        requires = ["hatchling; python_version == '3.13'"]
+
+        [packages.hatchling.versions."2.0.0"]
+        sdist = false
+        wheel_tags = ["cp313-cp313-any"]
+    "#})?;
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+
+    uv_snapshot!(context.filters(), context.tool_install()
+        .arg("demo")
+        .arg("--index-url")
+        .arg(index.index_url())
+        .env(EnvVars::UV_PREVIEW_FEATURES, "tool-install-locks")
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + demo==1.0.0
+    Installed 1 executable: demo
+    ");
+
+    Ok(())
+}
+
+/// Script overrides must be checked both when creating a tool lock and when reusing it.
+#[test]
+fn tool_install_lock_dynamic_version_scope() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+    let project = context.temp_dir.child("demo");
+    project.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "simple-launcher"
+        dynamic = ["version"]
+
+        [build-system]
+        requires = []
+        backend-path = ["."]
+        build-backend = "backend"
+        "#})?;
+    let wheel = "simple_launcher-0.1.0-py3-none-any.whl";
+    fs_err::copy(
+        context.workspace_root.join("test/links").join(wheel),
+        project.child(wheel),
+    )?;
+    project.child("backend.py").write_str(indoc! {r#"
+        import shutil
+        from pathlib import Path
+
+        def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+            wheel = next(Path(__file__).parent.glob("*.whl"))
+            shutil.copy(wheel, wheel_directory)
+            return wheel.name
+        "#})?;
+    context.temp_dir.child("scopes.py").write_str(indoc! {r#"
+        # /// script
+        # dependencies = []
+        # [tool.uv]
+        # override-dependencies = [
+        #   { package = { name = "simple-launcher", version = "2.0" }, dependencies = ["leaf==1"] },
+        # ]
+        # ///
+        "#})?;
+
+    uv_snapshot!(context.filters(), context.tool_install()
+        .arg("./demo")
+        .args(["--with-requirements", "scopes.py"])
+        .arg("--offline")
+        .env(EnvVars::UV_PREVIEW_FEATURES, "tool-install-locks,reject-dynamic-version-exact")
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    error: Scoping `override-dependencies` to `simple-launcher==2.0` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
+
+    hint: Remove `version` from the scope or declare a static version for `simple-launcher`.
+    ");
+
+    uv_snapshot!(context.filters(), context.tool_install()
+        .arg("./demo")
+        .args(["--with-requirements", "scopes.py"])
+        .arg("--offline")
+        .env(EnvVars::UV_PREVIEW_FEATURES, "tool-install-locks")
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    warning: Scoping `override-dependencies` to `simple-launcher==2.0` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
+      hint: Remove `version` from the scope or declare a static version for `simple-launcher`.
+      hint: This warning will become an error in a future release.
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + simple-launcher==0.1.0 (from file://[TEMP_DIR]/demo)
+    Installed 1 executable: simple_launcher
+    ");
+
+    uv_snapshot!(context.filters(), context.tool_install()
+        .arg("./demo")
+        .args(["--with-requirements", "scopes.py"])
+        .arg("--offline")
+        .env(EnvVars::UV_PREVIEW_FEATURES, "tool-install-locks,reject-dynamic-version-exact")
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Scoping `override-dependencies` to `simple-launcher==2.0` may select stale dependencies because the local package's dynamic version is omitted from the lockfile
+
+    hint: Remove `version` from the scope or declare a static version for `simple-launcher`.
+    ");
+
+    Ok(())
 }
 
 #[test]
@@ -6512,7 +6739,7 @@ fn tool_install_with_build_hashes() -> Result<()> {
                 .args(["--build-constraint", "constraints.txt", "--no-cache"])
                 .arg(preview)
                 .env(EnvVars::PATH, bin_dir.as_os_str()), @"
-            exit_code: 2 (failure)
+            exit_code: 1 (failure)
             ----- stderr -----
             error: Failed to install requirements from `build-system.requires`
               cause: Failed to download `build-dependency==1.0.0`

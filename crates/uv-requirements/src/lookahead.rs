@@ -78,7 +78,7 @@ impl<'a, Context: BuildContext> LookaheadResolver<'a, Context> {
     /// When the environment is not given, this treats all marker expressions
     /// that reference the environment as true. In other words, it does
     /// environment independent expression evaluation. (Which in turn devolves
-    /// to "only evaluate marker expressions that reference an extra name.")
+    /// to "only evaluate marker expressions that reference an extra name or a wheel variant.")
     pub async fn resolve(
         self,
         env: &ResolverEnvironment,
@@ -142,10 +142,15 @@ impl<'a, Context: BuildContext> LookaheadResolver<'a, Context> {
                     } else {
                         hasher.augment_with_metadata_requirements(requirements)?
                     };
-                    for requirement in self.constraints.apply(self.modifiers.apply(
+                    let dependencies = self.modifiers.apply(
                         DependencyModifierScope::Package(lookahead.package(), lookahead.version()),
                         lookahead.requirements(),
-                    )) {
+                    );
+                    for requirement in self.constraints.apply_for_extras(
+                        dependencies,
+                        lookahead.extras(),
+                        env.marker_environment(),
+                    ) {
                         if !matches!(requirement.source, RequirementSource::Registry { .. })
                             && requirement
                                 .evaluate_markers(env.marker_environment(), lookahead.extras())
@@ -196,7 +201,7 @@ impl<'a, Context: BuildContext> LookaheadResolver<'a, Context> {
                 // Run the PEP 517 build process to extract metadata from the source distribution.
                 let archive = self
                     .database
-                    .get_or_build_wheel_metadata(&dist, hasher.metadata_policy(&dist))
+                    .get_or_build_wheel_metadata(&dist, hasher.hash_options_for_metadata(&dist))
                     .await
                     .map_err(|err| Error::from_dist(dist, err))?;
 

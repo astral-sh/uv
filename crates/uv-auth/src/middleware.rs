@@ -355,7 +355,7 @@ impl Middleware for AuthMiddleware {
         let url = tracing_url(&request, request_credentials.as_ref());
         let request_url = SafeUrl::ref_cast(request.url());
         let index = self.indexes.index_for(request_url);
-        let auth_policy = self.indexes.auth_policy_for(request_url);
+        let auth_policy = index.map_or(AuthPolicy::Auto, |index| index.auth_policy);
         trace!("Handling request for `{url}` with authentication policy {auth_policy}");
 
         let credentials: Option<Arc<Authentication>> = if matches!(auth_policy, AuthPolicy::Never) {

@@ -132,18 +132,21 @@ $ uv tool upgrade black --upgrade-package click
 ```
 
 Tool upgrades will respect the version constraints provided when installing the tool. For example,
-`uv tool install black >=23,<24` followed by `uv tool upgrade black` will upgrade Black to the
+`uv tool install "black>=23,<24"` followed by `uv tool upgrade black` will upgrade Black to the
 latest version in the range `>=23,<24`.
 
 To instead replace the version constraints, reinstall the tool with `uv tool install`:
 
 ```console
-$ uv tool install black>=24
+$ uv tool install "black>=24"
 ```
 
-Similarly, tool upgrades will retain the settings provided when installing the tool. For example,
-`uv tool install black --prerelease allow` followed by `uv tool upgrade black` will retain the
-`--prerelease allow` setting.
+Tool upgrades also retain settings such as `--prerelease`. For example, if you run
+`uv tool install black --prerelease allow`, subsequent runs of `uv tool upgrade black` will allow
+pre-releases.
+
+For [proxy indexes](./indexes.md#proxy-indexes), `uv tool upgrade` uses the current configuration.
+If you remove the only proxy for an index, uv queries that index directly.
 
 !!! note
 

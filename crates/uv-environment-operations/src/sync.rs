@@ -62,6 +62,7 @@ pub async fn sync_from_lock(
         index_strategy,
         keyring_provider,
         dependency_metadata,
+        variants_target,
         config_setting,
         config_settings_package,
         build_isolation,
@@ -224,10 +225,14 @@ pub async fn sync_from_lock(
     // Populate credentials from the target.
     store_credentials_from_target(target, &client_builder)?;
 
-    let bytecode_compilation = compile_bytecode.then_some(BytecodeCompilation::All);
+    let bytecode_compilation = compile_bytecode
+        .is_enabled()
+        .then_some(BytecodeCompilation::All);
     let site_packages = SitePackages::from_environment(venv)?;
     let installation_plan = InstallationPlan::build(
         &resolution,
+        modifications,
+        installer_metadata,
         site_packages,
         InstallationStrategy::Strict,
         reinstall,
@@ -241,11 +246,11 @@ pub async fn sync_from_lock(
         cache,
         venv,
         &tags,
+        variants_target,
     )?;
 
-    // Avoid constructing an HTTP client and build dispatch when planning shows that there is no
-    // installation work to perform.
-    if installation_plan.is_noop(modifications, bytecode_compilation, dry_run) {
+    // Retained packages can be checked and updated even if the original sources are unavailable.
+    if installation_plan.can_finish_locally(bytecode_compilation, dry_run) {
         maybe_check_malware(
             &target,
             &resolution,
@@ -257,9 +262,8 @@ pub async fn sync_from_lock(
         )
         .await?;
 
-        return Ok(installation_plan.finish_noop(
+        return Ok(installation_plan.finish_locally(
             &resolution,
-            modifications,
             bytecode_compilation,
             logger.as_ref(),
             dry_run,
@@ -307,6 +311,7 @@ pub async fn sync_from_lock(
         cache,
         &build_constraints,
         venv.interpreter(),
+        variants_target,
         index_locations,
         &flat_index,
         dependency_metadata,
@@ -344,7 +349,6 @@ pub async fn sync_from_lock(
     let changelog = installation_plan
         .execute(
             &resolution,
-            modifications,
             build_options,
             link_mode,
             bytecode_compilation,
@@ -357,7 +361,6 @@ pub async fn sync_from_lock(
             cache,
             venv,
             logger,
-            installer_metadata,
             dry_run,
             printer,
             preview,

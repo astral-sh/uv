@@ -1237,10 +1237,7 @@ impl VersionSmall {
     #[inline]
     #[expect(clippy::unused_self)]
     fn set_epoch(&mut self, value: u64) -> bool {
-        if value != 0 {
-            return false;
-        }
-        true
+        value == 0
     }
 
     #[inline]
@@ -2232,8 +2229,8 @@ impl<'a> Parser<'a> {
     /// Parses the dev-release component of a version.
     ///
     /// If this version has no dev-release component, then this is a no-op.
-    /// Otherwise, it sets `self.dev` and positions the parser to the first
-    /// byte immediately following the post-release.
+    /// Otherwise, it sets `self.dev` and positions the parser at the first
+    /// byte immediately following the dev-release.
     fn parse_dev(&mut self) -> Result<(), VersionPatternParseError> {
         let oldpos = self.i;
         self.bump_if_byte_set(&Parser::SEPARATOR);
@@ -2245,8 +2242,7 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
         self.bump_if_byte_set(&Parser::SEPARATOR);
-        // Under the normalization rules, a post-release without an
-        // explicit number defaults to `0`.
+        // Use zero for an omitted dev-release number so `1.0.dev` normalizes to `1.0.dev0`.
         self.dev = Some(self.parse_number()?.unwrap_or(0));
         Ok(())
     }
@@ -2783,6 +2779,14 @@ fn compare_release(this: &[u64], other: &[u64]) -> Ordering {
     Ordering::Equal
 }
 
+/// For a given base version, `max` sorts after every post-release, even at
+/// `u64::MAX`. Within each variant, compare the number as in [`VersionSmall`].
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+enum PostKey {
+    Post(u64),
+    Max(u64),
+}
+
 /// Compare the parts attached after the release, given equal release
 ///
 /// According to [a summary of permitted suffixes and relative
@@ -2798,7 +2802,7 @@ fn compare_release(this: &[u64], other: &[u64]) -> Ordering {
 /// implementation
 ///
 /// [pep440-suffix-ordering]: https://peps.python.org/pep-0440/#summary-of-permitted-suffixes-and-relative-ordering
-fn sortable_tuple(version: &Version) -> (u64, u64, Option<u64>, u64, LocalVersionSlice<'_>) {
+fn sortable_tuple(version: &Version) -> (u64, u64, Option<PostKey>, u64, LocalVersionSlice<'_>) {
     sortable_tuple_with(version, version.post(), version.dev())
 }
 
@@ -2806,12 +2810,10 @@ fn sortable_tuple_with(
     version: &Version,
     post: Option<u64>,
     dev: Option<u64>,
-) -> (u64, u64, Option<u64>, u64, LocalVersionSlice<'_>) {
-    // If the version is a "max" version, use a post version larger than any possible post version.
-    let post = if version.max().is_some() {
-        Some(u64::MAX)
-    } else {
-        post
+) -> (u64, u64, Option<PostKey>, u64, LocalVersionSlice<'_>) {
+    let post = match version.max() {
+        Some(max) => Some(PostKey::Max(max)),
+        None => post.map(PostKey::Post),
     };
     match (version.pre(), post, dev, version.min()) {
         // min release
@@ -2906,6 +2908,8 @@ pub static MIN_VERSION: LazyLock<Version> =
 #[cfg(test)]
 mod tests {
     use std::str::FromStr;
+
+    use test_case::test_case;
 
     use crate::VersionSpecifier;
 
@@ -4247,6 +4251,21 @@ mod tests {
         }
     }
 
+    /// The first two suffixes fit in [`VersionSmall`]. The others force a full comparison.
+    #[test]
+    fn max_version_ordering() {
+        let [first, second, large, largest] =
+            [0, 1, VersionSmall::SUFFIX_VERSION_MASK + 1, u64::MAX]
+                .map(|n| Version::new([1]).with_max(Some(n)));
+
+        assert!(Version::new([1]).with_post(Some(u64::MAX)) < first);
+        assert!(first < second);
+        assert!(second < large);
+        assert!(first < large);
+        assert!(large < largest);
+        assert_eq!(second, Version::new([1, 0, 0, 0, 0]).with_max(Some(1)));
+    }
+
     // Tests our bespoke u64 decimal integer parser.
     #[test]
     fn parse_number_u64() {
@@ -4346,12 +4365,14 @@ mod tests {
         assert_eq!(version.only_release_at_precision(0), None);
     }
 
-    #[test]
-    fn only_release_trimmed_discards_non_release_segments() {
-        for version in ["1.2a1", "1.2.post1", "1!1.2", "1.2+local", "1.2.dev1"] {
-            let version = version.parse::<Version>().unwrap();
-            assert_eq!(version.only_release_trimmed(), Version::new([1, 2]));
-        }
+    #[test_case("1.2a1"; "prerelease")]
+    #[test_case("1.2.post1"; "post_release")]
+    #[test_case("1!1.2"; "epoch")]
+    #[test_case("1.2+local"; "local_version")]
+    #[test_case("1.2.dev1"; "development_release")]
+    fn only_release_trimmed_discards_non_release_segments(version: &str) {
+        let version = version.parse::<Version>().unwrap();
+        assert_eq!(version.only_release_trimmed(), Version::new([1, 2]));
 
         assert_eq!(
             Version::new([1, 2])

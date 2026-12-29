@@ -3,10 +3,11 @@ use std::sync::LazyLock;
 
 use tracing::debug;
 use uv_distribution_types::{
-    SupportedVariantFeature, VariantFeature, VariantMetadataError, VariantNamespace, VariantValue,
+    SupportedVariantFeature, VariantFeature, VariantNamespace, VariantValue,
 };
-use uv_normalize::PackageName;
+use uv_normalize::{InvalidVariantComponent, PackageName};
 use uv_pep440::{Version, VersionParseError};
+use uv_platform_tags::Platform;
 use uv_static::EnvVars;
 use uv_torch::NvidiaGpu;
 
@@ -79,7 +80,7 @@ enum NvidiaProviderError {
     )]
     TooManyCudaVersionValues { version: Version },
     #[error(transparent)]
-    InvalidVariantProperty(#[from] VariantMetadataError),
+    InvalidVariantProperty(#[from] InvalidVariantComponent),
 }
 
 impl NvidiaVariantProvider {
@@ -240,7 +241,7 @@ impl VendoredVariantProvider for NvidiaVariantProvider {
         Version::new([0, 0, 1])
     }
 
-    fn properties(&self) -> Option<&[SupportedVariantFeature]> {
+    fn properties(&self, _target: &Platform) -> Option<&[SupportedVariantFeature]> {
         self.properties.as_deref()
     }
 }

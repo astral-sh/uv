@@ -31,13 +31,11 @@ $ docker run --rm -it ghcr.io/astral-sh/uv:debian uv --help
 The following distroless images are available:
 
 - `ghcr.io/astral-sh/uv:latest`
-- `ghcr.io/astral-sh/uv:{major}.{minor}.{patch}`, e.g., `ghcr.io/astral-sh/uv:0.13.6`
-- `ghcr.io/astral-sh/uv:{major}.{minor}`, e.g., `ghcr.io/astral-sh/uv:0.13` (the latest patch
+- `ghcr.io/astral-sh/uv:{major}.{minor}.{patch}`, e.g., `ghcr.io/astral-sh/uv:0.14.0`
+- `ghcr.io/astral-sh/uv:{major}.{minor}`, e.g., `ghcr.io/astral-sh/uv:0.14` (the latest patch
   version)
 
 And the following derived images are available:
-
-<!-- prettier-ignore-start -->
 
 - Based on `alpine:3.23`:
     - `ghcr.io/astral-sh/uv:alpine`
@@ -57,6 +55,7 @@ And the following derived images are available:
     - `ghcr.io/astral-sh/uv:debian-dhi`
     - `ghcr.io/astral-sh/uv:trixie-dhi`
 - Based on `dhi/python:3.x`:
+    - `ghcr.io/astral-sh/uv:python3.15-dhi`
     - `ghcr.io/astral-sh/uv:python3.14-dhi`
     - `ghcr.io/astral-sh/uv:python3.13-dhi`
     - `ghcr.io/astral-sh/uv:python3.12-dhi`
@@ -86,11 +85,9 @@ And the following derived images are available:
     - `ghcr.io/astral-sh/uv:python3.12-trixie-slim`
     - `ghcr.io/astral-sh/uv:python3.11-trixie-slim`
 
-<!-- prettier-ignore-end -->
-
 As with the distroless image, each derived image is published with uv version tags as
 `ghcr.io/astral-sh/uv:{major}.{minor}.{patch}-{base}` and
-`ghcr.io/astral-sh/uv:{major}.{minor}-{base}`, e.g., `ghcr.io/astral-sh/uv:0.13.6-alpine`.
+`ghcr.io/astral-sh/uv:{major}.{minor}-{base}`, e.g., `ghcr.io/astral-sh/uv:0.14.0-alpine`.
 
 In addition, starting with `0.8` each derived image also sets `UV_TOOL_BIN_DIR` to `/usr/local/bin`
 to allow `uv tool install` to work as expected with the default user.
@@ -131,7 +128,7 @@ Note this requires `curl` to be available.
 In either case, it is best practice to pin to a specific uv version, e.g., with:
 
 ```dockerfile
-COPY --from=ghcr.io/astral-sh/uv:0.13.6 /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.14.0 /uv /uvx /bin/
 ```
 
 !!! tip
@@ -148,8 +145,49 @@ COPY --from=ghcr.io/astral-sh/uv:0.13.6 /uv /uvx /bin/
 Or, with the installer:
 
 ```dockerfile
-ADD https://astral.sh/uv/0.13.6/install.sh /uv-installer.sh
+ADD https://astral.sh/uv/0.14.0/install.sh /uv-installer.sh
 ```
+
+### TLS certificates
+
+On Linux, uv uses
+[bundled Mozilla roots](../../concepts/authentication/certificates.md#certificate-authority-stores)
+by default.
+However, a future release may prefer the system certificate authority (CA) store on Linux,
+matching uv's behavior on macOS and Windows. We recommend being explicit about your choice of CA.
+
+Common base images such as `ubuntu:24.04` and `debian:trixie-slim` can lack a system CA store.
+This also affects `ghcr.io/astral-sh/uv:debian-slim`, which is based on `debian:trixie-slim`.
+If uv reports `No CA certificates were loaded from the system`, choose which roots to trust
+in the stage that runs uv.
+
+In this release, uv uses bundled roots by default on Linux. Set `UV_TLS_CA_STORE=bundled`
+to keep using them with the preview enabled or after the default changes.
+
+```dockerfile title="Dockerfile"
+FROM ghcr.io/astral-sh/uv:debian-slim
+ENV UV_TLS_CA_STORE=bundled
+```
+
+To use the system store on Ubuntu or Debian, install `ca-certificates`:
+
+```dockerfile title="Dockerfile"
+FROM ubuntu:24.04
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+ENV UV_TLS_CA_STORE=system
+```
+
+Similarly, to use the system store on Alpine, install `ca-certificates` with `apk`:
+
+```dockerfile title="Dockerfile"
+FROM ghcr.io/astral-sh/uv:alpine
+RUN apk add --no-cache ca-certificates
+ENV UV_TLS_CA_STORE=system
+```
+
+For a `scratch` image, use uv's bundled roots by setting `UV_TLS_CA_STORE=bundled`.
 
 ### Installing a project
 
@@ -169,8 +207,9 @@ RUN uv sync --locked
 
 !!! important
 
-    It is best practice to add `.venv` to a [`.dockerignore` file](https://docs.docker.com/build/concepts/context/#dockerignore-files)
-    in your repository to prevent it from being included in image builds. The project virtual
+    It is best practice to add `.venv` to a
+    [`.dockerignore` file](https://docs.docker.com/build/concepts/context/#dockerignore-files) in
+    your repository to prevent it from being included in image builds. The project virtual
     environment is dependent on your local platform and should be created from scratch in the image.
 
 Then, to start your application by default:
@@ -206,9 +245,9 @@ RUN uv run some_script.py
 !!! tip
 
     Alternatively, the
-    [`UV_PROJECT_ENVIRONMENT` setting](../../concepts/projects/config.md#project-environment-path) can
-    be set before syncing to install to the system Python environment and skip environment activation
-    entirely.
+    [`UV_PROJECT_ENVIRONMENT` setting](../../concepts/projects/config.md#project-environment-path)
+    can be set before syncing to install to the system Python environment and skip environment
+    activation entirely.
 
 ### Using installed tools
 
@@ -514,10 +553,10 @@ The `--system` flag can be used to install in the system environment:
 RUN uv pip install --system ruff
 ```
 
-To use the system Python environment by default, set the `UV_SYSTEM_PYTHON` variable:
+To use the system Python environment by default, set the `UV_PIP_SYSTEM_PYTHON` variable:
 
 ```dockerfile title="Dockerfile"
-ENV UV_SYSTEM_PYTHON=1
+ENV UV_PIP_SYSTEM_PYTHON=1
 ```
 
 Alternatively, a virtual environment can be created and activated:
@@ -611,5 +650,6 @@ Verified OK
 !!! tip
 
     These examples use `latest`, but best practice is to verify the attestation for a specific
-    version tag, e.g., `ghcr.io/astral-sh/uv:0.13.6`, or (even better) the specific image digest,
-    such as `ghcr.io/astral-sh/uv@sha256:32a7bb39b496babbd997b0a39a4d66c126bdaf5661b302bf6f06abda8deca6ff`.
+    version tag, e.g., `ghcr.io/astral-sh/uv:0.14.0`, or (even better) the specific image digest,
+    such as
+    `ghcr.io/astral-sh/uv@sha256:32a7bb39b496babbd997b0a39a4d66c126bdaf5661b302bf6f06abda8deca6ff`.

@@ -1,23 +1,23 @@
 use crate::common::finalize_tool_install;
+use crate::error::ToolError;
 use anyhow::{Context, Result};
-use itertools::Itertools;
 use owo_colors::OwoColorize;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::str::FromStr;
-use tracing::{debug, trace};
+use tracing::debug;
 
 use uv_cache::Cache;
 use uv_cache_key::CanonicalUrl;
 use uv_client::BaseClientBuilder;
 use uv_configuration::{
-    Concurrency, Constraints, DryRun, HashCheckingMode, Modifications, TargetTriple,
+    Concurrency, Constraints, DryRun, HashCheckingMode, Modifications, Override, TargetTriple,
 };
 use uv_dispatch::PlatformState;
-use uv_distribution::LoweredExtraBuildDependencies;
-use uv_distribution_types::{ExtraBuildRequires, Index, Name, Requirement, RequirementSource};
+use uv_distribution_types::{ExtraBuildRequires, Index, Requirement, RequirementSource};
+use uv_errors::{Hinted, Hints};
 use uv_fs::{CWD, Simplified};
-use uv_installer::{InstallationStrategy, Planner, SitePackages};
+use uv_installer::SitePackages;
 use uv_normalize::PackageName;
 use uv_pep440::{Operator, Version};
 use uv_preview::{Preview, PreviewFeature};
@@ -33,15 +33,14 @@ use uv_types::{HashStrategy, SourceTreeEditablePolicy};
 use uv_workspace::WorkspaceCache;
 
 use crate::common::{ToolLock, remove_entrypoints, tool_environment_spec};
-use uv_command_support::{ExitStatus, Printer, conjunction};
+use uv_command_support::{ExitStatus, Printer, UvError, conjunction};
 use uv_environment_operations::{
     EnvironmentResolution, EnvironmentUpdate, resolve_environment, sync_environment,
     update_environment,
 };
-use uv_install_operations::loggers::{DefaultInstallLogger, UpgradeInstallLogger};
+use uv_install_operations::loggers::{DefaultInstallLogger, InstallLogger, UpgradeInstallLogger};
 use uv_python_discovery::PythonDownloadReporter;
 use uv_resolve_operations::loggers::SummaryResolveLogger;
-use uv_resolve_operations::resolution_tags;
 use uv_settings::ResolverInstallerSettings;
 
 /// Upgrade a tool.
@@ -62,7 +61,6 @@ pub async fn upgrade(
     workspace_cache: &WorkspaceCache,
     printer: Printer,
     preview: Preview,
-    render_error: fn(&anyhow::Error, Printer) -> std::fmt::Result,
 ) -> Result<ExitStatus> {
     let installed_tools = InstalledTools::from_settings()?.init()?;
     let _lock = installed_tools.lock().await?;
@@ -116,7 +114,8 @@ pub async fn upgrade(
                 install_mirrors.mirrors(),
                 install_mirrors.python_downloads_json_url.as_deref(),
             )
-            .await?
+            .await
+            .map_err(UvError::from)?
             .into_interpreter(),
         )
     } else {
@@ -172,24 +171,14 @@ pub async fn upgrade(
                 }
             }
             Err(err) => {
-                errors.push((name, err));
+                errors.push(
+                    UvError::from(err).context(format!("Failed to upgrade {}", name.green())),
+                );
             }
         }
     }
 
-    if !errors.is_empty() {
-        for (name, err) in errors
-            .into_iter()
-            .sorted_unstable_by(|(name_a, _), (name_b, _)| name_a.cmp(name_b))
-        {
-            trace!("Error trace: {err:?}");
-            render_error(
-                &err.context(format!("Failed to upgrade {}", name.green())),
-                printer,
-            )?;
-        }
-        return Ok(ExitStatus::Failure);
-    }
+    UvError::batch(errors)?;
 
     if did_upgrade_tool.is_empty() && did_upgrade_environment.is_empty() {
         writeln!(printer.stderr(), "Nothing to upgrade")?;
@@ -234,6 +223,22 @@ enum UpgradeOutcome {
     NoOp,
 }
 
+impl UpgradeOutcome {
+    fn from_changes<'a>(
+        name: &PackageName,
+        packages: impl Iterator<Item = &'a PackageName>,
+    ) -> Self {
+        let mut outcome = Self::NoOp;
+        for package in packages {
+            if package == name {
+                return Self::UpgradeTool;
+            }
+            outcome = Self::UpgradeDependencies;
+        }
+        outcome
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum UpgradeConstraint {
     /// The tool remains pinned to an exact version, so an upgrade was skipped.
@@ -267,6 +272,34 @@ struct UpgradeReport {
     constraint: Option<UpgradeConstraint>,
 }
 
+/// An error loading an installed tool for upgrade.
+#[derive(Debug, thiserror::Error)]
+pub enum ToolUpgradeError {
+    #[error("`{name}` is not installed", name = .0.cyan())]
+    NotInstalled(PackageName),
+    #[error("`{name}` is missing a valid receipt", name = .0.cyan())]
+    InvalidReceipt(PackageName),
+    #[error("`{name}` is missing a valid environment", name = .0.cyan())]
+    InvalidEnvironment(PackageName),
+}
+
+impl Hinted for ToolUpgradeError {
+    fn hints(&self) -> Hints<'_> {
+        Hints::from(match self {
+            Self::NotInstalled(name) => format!(
+                "To install `{}`, run `{}`.",
+                name.cyan(),
+                format!("uv tool install {name}").green()
+            ),
+            Self::InvalidReceipt(name) | Self::InvalidEnvironment(name) => format!(
+                "To reinstall `{}`, run `{}`.",
+                name.cyan(),
+                format!("uv tool install --force {name}").green()
+            ),
+        })
+    }
+}
+
 /// Upgrade a specific tool.
 async fn upgrade_tool(
     name: &PackageName,
@@ -283,48 +316,18 @@ async fn upgrade_tool(
     installer_metadata: bool,
     concurrency: &Concurrency,
     preview: Preview,
-) -> Result<UpgradeReport> {
+) -> Result<UpgradeReport, ToolError> {
     let tool_locks = preview.is_enabled(PreviewFeature::ToolInstallLocks);
     // Ensure the tool is installed.
-    let existing_tool_receipt = match installed_tools.get_tool_receipt(name) {
-        Ok(Some(receipt)) => receipt,
-        Ok(None) => {
-            let install_command = format!("uv tool install {name}");
-            return Err(anyhow::anyhow!(
-                "`{}` is not installed; run `{}` to install",
-                name.cyan(),
-                install_command.green()
-            ));
-        }
-        Err(_) => {
-            let install_command = format!("uv tool install --force {name}");
-            return Err(anyhow::anyhow!(
-                "`{}` is missing a valid receipt; run `{}` to reinstall",
-                name.cyan(),
-                install_command.green()
-            ));
-        }
-    };
+    let existing_tool_receipt = installed_tools
+        .get_tool_receipt(name)
+        .map_err(|_| ToolUpgradeError::InvalidReceipt(name.clone()))?
+        .ok_or_else(|| ToolUpgradeError::NotInstalled(name.clone()))?;
 
-    let environment = match installed_tools.get_environment(name, cache) {
-        Ok(Some(environment)) => environment,
-        Ok(None) => {
-            let install_command = format!("uv tool install {name}");
-            return Err(anyhow::anyhow!(
-                "`{}` is not installed; run `{}` to install",
-                name.cyan(),
-                install_command.green()
-            ));
-        }
-        Err(_) => {
-            let install_command = format!("uv tool install --force {name}");
-            return Err(anyhow::anyhow!(
-                "`{}` is missing a valid environment; run `{}` to reinstall",
-                name.cyan(),
-                install_command.green()
-            ));
-        }
-    };
+    let environment = installed_tools
+        .get_environment(name, cache)
+        .map_err(|_| ToolUpgradeError::InvalidEnvironment(name.clone()))?
+        .ok_or_else(|| ToolUpgradeError::NotInstalled(name.clone()))?;
 
     // Restore credentials from user configuration when the receipt refers to the same index.
     // Receipts intentionally omit credentials, including usernames needed for keyring lookups.
@@ -347,9 +350,8 @@ async fn upgrade_tool(
         }
     }
 
-    // Resolve the appropriate settings, preferring: CLI > receipt > user.
     let options = args.clone().combine(receipt.combine(filesystem.clone()));
-    let settings = ResolverInstallerSettings::from(options.clone());
+    let settings = ResolverInstallerSettings::try_from(options.clone())?;
 
     let build_constraints = existing_tool_receipt.build_constraints().to_vec();
     let manifest_constraints = existing_tool_receipt
@@ -363,7 +365,10 @@ async fn upgrade_tool(
     let lock_manifest = ToolLock::manifest(
         existing_tool_receipt.requirements(),
         &manifest_constraints,
-        &manifest_overrides,
+        manifest_overrides
+            .iter()
+            .cloned()
+            .map(Override::Requirement),
         &manifest_excludes,
         &build_constraints,
         &settings.resolver.dependency_metadata,
@@ -422,102 +427,50 @@ async fn upgrade_tool(
         )?;
         let hash_strategy = HashStrategy::from_resolution(&resolution, HashCheckingMode::Verify)?;
 
-        if requested_interpreter.is_some() {
-            let environment =
-                installed_tools.create_environment(name, target_interpreter.clone())?;
-            let environment = sync_environment(
-                environment,
-                &resolution,
-                hash_strategy,
-                Modifications::Exact,
-                build_constraints,
-                (&settings).into(),
-                client_builder,
-                &state,
-                Box::new(DefaultInstallLogger),
-                installer_metadata,
-                concurrency,
-                cache,
-                printer,
-                preview,
-            )
-            .await?;
-            (
-                environment,
-                UpgradeOutcome::UpgradeEnvironment,
-                Some(tool_lock),
-            )
-        } else {
-            // Otherwise, upgrade the existing environment.
-            let ResolverInstallerSettings {
-                resolver:
-                    uv_settings::ResolverSettings {
-                        config_setting,
-                        config_settings_package,
-                        extra_build_dependencies,
-                        extra_build_variables,
-                        ..
-                    },
-                ..
-            } = &settings;
-            let extra_build_requires =
-                LoweredExtraBuildDependencies::from_non_lowered(extra_build_dependencies.clone())
-                    .into_inner();
-            let tags = resolution_tags(
-                None,
-                python_platform,
-                environment.environment().interpreter(),
-            )?;
-            let plan = Planner::new(&resolution).build(
-                site_packages,
-                InstallationStrategy::Permissive,
-                &settings.reinstall,
-                &settings.resolver.build_options,
-                &hash_strategy,
-                &settings.resolver.index_locations,
-                config_setting,
-                config_settings_package,
-                &extra_build_requires,
-                extra_build_variables,
-                cache,
-                environment.environment(),
-                &tags,
-            )?;
-            let plan_is_empty = plan.is_empty();
-            let changes_tool = plan.cached.iter().any(|dist| dist.name() == name)
-                || plan.remote.iter().any(|dist| dist.name() == name)
-                || plan.reinstalls.iter().any(|dist| dist.name() == name)
-                || plan.extraneous.iter().any(|dist| dist.name() == name);
-            let outcome = if plan_is_empty {
-                UpgradeOutcome::NoOp
-            } else if changes_tool {
-                UpgradeOutcome::UpgradeTool
-            } else {
-                UpgradeOutcome::UpgradeDependencies
-            };
-            let environment = if plan_is_empty && !settings.compile_bytecode {
-                environment.into_environment()
-            } else {
-                sync_environment(
-                    environment.into_environment(),
-                    &resolution,
-                    hash_strategy,
-                    Modifications::Exact,
-                    build_constraints,
-                    (&settings).into(),
-                    client_builder,
-                    &state,
-                    Box::new(UpgradeInstallLogger::new(name.clone())),
-                    installer_metadata,
-                    concurrency,
-                    cache,
-                    printer,
-                    preview,
+        let (environment, site_packages, logger): (_, _, Box<dyn InstallLogger>) =
+            if let Some(interpreter) = requested_interpreter {
+                (
+                    installed_tools.create_environment(name, interpreter.clone())?,
+                    None,
+                    Box::new(DefaultInstallLogger),
                 )
-                .await?
+            } else {
+                (
+                    environment.into_environment(),
+                    Some(site_packages),
+                    Box::new(UpgradeInstallLogger::new(name.clone())),
+                )
             };
-            (environment, outcome, Some(tool_lock))
-        }
+        let changelog = sync_environment(
+            &environment,
+            site_packages,
+            &resolution,
+            hash_strategy,
+            python_platform,
+            build_constraints,
+            (&settings).into(),
+            client_builder,
+            &state,
+            logger,
+            installer_metadata,
+            concurrency,
+            cache,
+            printer,
+            preview,
+        )
+        .await?;
+        let outcome = if requested_interpreter.is_some() {
+            UpgradeOutcome::UpgradeEnvironment
+        } else {
+            // Locked tools also refresh their entry points when the same version is reinstalled.
+            UpgradeOutcome::from_changes(
+                name,
+                changelog
+                    .changed_packages()
+                    .chain(changelog.reinstalled_packages()),
+            )
+        };
+        (environment, outcome, Some(tool_lock))
     } else if let Some(interpreter) = requested_interpreter {
         let resolution = resolve_environment(
             spec.into(),
@@ -538,11 +491,12 @@ async fn upgrade_tool(
         )
         .await?;
         let environment = installed_tools.create_environment(name, interpreter.clone())?;
-        let environment = sync_environment(
-            environment,
+        sync_environment(
+            &environment,
+            None,
             &resolution.into(),
             HashStrategy::default(),
-            Modifications::Exact,
+            python_platform,
             build_constraints,
             (&settings).into(),
             client_builder,
@@ -584,17 +538,11 @@ async fn upgrade_tool(
         )
         .await?;
 
-        let outcome = if changelog.includes(name) {
-            UpgradeOutcome::UpgradeTool
-        } else if changelog.is_empty() {
-            UpgradeOutcome::NoOp
-        } else {
-            UpgradeOutcome::UpgradeDependencies
-        };
-
+        let outcome = UpgradeOutcome::from_changes(name, changelog.changed_packages());
         (environment, outcome, None)
     };
 
+    let options = ToolOptions::from_options(options, &settings.resolver.index_locations);
     if matches!(
         outcome,
         UpgradeOutcome::UpgradeEnvironment | UpgradeOutcome::UpgradeTool
@@ -615,7 +563,7 @@ async fn upgrade_tool(
             name,
             &entrypoints,
             installed_tools,
-            &ToolOptions::from(options),
+            &options,
             true,
             existing_tool_receipt.python().to_owned(),
             existing_tool_receipt.requirements().to_vec(),
@@ -630,12 +578,8 @@ async fn upgrade_tool(
         if tool_locks {
             ToolLock::write(&tool_dir, tool_lock.as_ref())?;
         }
-        installed_tools.add_tool_receipt(
-            name,
-            existing_tool_receipt
-                .clone()
-                .with_options(ToolOptions::from(options)),
-        )?;
+        installed_tools
+            .add_tool_receipt(name, existing_tool_receipt.clone().with_options(options))?;
     }
 
     let constraint = match &outcome {

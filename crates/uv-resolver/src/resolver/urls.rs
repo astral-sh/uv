@@ -110,7 +110,7 @@ impl Urls {
         }
 
         // Workspace member sources apply even in forks that exclude their root requirements.
-        for (name, source) in &manifest.workspace_members {
+        for (name, source) in manifest.workspace_members.iter().flatten() {
             let Some(mut url) = source.to_verbatim_parsed_url() else {
                 continue;
             };

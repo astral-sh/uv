@@ -58,6 +58,7 @@ use uv_pep508::{Pep508Error, RequirementOrigin, VerbatimUrl, expand_env_vars};
 use uv_pypi_types::VerbatimParsedUrl;
 #[cfg(feature = "http")]
 use uv_redacted::SafeUrl;
+use uv_warnings::warn_user;
 
 pub use crate::requirement::{MakeEditableError, RequirementsTxtRequirement};
 use crate::shquote::unquote;
@@ -522,12 +523,13 @@ impl RequirementsTxt {
                 RequirementsTxtStatement::UnsupportedOption(flag) => match requirements_txt {
                     RequirementsInput::Stdin => {
                         if flag.cli() {
-                            uv_warnings::warn_user!(
-                                "Ignoring unsupported option from stdin: `{flag}` (hint: pass `{flag}` on the command line instead)",
-                                flag = flag.green()
+                            warn_user!(
+                                "Ignoring unsupported option from stdin: `{flag}`",
+                                flag = flag.green();
+                                hint: format!("Pass `{}` on the command line instead", flag.green()),
                             );
                         } else {
-                            uv_warnings::warn_user!(
+                            warn_user!(
                                 "Ignoring unsupported option from stdin: `{flag}`",
                                 flag = flag.green()
                             );
@@ -535,13 +537,14 @@ impl RequirementsTxt {
                     }
                     RequirementsInput::Local(_) | RequirementsInput::Remote(_) => {
                         if flag.cli() {
-                            uv_warnings::warn_user!(
-                                "Ignoring unsupported option in `{path}`: `{flag}` (hint: pass `{flag}` on the command line instead)",
+                            warn_user!(
+                                "Ignoring unsupported option in `{path}`: `{flag}`",
                                 path = requirements_txt.user_display().cyan(),
-                                flag = flag.green()
+                                flag = flag.green();
+                                hint: format!("Pass `{}` on the command line instead", flag.green()),
                             );
                         } else {
-                            uv_warnings::warn_user!(
+                            warn_user!(
                                 "Ignoring unsupported option in `{path}`: `{flag}`",
                                 path = requirements_txt.user_display().cyan(),
                                 flag = flag.green()
@@ -1135,6 +1138,36 @@ async fn read_url_to_string(
 pub struct RequirementsTxtFileError {
     file: Box<RequirementsInput>,
     error: RequirementsTxtParserError,
+}
+
+impl RequirementsTxtFileError {
+    /// Return whether this is an expected user-facing failure.
+    pub fn is_user_failure(&self) -> bool {
+        match &self.error {
+            RequirementsTxtParserError::Subfile { source, .. } => source.is_user_failure(),
+            #[cfg(feature = "http")]
+            RequirementsTxtParserError::ClientBuild(_, error) => error.is_user_failure(),
+            #[cfg(feature = "http")]
+            RequirementsTxtParserError::Reqwest(..) => false,
+            RequirementsTxtParserError::Io(_)
+            | RequirementsTxtParserError::Url { .. }
+            | RequirementsTxtParserError::FileUrl { .. }
+            | RequirementsTxtParserError::RequirementsInput { .. }
+            | RequirementsTxtParserError::VerbatimUrl { .. }
+            | RequirementsTxtParserError::UrlConversion(_)
+            | RequirementsTxtParserError::UnsupportedUrl(_)
+            | RequirementsTxtParserError::MissingRequirementPrefix(_)
+            | RequirementsTxtParserError::NonEditable { .. }
+            | RequirementsTxtParserError::NoBinary { .. }
+            | RequirementsTxtParserError::OnlyBinary { .. }
+            | RequirementsTxtParserError::UnnamedConstraint { .. }
+            | RequirementsTxtParserError::EditableConstraint { .. }
+            | RequirementsTxtParserError::Parser { .. }
+            | RequirementsTxtParserError::UnsupportedRequirement { .. }
+            | RequirementsTxtParserError::Pep508 { .. }
+            | RequirementsTxtParserError::ParsedUrl { .. } => false,
+        }
+    }
 }
 
 /// Error parsing requirements.txt, error disambiguation

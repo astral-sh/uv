@@ -41,6 +41,42 @@ impl EnvVars {
     #[attr_added_in("0.4.23")]
     pub const UV_INDEX: &'static str = "UV_INDEX";
 
+    /// A whitespace-separated list of named [proxy indexes](../concepts/indexes.md#proxy-indexes)
+    /// in the form `name=URL`. For each proxy, set `UV_PROXY_INDEX_{name}_PROXY_FOR` and
+    /// `UV_PROXY_INDEX_{name}_ARTIFACT_BASE_URL`.
+    #[attr_added_in("0.13.13")]
+    pub const UV_PROXY_INDEX: &'static str = "UV_PROXY_INDEX";
+
+    /// If the default index is just the URL of a configured proxy, use its upstream at the
+    /// same priority. This lets older clients keep using the proxy URL as their default index
+    /// while uv records upstream URLs in lockfiles.
+    #[attr_added_in("0.13.13")]
+    pub const UV_DEFAULT_INDEX_IS_PROXY: &'static str = "UV_DEFAULT_INDEX_IS_PROXY";
+
+    /// The upstream index name or Simple API URL for a proxy declared in `UV_PROXY_INDEX`.
+    /// For a proxy named `my-mirror`, set `UV_PROXY_INDEX_MY_MIRROR_PROXY_FOR`.
+    #[attr_added_in("0.13.13")]
+    #[attr_env_var_pattern("UV_PROXY_INDEX_{name}_PROXY_FOR")]
+    pub fn proxy_index_proxy_for(name: &str) -> String {
+        format!("UV_PROXY_INDEX_{name}_PROXY_FOR")
+    }
+
+    /// The URL prefix for package downloads from a proxy declared in `UV_PROXY_INDEX`.
+    /// For a proxy named `my-mirror`, set `UV_PROXY_INDEX_MY_MIRROR_ARTIFACT_BASE_URL`.
+    #[attr_added_in("0.13.13")]
+    #[attr_env_var_pattern("UV_PROXY_INDEX_{name}_ARTIFACT_BASE_URL")]
+    pub fn proxy_index_artifact_base_url(name: &str) -> String {
+        format!("UV_PROXY_INDEX_{name}_ARTIFACT_BASE_URL")
+    }
+
+    /// Sets or overrides `artifact-base-url` for a named index.
+    /// For an index named `my-index`, set `UV_INDEX_MY_INDEX_ARTIFACT_BASE_URL`.
+    #[attr_added_in("0.13.13")]
+    #[attr_env_var_pattern("UV_INDEX_{name}_ARTIFACT_BASE_URL")]
+    pub fn index_artifact_base_url(name: &str) -> String {
+        format!("UV_INDEX_{name}_ARTIFACT_BASE_URL")
+    }
+
     /// Equivalent to the `--index-url` command-line argument. If set, uv will use this
     /// URL as the default index when searching for packages.
     /// (Deprecated: use `UV_DEFAULT_INDEX` instead.)
@@ -93,11 +129,16 @@ impl EnvVars {
     pub const UV_FORK_STRATEGY: &'static str = "UV_FORK_STRATEGY";
 
     /// Equivalent to the `--system` command-line argument. If set to `true`, uv will
-    /// use the first Python interpreter found in the system `PATH`.
+    /// skip virtual environments when looking for a Python interpreter in `uv pip` and
+    /// `uv python find`.
     ///
-    /// WARNING: `UV_SYSTEM_PYTHON=true` is intended for use in continuous integration (CI)
+    /// WARNING: `UV_PIP_SYSTEM_PYTHON=true` is intended for use in continuous integration (CI)
     /// or containerized environments and should be used with caution, as modifying the system
     /// Python can lead to unexpected behavior.
+    #[attr_added_in("0.14.0")]
+    pub const UV_PIP_SYSTEM_PYTHON: &'static str = "UV_PIP_SYSTEM_PYTHON";
+
+    /// Deprecated alias for `UV_PIP_SYSTEM_PYTHON`. Only used when `UV_PIP_SYSTEM_PYTHON` is unset.
     #[attr_added_in("0.1.18")]
     pub const UV_SYSTEM_PYTHON: &'static str = "UV_SYSTEM_PYTHON";
 
@@ -115,18 +156,26 @@ impl EnvVars {
     #[attr_added_in("0.1.32")]
     pub const UV_BREAK_SYSTEM_PACKAGES: &'static str = "UV_BREAK_SYSTEM_PACKAGES";
 
-    /// Equivalent to the `--native-tls` command-line argument. If set to `true`, uv will
-    /// load TLS certificates from the platform's native certificate store instead of the
-    /// bundled Mozilla root certificates.
-    /// (Deprecated: use `UV_SYSTEM_CERTS` instead.)
-    #[attr_added_in("0.1.19")]
-    pub const UV_NATIVE_TLS: &'static str = "UV_NATIVE_TLS";
-
-    /// Equivalent to the `--system-certs` command-line argument. If set to `true`, uv will
-    /// load TLS certificates from the platform's native certificate store instead of the
-    /// bundled Mozilla root certificates.
+    /// Equivalent to the `--system-certs` command-line argument. Set to `1` to use the system
+    /// certificate store or `0` to use the bundled Mozilla roots.
     #[attr_added_in("0.11.0")]
     pub const UV_SYSTEM_CERTS: &'static str = "UV_SYSTEM_CERTS";
+
+    /// Equivalent to the `--tls-ca-store` command-line argument. Set to `system` to use the
+    /// system store or `bundled` to use the bundled Mozilla roots. Both `webpki` and `mozilla`
+    /// are aliases for `bundled`.
+    ///
+    /// On macOS and Windows, uv uses the system store by default. On Linux, uv uses bundled
+    /// Mozilla roots by default. A future release will prefer the system store on Linux.
+    /// To try the new default, enable the `system-certs-default` preview feature.
+    ///
+    /// To trust both stores, set `UV_TLS_CA_STORE=system,bundled`. Use this combination with
+    /// caution, as it can restore trust in roots removed from the system store.
+    ///
+    /// This variable takes precedence over `UV_SYSTEM_CERTS`. Custom CA certificates specified
+    /// with `SSL_CERT_FILE` or `SSL_CERT_DIR` override the selected stores.
+    #[attr_added_in("0.13.17")]
+    pub const UV_TLS_CA_STORE: &'static str = "UV_TLS_CA_STORE";
 
     /// Equivalent to the `--index-strategy` command-line argument.
     ///
@@ -210,8 +259,8 @@ impl EnvVars {
     #[attr_added_in("0.11.16")]
     pub const UV_NO_SYSTEM_CONFIG: &'static str = "UV_NO_SYSTEM_CONFIG";
 
-    /// Equivalent to the `--isolated` command-line argument. If set, uv will avoid discovering
-    /// a `pyproject.toml` or `uv.toml` file.
+    /// Use an isolated virtual environment for commands that support `--isolated`, such as
+    /// `uv run`, `uv check`, and `uv tool run`.
     #[attr_added_in("0.8.14")]
     pub const UV_ISOLATED: &'static str = "UV_ISOLATED";
 
@@ -375,8 +424,13 @@ impl EnvVars {
     #[attr_added_in("0.4.30")]
     pub const UV_PUBLISH_CHECK_URL: &'static str = "UV_PUBLISH_CHECK_URL";
 
+    /// Equivalent to the `--attestations` command-line argument in `uv publish`.
+    /// Controls when uv generates PEP 740 publish attestations.
+    #[attr_added_in("0.13.14")]
+    pub const UV_PUBLISH_ATTESTATIONS: &'static str = "UV_PUBLISH_ATTESTATIONS";
+
     /// Equivalent to the `--no-attestations` command-line argument in `uv publish`. If set,
-    /// uv will skip uploading any collected attestations for the published distributions.
+    /// uv will skip generating and uploading attestations.
     #[attr_added_in("0.9.12")]
     pub const UV_PUBLISH_NO_ATTESTATIONS: &'static str = "UV_PUBLISH_NO_ATTESTATIONS";
 
@@ -403,6 +457,10 @@ impl EnvVars {
     #[attr_added_in("0.8.4")]
     pub const UV_PREVIEW_FEATURES: &'static str = "UV_PREVIEW_FEATURES";
 
+    /// Equivalent to the `--variants-target` argument.
+    #[attr_hidden]
+    pub const UV_VARIANTS_TARGET: &'static str = "UV_VARIANTS_TARGET";
+
     /// Equivalent to the `--token` argument for self update. A GitHub token for authentication.
     #[attr_added_in("0.4.10")]
     pub const UV_GITHUB_TOKEN: &'static str = "UV_GITHUB_TOKEN";
@@ -424,11 +482,6 @@ impl EnvVars {
     /// filing an issue with the package maintainer.
     #[attr_added_in("0.8.6")]
     pub const UV_INSECURE_NO_ZIP_VALIDATION: &'static str = "UV_INSECURE_NO_ZIP_VALIDATION";
-
-    /// Use the legacy backend to read and write tar archives.
-    /// Set to a true value (e.g., `1`) to enable this compatibility fallback.
-    #[attr_added_in("0.13.0")]
-    pub const UV_LEGACY_TAR_BACKEND: &'static str = "UV_LEGACY_TAR_BACKEND";
 
     /// Sets the maximum number of in-flight concurrent downloads that uv will
     /// perform at any given time.
@@ -761,7 +814,8 @@ impl EnvVars {
     #[attr_added_in("0.11.16")]
     pub const UV_INTERNAL__TEST_SMB_FS: &'static str = "UV_INTERNAL__TEST_SMB_FS";
 
-    /// Path to a directory on a filesystem with a low hardlink limit (e.g., minix with ~250).
+    /// Path to a directory on a filesystem that supports 64-character cache filenames
+    /// and limits each file to fewer than 66,000 hardlinks, such as ext4.
     ///
     /// When populated, uv will run additional tests that exercise EMLINK recovery.
     #[attr_hidden]
@@ -847,8 +901,9 @@ impl EnvVars {
     /// Requires a PEM-encoded certificate file (e.g., `certs.pem`, `ca-bundle.crt`). DER-encoded
     /// files are not supported.
     ///
-    /// When set, this overrides the default certificate source (bundled Mozilla roots or system
-    /// certificates). Only the certificates in this file will be trusted.
+    /// A non-empty value overrides the default certificate source (bundled Mozilla roots or
+    /// system certificates). If `SSL_CERT_DIR` is also set, uv trusts certificates from both
+    /// the file and the directories.
     #[attr_added_in("0.1.14")]
     pub const SSL_CERT_FILE: &'static str = "SSL_CERT_FILE";
 
@@ -865,8 +920,9 @@ impl EnvVars {
     ///
     /// Only PEM-encoded files are supported, i.e., DER-encoded files are not supported.
     ///
-    /// When set, this overrides the default certificate source (bundled Mozilla roots or system
-    /// certificates). Only the certificates in this directory will be trusted.
+    /// A non-empty value overrides the default certificate source (bundled Mozilla roots or
+    /// system certificates). If `SSL_CERT_FILE` is also set, uv trusts certificates from both
+    /// the file and the directories.
     #[attr_added_in("0.9.10")]
     pub const SSL_CERT_DIR: &'static str = "SSL_CERT_DIR";
 
@@ -1131,6 +1187,11 @@ impl EnvVars {
     #[attr_hidden]
     #[attr_added_in("0.8.18")]
     pub const PYPI_ID_TOKEN: &'static str = "PYPI_ID_TOKEN";
+
+    /// The GitLab CI ID token with audience `sigstore` for signing publish attestations.
+    #[attr_hidden]
+    #[attr_added_in("0.13.14")]
+    pub const SIGSTORE_ID_TOKEN: &'static str = "SIGSTORE_ID_TOKEN";
 
     /// Used for testing GitLab CI trusted publishing.
     #[attr_hidden]
@@ -1456,6 +1517,15 @@ impl EnvVars {
     #[attr_hidden]
     #[attr_added_in("0.13.6")]
     pub const NV_VARIANT_PROVIDER_FORCE_SM_ARCH: &'static str = "NV_VARIANT_PROVIDER_FORCE_SM_ARCH";
+
+    // TODO(konsti): Unhide this override once wheel variants leave preview and the upstream TPU
+    // provider settles on its final name.
+    /// Override TPU presence for the TPU wheel variant provider. The upstream provider treats
+    /// `true`, `1`, and `yes` (case-insensitive) as present and any other value as absent.
+    #[attr_hidden]
+    #[attr_added_in("0.13.8")]
+    pub const TPU_VARIANT_PROVIDER_FORCE_PRESENT: &'static str =
+        "TPU_VARIANT_PROVIDER_FORCE_PRESENT";
 
     /// The AMD GPU architecture to assume when inferring the PyTorch backend (e.g., `gfx1100`).
     #[attr_hidden]

@@ -123,7 +123,8 @@ pub async fn metadata(
                         cache,
                         printer,
                     )
-                    .await?
+                    .await
+                    .map_err(UvError::from)?
                     .into_interpreter(),
                     LockTarget::Workspace(workspace) => {
                         let project_python = ProjectPythonRequest::from_request(
@@ -151,7 +152,8 @@ pub async fn metadata(
                             cache,
                             printer,
                         )
-                        .await?
+                        .await
+                        .map_err(UvError::from)?
                         .into_interpreter()
                     }
                 };
@@ -186,7 +188,7 @@ pub async fn metadata(
             .await
             {
                 Ok(lock) => lock.into_lock(),
-                Err(err @ LockError::LockMismatch(..)) => return Err(UvError::user(err).into()),
+                Err(err @ LockError::LockMismatch { .. }) => return Err(UvError::user(err).into()),
                 Err(err) => return Err(UvError::from(err).into()),
             };
             &resolved_lock
@@ -231,7 +233,8 @@ pub async fn metadata(
                     LinkErrorReporting::User,
                     printer,
                 )
-                .await?
+                .await
+                .map_err(UvError::from)?
                 .into_environment()?
             }
             MetadataSource::Manifest(LockTarget::Script(script)) => ScriptEnvironment::get_or_init(
@@ -249,7 +252,8 @@ pub async fn metadata(
                 DryRun::Disabled,
                 printer,
             )
-            .await?
+            .await
+            .map_err(UvError::from)?
             .into_environment()?,
             MetadataSource::Lockfile(workspace) => ProjectEnvironment::get_or_init(
                 ProjectEnvironmentTarget::Lockfile {
@@ -272,20 +276,26 @@ pub async fn metadata(
                 LinkErrorReporting::User,
                 printer,
             )
-            .await?
+            .await
+            .map_err(UvError::from)?
             .into_environment()?,
         })
     } else {
         match &source {
             MetadataSource::Manifest(LockTarget::Workspace(workspace)) => {
-                ProjectInterpreter::discover_existing(workspace.install_path(), active, cache)?
+                ProjectInterpreter::discover_existing((*workspace).into(), active, cache)?
             }
             MetadataSource::Manifest(LockTarget::Script(script)) => {
                 ScriptInterpreter::discover_existing((*script).into(), active, cache)
             }
-            MetadataSource::Lockfile(workspace) => {
-                ProjectInterpreter::discover_existing(workspace.root(), active, cache)?
-            }
+            MetadataSource::Lockfile(workspace) => ProjectInterpreter::discover_existing(
+                ProjectEnvironmentTarget::Lockfile {
+                    root: workspace.root(),
+                    lock,
+                },
+                active,
+                cache,
+            )?,
         }
     };
 
@@ -348,7 +358,7 @@ fn metadata_for_target(
 
 fn print_metadata(export: &Metadata, printer: Printer) -> Result<ExitStatus> {
     if printer.stdout_important() == Stdout::Enabled {
-        let mut stdout = BufWriter::new(anstream::stdout().lock());
+        let mut stdout = BufWriter::new(std::io::stdout().lock());
         export.write_json(&mut stdout)?;
         writeln!(stdout)?;
         stdout.flush()?;

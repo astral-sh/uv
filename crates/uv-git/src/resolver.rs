@@ -8,7 +8,7 @@ use papaya::{HashMap, ResizeMode};
 use reqwest_middleware::ClientWithMiddleware;
 use tracing::debug;
 
-use uv_cache_key::{RepositoryUrl, cache_digest};
+use uv_cache_key::{GitUpstreamUrl, cache_digest};
 use uv_fs::{LockedFile, LockedFileError, LockedFileMode};
 use uv_git_types::{GitHubRepository, GitOid, GitReference, GitUrl};
 use uv_static::EnvVars;
@@ -62,8 +62,8 @@ impl GitResolverError {
 /// HTTP settings for fetching a Git repository.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GitHttpSettings {
-    disable_ssl: bool,
-    offline: bool,
+    pub(crate) disable_ssl: bool,
+    pub(crate) offline: bool,
 }
 
 impl GitHttpSettings {
@@ -140,7 +140,8 @@ impl GitResolver {
         }
 
         // If the URL is a GitHub URL, attempt to resolve it via the GitHub API.
-        let Some(GitHubRepository { owner, repo }) = GitHubRepository::parse(url.repository())
+        let Some(GitHubRepository { owner, repo }) =
+            GitHubRepository::parse(url.repository().as_url())
         else {
             return Ok(None);
         };
@@ -241,16 +242,9 @@ impl GitResolver {
         .await?;
 
         // Fetch the Git repository.
+        let source = GitSource::new(url.as_ref().clone(), cache, http_settings);
         let source = if let Some(reporter) = reporter {
-            GitSource::new(url.as_ref().clone(), cache, http_settings.offline)
-                .with_reporter(reporter)
-        } else {
-            GitSource::new(url.as_ref().clone(), cache, http_settings.offline)
-        };
-
-        // If necessary, disable SSL.
-        let source = if http_settings.disable_ssl {
-            source.dangerous()
+            source.with_reporter(reporter)
         } else {
             source
         };
@@ -326,8 +320,8 @@ pub struct ResolvedRepositoryReference {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RepositoryReference {
-    /// The URL of the Git repository, with any query parameters and fragments removed.
-    pub url: RepositoryUrl,
+    /// The normalized Git repository URL used as the repository's identity.
+    pub url: GitUpstreamUrl,
     /// The reference to the commit to use, which could be a branch, tag, or revision.
     pub reference: GitReference,
 }

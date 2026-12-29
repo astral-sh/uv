@@ -1,35 +1,43 @@
 #[cfg(feature = "schemars")]
 use std::borrow::Cow;
-use std::{fmt::Debug, num::NonZeroUsize, path::Path, path::PathBuf};
+use std::{fmt::Debug, num::NonZeroUsize, path::Path, path::PathBuf, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
 use uv_cache_info::CacheKey;
+use uv_client::TlsCaStores;
 use uv_configuration::{
-    AddBoundsKind, AnnotationStyle, BuildIsolation, ExcludeDependency, ExcludeNewerPackage,
-    ForkStrategy, IndexStrategy, KeyringProviderType, PackageNameSpecifier, PrereleaseMode,
-    PrereleasePackage, ProxyUrl, Reinstall, RequiredVersion, ResolutionMode, TargetTriple,
-    TrustedHost, TrustedPublishing, Upgrade, serialize_exclude_newer_package_with_spans,
+    AddBoundsKind, AnnotationStyle, Attestations, BreakSystemPackagesRequest, BuildIsolation,
+    CompileBytecodeRequest, ExcludeDependency, ExcludeNewerPackage, ForkStrategy, IndexStrategy,
+    KeyringProviderType, PackageNameSpecifier, PrereleaseMode, PrereleasePackage, ProxyUrl,
+    Reinstall, RequiredVersion, ResolutionMode, TargetTriple, TrustedHost, TrustedPublishing,
+    Upgrade, serialize_exclude_newer_package_with_spans,
 };
 use uv_distribution_types::{
     ConfigSettings, ExcludeNewerOverride, ExcludeNewerSpan, ExcludeNewerValue, ExtraBuildVariables,
     Index, IndexLocations, IndexUrl, IndexUrlError, MinimumLibcVersion, Origin,
-    PackageConfigSettings, PipExtraIndex, PipFindLinks, PipIndex, StaticMetadata,
+    PackageConfigSettings, PipExtraIndex, PipFindLinks, PipIndex, ProxyIndex, StaticMetadata,
+    SupportedVariantProperties,
 };
 use uv_install_wheel::LinkMode;
 use uv_macros::{CombineOptions, DeserializeUntagged, OptionsMetadata};
-use uv_normalize::{ExtraName, PackageName, PipGroupName};
+use uv_normalize::{ExtraName, InvalidNameError, PackageName, PipGroupName};
 use uv_pep508::Requirement;
 use uv_preview::{MaybePreviewFeature, Preview};
 use uv_pypi_types::{SupportedEnvironments, VerbatimParsedUrl};
-use uv_python_types::{PythonDownloadMirrors, PythonDownloads, PythonPreference, PythonVersion};
+use uv_python_types::{
+    PythonDownloadMirrors, PythonDownloads, PythonPreference, PythonVersion, SystemPythonRequest,
+};
 use uv_redacted::SafeUrl;
 use uv_torch::TorchMode;
 use uv_workspace::pyproject::{
     BuildConstraintDependency, ExtraBuildDependencies, OverrideDependency,
 };
 
-use crate::{EnvironmentOptions, FilesystemOptions};
+use crate::index_environment::{apply_artifact_base_urls, default_index_is_proxy};
+use crate::{
+    Combine, EnvironmentOptions, FilesystemOptions, IndexSettingsError, ParsedOptions, TlsCaStore,
+};
 
 /// A `pyproject.toml` with an (optional) `[tool.uv]` section.
 #[allow(dead_code)]
@@ -42,26 +50,7 @@ pub(crate) struct PyProjectToml {
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct Tools {
-    pub(crate) uv: Option<Options>,
-}
-
-/// A `pyproject.toml` with an (optional) `[tool.uv.required-version]`.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub(crate) struct PyProjectRequiredVersionToml {
-    pub(crate) tool: Option<RequiredVersionTools>,
-}
-
-/// A `[tool]` section containing only the fields required for `required-version` discovery.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub(crate) struct RequiredVersionTools {
-    pub(crate) uv: Option<RequiredVersionOptions>,
-}
-
-/// The minimal `[tool.uv]` subset required to enforce `required-version` before full parsing.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) struct RequiredVersionOptions {
-    pub(crate) required_version: Option<RequiredVersion>,
+    pub(crate) uv: Option<ParsedOptions>,
 }
 
 /// A `uv.toml` containing only the fields required for `required-version` discovery.
@@ -122,7 +111,7 @@ pub struct Options {
     /// determine whether any files have changed.
     ///
     /// Cache keys can also include version control information. For example, if a project uses
-    /// `setuptools_scm` to read its version from a Git commit, you can specify `cache-keys = [{ git = { commit = true }, { file = "pyproject.toml" }]`
+    /// `setuptools_scm` to read its version from a Git commit, you can specify `cache-keys = [{ git = { commit = true } }, { file = "pyproject.toml" }]`
     /// to include the current Git commit hash in the cache key (in addition to the
     /// `pyproject.toml`). Git tags are also supported via `cache-keys = [{ git = { commit = true, tags = true } }]`.
     ///
@@ -252,6 +241,91 @@ impl Options {
     }
 }
 
+/// The CA stores selected by configuration files.
+#[derive(Debug, Clone, Default, OptionsMetadata)]
+#[cfg_attr(
+    feature = "schemars",
+    derive(schemars::JsonSchema),
+    schemars(rename_all = "kebab-case")
+)]
+pub struct TlsOptions {
+    /// The certificate authority (CA) stores to trust when verifying TLS certificates.
+    ///
+    /// Use `"system"` for the operating system's certificate store or `"bundled"` for
+    /// the Mozilla roots bundled with uv. To trust both, specify a list. Including
+    /// `"bundled"` can restore trust in roots removed from the system store.
+    ///
+    /// On macOS and Windows, uv uses the system store by default. On Linux, uv uses bundled
+    /// Mozilla roots by default. A future release will prefer the system store on Linux.
+    /// To try the new default, enable the `system-certs-default` preview feature.
+    ///
+    /// Within a single file, uv prefers `tls-ca-store` over [`system-certs`](#system-certs).
+    /// Across files, the highest-priority file that sets either option determines the
+    /// selection. For example, `system-certs = true` in the project's `uv.toml` overrides
+    /// `tls-ca-store = "bundled"` in the user's `uv.toml`.
+    #[option(
+        default = "\"system\" (macOS and Windows) or \"bundled\" (Linux)",
+        value_type = "str | list[str]",
+        uv_toml_only = true,
+        example = r#"
+            tls-ca-store = ["system", "bundled"]
+        "#
+    )]
+    #[cfg_attr(feature = "schemars", schemars(with = "Option<TlsCaStoreOption>"))]
+    pub(crate) tls_ca_store: Option<TlsCaStores>,
+    /// Whether to load TLS certificates from the platform's native certificate store.
+    ///
+    /// Enabling this setting selects the same roots as setting [`tls-ca-store`](#tls-ca-store)
+    /// to `"system"`. When disabled, uv uses the bundled Mozilla roots (`"bundled"`).
+    #[option(
+        default = "true (macOS and Windows) or false (Linux)",
+        value_type = "bool",
+        uv_toml_only = true,
+        example = r#"
+            system-certs = true
+        "#
+    )]
+    pub(crate) system_certs: Option<bool>,
+}
+
+#[derive(Debug, Clone, DeserializeUntagged)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema), schemars(untagged))]
+#[serde(expecting = "a CA store name or a non-empty list of CA store names")]
+enum TlsCaStoreOption {
+    #[untagged(string)]
+    Store(TlsCaStore),
+    #[untagged(seq)]
+    Stores(#[cfg_attr(feature = "schemars", schemars(length(min = 1)))] Vec<TlsCaStore>),
+}
+
+impl TlsOptions {
+    fn new(
+        tls_ca_store: Option<TlsCaStoreOption>,
+        system_certs: Option<bool>,
+    ) -> Result<Self, &'static str> {
+        let tls_ca_store = match tls_ca_store {
+            Some(TlsCaStoreOption::Store(store)) => Some(TlsCaStore::resolve(&[store])),
+            Some(TlsCaStoreOption::Stores(stores)) => {
+                if stores.is_empty() {
+                    return Err("`tls-ca-store` must contain at least one CA store");
+                }
+                Some(TlsCaStore::resolve(&stores))
+            }
+            None => None,
+        };
+        Ok(Self {
+            tls_ca_store,
+            system_certs,
+        })
+    }
+
+    /// Resolve the CA stores selected in the highest-priority configuration file.
+    pub fn resolve(&self) -> Option<TlsCaStores> {
+        self.tls_ca_store
+            .or_else(|| self.system_certs.map(TlsCaStores::from_system_certs))
+    }
+}
+
 /// Global settings, relevant to all invocations.
 #[derive(Debug, Clone, Default, Deserialize, CombineOptions, OptionsMetadata)]
 #[serde(try_from = "GlobalOptionsWire", rename_all = "kebab-case")]
@@ -272,35 +346,8 @@ pub struct GlobalOptions {
         "#
     )]
     pub required_version: Option<RequiredVersion>,
-    /// Whether to load TLS certificates from the platform's native certificate store.
-    ///
-    /// By default, uv uses bundled Mozilla root certificates. When enabled, this loads
-    /// certificates from the platform's native certificate store instead.
-    #[option(
-        default = "false",
-        value_type = "bool",
-        uv_toml_only = true,
-        example = r#"
-            system-certs = true
-        "#
-    )]
-    pub system_certs: Option<bool>,
-    /// Whether to load TLS certificates from the platform's native certificate store.
-    ///
-    /// By default, uv uses bundled Mozilla root certificates. When enabled, this loads
-    /// certificates from the platform's native certificate store instead.
-    ///
-    /// (Deprecated: use `system-certs` instead.)
-    #[deprecated(note = "use `system-certs` instead")]
-    #[option(
-        default = "false",
-        value_type = "bool",
-        uv_toml_only = true,
-        example = r#"
-            native-tls = true
-        "#
-    )]
-    pub native_tls: Option<bool>,
+    #[serde(flatten)]
+    pub tls: TlsOptions,
     /// Disable network access, relying only on locally cached data and locally available files.
     #[option(
         default = "false",
@@ -446,8 +493,8 @@ pub struct GlobalOptions {
 #[serde(rename_all = "kebab-case")]
 struct GlobalOptionsWire {
     required_version: Option<RequiredVersion>,
+    tls_ca_store: Option<TlsCaStoreOption>,
     system_certs: Option<bool>,
-    native_tls: Option<bool>,
     offline: Option<bool>,
     no_cache: Option<bool>,
     cache_dir: Option<PathBuf>,
@@ -469,12 +516,11 @@ struct GlobalOptionsWire {
 impl TryFrom<GlobalOptionsWire> for GlobalOptions {
     type Error = &'static str;
 
-    #[allow(deprecated)]
     fn try_from(value: GlobalOptionsWire) -> Result<Self, Self::Error> {
         let GlobalOptionsWire {
             required_version,
+            tls_ca_store,
             system_certs,
-            native_tls,
             offline,
             no_cache,
             cache_dir,
@@ -493,8 +539,7 @@ impl TryFrom<GlobalOptionsWire> for GlobalOptions {
 
         Ok(Self {
             required_version,
-            system_certs,
-            native_tls,
+            tls: TlsOptions::new(tls_ca_store, system_certs)?,
             offline,
             no_cache,
             cache_dir,
@@ -559,6 +604,7 @@ fn rebase_indexes(
 #[derive(Debug, Clone, Default, CombineOptions)]
 pub struct InstallerOptions {
     index: Option<Vec<Index>>,
+    proxy_index: Option<Vec<ProxyIndex>>,
     index_url: Option<PipIndex>,
     extra_index_url: Option<Vec<PipExtraIndex>>,
     no_index: Option<bool>,
@@ -568,7 +614,7 @@ pub struct InstallerOptions {
     config_settings: Option<ConfigSettings>,
     exclude_newer: Option<ExcludeNewerOverride>,
     link_mode: Option<LinkMode>,
-    compile_bytecode: Option<bool>,
+    compile_bytecode: Option<CompileBytecodeRequest>,
     reinstall: Option<Reinstall>,
     build_isolation: Option<BuildIsolation>,
     no_build: Option<bool>,
@@ -583,6 +629,7 @@ pub struct InstallerOptions {
 #[derive(Debug, Clone, Default, CombineOptions)]
 pub struct IndexOptions {
     pub index: Option<Vec<Index>>,
+    pub proxy_index: Option<Vec<ProxyIndex>>,
     pub index_url: Option<PipIndex>,
     pub extra_index_url: Option<Vec<PipExtraIndex>>,
     pub no_index: Option<bool>,
@@ -602,28 +649,49 @@ impl IndexOptions {
 
         Ok(self)
     }
-}
 
-impl From<IndexOptions> for IndexLocations {
-    fn from(value: IndexOptions) -> Self {
-        let IndexOptions {
+    /// Resolve all index declarations, with requirements file entries at the lowest priority.
+    pub(crate) fn into_index_locations(
+        self,
+        requirements: impl IntoIterator<Item = Index>,
+    ) -> Result<IndexLocations, IndexSettingsError> {
+        let Self {
             index,
+            proxy_index,
             index_url,
             extra_index_url,
             no_index,
             find_links,
-        } = value;
-
-        Self::new(
-            index
-                .into_iter()
-                .flatten()
-                .chain(extra_index_url.into_iter().flatten().map(Index::from))
-                .chain(index_url.into_iter().map(Index::from))
-                .collect(),
+        } = self;
+        let no_index = no_index.unwrap_or_default();
+        let mut indexes: Vec<_> = index
+            .into_iter()
+            .flatten()
+            .chain(extra_index_url.into_iter().flatten().map(Index::from))
+            .chain(index_url.into_iter().map(Index::from))
+            .chain(requirements)
+            .collect();
+        if !no_index {
+            apply_artifact_base_urls(&mut indexes)?;
+        }
+        let proxy_index = proxy_index.unwrap_or_default();
+        if default_index_is_proxy()? {
+            IndexLocations::resolve_proxy_defaults(&mut indexes, &proxy_index);
+        }
+        Ok(IndexLocations::new(
+            indexes,
+            proxy_index,
             find_links.into_iter().flatten().map(Index::from).collect(),
-            no_index.unwrap_or_default(),
-        )
+            no_index,
+        )?)
+    }
+}
+
+impl TryFrom<IndexOptions> for IndexLocations {
+    type Error = IndexSettingsError;
+
+    fn try_from(options: IndexOptions) -> Result<Self, Self::Error> {
+        options.into_index_locations([])
     }
 }
 
@@ -631,6 +699,7 @@ impl From<IndexOptions> for PipOptions {
     fn from(value: IndexOptions) -> Self {
         let IndexOptions {
             index,
+            proxy_index,
             index_url,
             extra_index_url,
             no_index,
@@ -639,6 +708,7 @@ impl From<IndexOptions> for PipOptions {
 
         Self {
             index,
+            proxy_index,
             index_url,
             extra_index_url,
             no_index,
@@ -648,48 +718,75 @@ impl From<IndexOptions> for PipOptions {
     }
 }
 
-/// Settings relevant to all resolver operations.
-#[derive(Debug, Clone, Default, CombineOptions)]
-pub struct ResolverOptions {
-    pub indexes: IndexOptions,
-    pub index_strategy: Option<IndexStrategy>,
-    pub keyring_provider: Option<KeyringProviderType>,
-    pub resolution: Option<ResolutionMode>,
-    pub prerelease: Option<PrereleaseMode>,
-    pub prerelease_package: Option<PrereleasePackage>,
-    pub fork_strategy: Option<ForkStrategy>,
-    pub dependency_metadata: Option<Vec<StaticMetadata>>,
-    pub config_settings: Option<ConfigSettings>,
-    pub config_settings_package: Option<PackageConfigSettings>,
-    pub exclude_newer: Option<ExcludeNewerOverride>,
-    pub exclude_newer_package: Option<ExcludeNewerPackage>,
-    pub link_mode: Option<LinkMode>,
-    pub torch_backend: Option<TorchMode>,
-    pub upgrade: Option<Upgrade>,
-    pub require_build_hashes: Option<bool>,
-    pub build_isolation: Option<BuildIsolation>,
-    pub no_build: Option<bool>,
-    pub no_build_package: Option<Vec<PackageName>>,
-    pub no_binary: Option<bool>,
-    pub no_binary_package: Option<Vec<PackageName>>,
-    pub extra_build_dependencies: Option<ExtraBuildDependencies>,
-    pub extra_build_variables: Option<ExtraBuildVariables>,
-    pub no_sources: Option<bool>,
-    pub no_sources_package: Option<Vec<PackageName>>,
+/// Package names for `--no-build-package` or `--no-binary-package`.
+#[derive(Debug, Clone)]
+pub struct BuildPackageList {
+    pub(crate) packages: Vec<PackageName>,
+    reset: bool,
 }
 
-impl ResolverOptions {
-    /// Resolve the [`ResolverOptions`] relative to the given root directory.
-    pub fn relative_to(mut self, root_dir: &Path) -> Result<Self, IndexUrlError> {
-        self.indexes = self.indexes.relative_to(root_dir)?;
-        Ok(self)
+impl From<Vec<PackageName>> for BuildPackageList {
+    fn from(packages: Vec<PackageName>) -> Self {
+        Self {
+            packages,
+            reset: false,
+        }
     }
 }
 
-/// Shared settings, relevant to all operations that must resolve and install dependencies. The
-/// union of [`InstallerOptions`] and [`ResolverOptions`].
+impl FromStr for BuildPackageList {
+    type Err = InvalidNameError;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        let mut list = Self::from(Vec::new());
+        for name in input.split(',') {
+            if name == ":none:" {
+                list.packages.clear();
+                list.reset = true;
+            } else {
+                list.packages.push(name.parse()?);
+            }
+        }
+        Ok(list)
+    }
+}
+
+impl BuildPackageList {
+    /// Process repeated flags in command-line order. A later reset discards earlier names.
+    pub fn from_args(args: Vec<Self>) -> Option<Self> {
+        args.into_iter().reduce(|mut list, next| {
+            if next.reset {
+                return next;
+            }
+            list.packages.extend(next.packages);
+            list
+        })
+    }
+
+    fn into_packages(self) -> Option<Vec<PackageName>> {
+        (!self.reset || !self.packages.is_empty()).then_some(self.packages)
+    }
+}
+
+impl Combine for Option<BuildPackageList> {
+    fn combine(self, other: Self) -> Self {
+        // A `:none:` reset applies to every lower-priority source, including a tool receipt
+        // that may be merged after the environment.
+        match (self, other) {
+            (Some(mut list), Some(other)) if !list.reset => {
+                list.packages.extend(other.packages);
+                list.reset = other.reset;
+                Some(list)
+            }
+            (a, b) => a.or(b),
+        }
+    }
+}
+
+/// Shared options for resolving and installing dependencies.
 #[derive(Debug, Clone, Default, CombineOptions)]
 pub struct ResolverInstallerOptions {
+    pub variants_target: Option<SupportedVariantProperties>,
     pub indexes: IndexOptions,
     pub index_strategy: Option<IndexStrategy>,
     pub keyring_provider: Option<KeyringProviderType>,
@@ -708,15 +805,15 @@ pub struct ResolverInstallerOptions {
     pub exclude_newer_package: Option<ExcludeNewerPackage>,
     pub link_mode: Option<LinkMode>,
     pub torch_backend: Option<TorchMode>,
-    pub compile_bytecode: Option<bool>,
+    pub compile_bytecode: Option<CompileBytecodeRequest>,
     pub no_sources: Option<bool>,
     pub no_sources_package: Option<Vec<PackageName>>,
     pub upgrade: Option<Upgrade>,
     pub reinstall: Option<Reinstall>,
     pub no_build: Option<bool>,
-    pub no_build_package: Option<Vec<PackageName>>,
+    pub no_build_package: Option<BuildPackageList>,
     pub no_binary: Option<bool>,
-    pub no_binary_package: Option<Vec<PackageName>>,
+    pub no_binary_package: Option<BuildPackageList>,
 }
 
 impl ResolverInstallerOptions {
@@ -731,6 +828,7 @@ impl From<ResolverInstallerSchema> for ResolverInstallerOptions {
     fn from(value: ResolverInstallerSchema) -> Self {
         let ResolverInstallerSchema {
             index,
+            proxy_index,
             index_url,
             extra_index_url,
             no_index,
@@ -766,8 +864,10 @@ impl From<ResolverInstallerSchema> for ResolverInstallerOptions {
             no_binary_package,
         } = value;
         Self {
+            variants_target: None,
             indexes: IndexOptions {
                 index,
+                proxy_index,
                 index_url,
                 extra_index_url,
                 no_index,
@@ -785,7 +885,7 @@ impl From<ResolverInstallerSchema> for ResolverInstallerOptions {
             require_build_hashes,
             build_isolation: BuildIsolation::from_args(
                 no_build_isolation,
-                no_build_isolation_package.into_iter().flatten().collect(),
+                no_build_isolation_package.unwrap_or_default(),
             ),
             extra_build_dependencies,
             extra_build_variables,
@@ -807,9 +907,9 @@ impl From<ResolverInstallerSchema> for ResolverInstallerOptions {
             ),
             reinstall: Reinstall::from_args(reinstall, reinstall_package.unwrap_or_default()),
             no_build,
-            no_build_package,
+            no_build_package: no_build_package.map(Into::into),
             no_binary,
-            no_binary_package,
+            no_binary_package: no_binary_package.map(Into::into),
         }
     }
 }
@@ -871,6 +971,30 @@ pub struct ResolverInstallerSchema {
         "#
     )]
     pub index: Option<Vec<Index>>,
+    /// The proxy indexes to use when resolving and downloading packages.
+    ///
+    /// `proxy-for` selects the upstream index by name or Simple API URL. uv looks up packages
+    /// at the proxy's `url` and downloads files under the proxy's `artifact-base-url`.
+    ///
+    /// In lockfiles, uv records the upstream index URL. For package file URLs, uv replaces
+    /// the proxy's `artifact-base-url` with the upstream index's `artifact-base-url`.
+    #[option(
+        default = "\"[]\"",
+        value_type = "dict",
+        example = r#"
+            [[tool.uv.index]]
+            name = "pypi"
+            url = "https://pypi.org/simple/"
+            default = true
+
+            [[tool.uv.proxy-index]]
+            name = "socket"
+            url = "https://proxy.example.com/simple/"
+            artifact-base-url = "https://proxy.example.com/files/"
+            proxy-for = "pypi"
+        "#
+    )]
+    pub proxy_index: Option<Vec<ProxyIndex>>,
     /// The URL of the Python package index (by default: <https://pypi.org/simple>).
     ///
     /// Accepts either a repository compliant with [PEP 503](https://peps.python.org/pep-0503/)
@@ -1147,6 +1271,9 @@ pub struct ResolverInstallerSchema {
     /// number of seconds assuming that a day is 24 hours (e.g., DST transitions are ignored).
     /// Calendar units such as months and years are not allowed.
     ///
+    /// uv warns about dates and datetimes without a UTC offset. Enabling the
+    /// `local-date-exclude-newer` preview feature turns this warning into an error.
+    ///
     /// Set to `false` to disable `exclude-newer`.
     #[option(
         default = "None",
@@ -1166,6 +1293,9 @@ pub struct ResolverInstallerSchema {
     /// Durations do not respect semantics of the local time zone and are always resolved to a fixed
     /// number of seconds assuming that a day is 24 hours (e.g., DST transitions are ignored).
     /// Calendar units such as months and years are not allowed.
+    ///
+    /// uv warns about dates and datetimes without a UTC offset. Enabling the
+    /// `local-date-exclude-newer` preview feature turns this warning into an error.
     ///
     /// Set a package to `false` to exempt it from the global [`exclude-newer`](#exclude-newer)
     /// constraint entirely.
@@ -1212,7 +1342,8 @@ pub struct ResolverInstallerSchema {
             compile-bytecode = true
         "#
     )]
-    pub compile_bytecode: Option<bool>,
+    #[cfg_attr(feature = "schemars", schemars(with = "Option<bool>"))]
+    pub compile_bytecode: Option<CompileBytecodeRequest>,
     /// Ignore the `tool.uv.sources` table when resolving dependencies. Used to lock against the
     /// standards-compliant, publishable package metadata, as opposed to using any local or Git
     /// sources.
@@ -1456,8 +1587,9 @@ impl PythonInstallMirrors {
 /// These values will be ignored when running commands outside the `uv pip` namespace (e.g.,
 /// `uv lock`, `uvx`).
 #[derive(Debug, Clone, Default, Deserialize, CombineOptions, OptionsMetadata)]
-#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schemars", schemars(deny_unknown_fields))]
 pub struct PipOptions {
     /// The Python interpreter into which packages should be installed.
     ///
@@ -1494,7 +1626,8 @@ pub struct PipOptions {
             system = true
         "#
     )]
-    pub system: Option<bool>,
+    #[cfg_attr(feature = "schemars", schemars(with = "Option<bool>"))]
+    pub system: Option<SystemPythonRequest>,
     /// Allow uv to modify an `EXTERNALLY-MANAGED` Python installation.
     ///
     /// WARNING: `--break-system-packages` is intended for use in continuous integration (CI)
@@ -1508,7 +1641,8 @@ pub struct PipOptions {
             break-system-packages = true
         "#
     )]
-    pub break_system_packages: Option<bool>,
+    #[cfg_attr(feature = "schemars", schemars(with = "Option<bool>"))]
+    pub break_system_packages: Option<BreakSystemPackagesRequest>,
     /// Install packages into the specified directory, rather than into the virtual or system Python
     /// environment. The packages will be installed at the top-level of the directory.
     #[option(
@@ -1537,6 +1671,9 @@ pub struct PipOptions {
     #[serde(skip)]
     #[cfg_attr(feature = "schemars", schemars(skip))]
     pub index: Option<Vec<Index>>,
+    #[serde(skip)]
+    #[cfg_attr(feature = "schemars", schemars(skip))]
+    pub proxy_index: Option<Vec<ProxyIndex>>,
     /// The URL of the Python package index (by default: <https://pypi.org/simple>).
     ///
     /// Accepts either a repository compliant with [PEP 503](https://peps.python.org/pep-0503/)
@@ -1660,7 +1797,7 @@ pub struct PipOptions {
     /// with an error. uv may still build editable requirements, and their build backends may run
     /// arbitrary Python code.
     ///
-    /// Multiple packages may be provided. Disable binaries for all packages with `:all:`.
+    /// Multiple packages may be provided. Require wheels for all packages with `:all:`.
     /// Clear previously specified packages with `:none:`.
     #[option(
         default = "[]",
@@ -2024,6 +2161,9 @@ pub struct PipOptions {
     /// number of seconds assuming that a day is 24 hours (e.g., DST transitions are ignored).
     /// Calendar units such as months and years are not allowed.
     ///
+    /// uv warns about dates and datetimes without a UTC offset. Enabling the
+    /// `local-date-exclude-newer` preview feature turns this warning into an error.
+    ///
     /// Set to `false` to disable `exclude-newer`.
     #[option(
         default = "None",
@@ -2042,6 +2182,9 @@ pub struct PipOptions {
     /// Durations do not respect semantics of the local time zone and are always resolved to a fixed
     /// number of seconds assuming that a day is 24 hours (e.g., DST transitions are ignored).
     /// Calendar units such as months and years are not allowed.
+    ///
+    /// uv warns about dates and datetimes without a UTC offset. Enabling the
+    /// `local-date-exclude-newer` preview feature turns this warning into an error.
     ///
     /// Set a package to `false` to exempt it from the global [`exclude-newer`](#exclude-newer)
     /// constraint entirely.
@@ -2160,7 +2303,8 @@ pub struct PipOptions {
             compile-bytecode = true
         "#
     )]
-    pub compile_bytecode: Option<bool>,
+    #[cfg_attr(feature = "schemars", schemars(with = "Option<bool>"))]
+    pub compile_bytecode: Option<CompileBytecodeRequest>,
     /// Require a matching hash for each requirement.
     ///
     /// Hash-checking mode is all or nothing. If enabled, _all_ requirements must be provided
@@ -2293,60 +2437,11 @@ impl PipOptions {
     }
 }
 
-impl From<ResolverInstallerSchema> for ResolverOptions {
-    fn from(value: ResolverInstallerSchema) -> Self {
-        Self {
-            indexes: IndexOptions {
-                index: value.index,
-                index_url: value.index_url,
-                extra_index_url: value.extra_index_url,
-                no_index: value.no_index,
-                find_links: value.find_links,
-            },
-            index_strategy: value.index_strategy,
-            keyring_provider: value.keyring_provider,
-            resolution: value.resolution,
-            prerelease: value.prerelease,
-            prerelease_package: value.prerelease_package,
-            fork_strategy: value.fork_strategy,
-            dependency_metadata: value.dependency_metadata,
-            config_settings: value.config_settings,
-            config_settings_package: value.config_settings_package,
-            require_build_hashes: value.require_build_hashes,
-            exclude_newer: value.exclude_newer,
-            exclude_newer_package: value.exclude_newer_package,
-            link_mode: value.link_mode,
-            upgrade: Upgrade::from_args(
-                value.upgrade,
-                value
-                    .upgrade_package
-                    .into_iter()
-                    .flatten()
-                    .map(Into::into)
-                    .collect(),
-                Vec::new(),
-            ),
-            no_build: value.no_build,
-            no_build_package: value.no_build_package,
-            no_binary: value.no_binary,
-            no_binary_package: value.no_binary_package,
-            build_isolation: BuildIsolation::from_args(
-                value.no_build_isolation,
-                value.no_build_isolation_package.unwrap_or_default(),
-            ),
-            extra_build_dependencies: value.extra_build_dependencies,
-            extra_build_variables: value.extra_build_variables,
-            no_sources: value.no_sources,
-            no_sources_package: value.no_sources_package,
-            torch_backend: value.torch_backend,
-        }
-    }
-}
-
 impl From<ResolverInstallerSchema> for InstallerOptions {
     fn from(value: ResolverInstallerSchema) -> Self {
         Self {
             index: value.index,
+            proxy_index: value.proxy_index,
             index_url: value.index_url,
             extra_index_url: value.extra_index_url,
             no_index: value.no_index,
@@ -2377,8 +2472,7 @@ impl From<ResolverInstallerSchema> for InstallerOptions {
 
 /// The options persisted alongside an installed tool.
 ///
-/// A mirror of [`ResolverInstallerSchema`], without upgrades and reinstalls, which shouldn't be
-/// persisted in a tool receipt.
+/// A subset of [`ResolverInstallerSchema`] that omits proxy indexes, upgrades, and reinstalls.
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, CombineOptions, OptionsMetadata,
 )]
@@ -2406,7 +2500,8 @@ pub struct ToolOptions {
     exclude_newer: Option<ExcludeNewerOverride>,
     exclude_newer_package: Option<ExcludeNewerPackage>,
     link_mode: Option<LinkMode>,
-    compile_bytecode: Option<bool>,
+    #[cfg_attr(feature = "schemars", schemars(with = "Option<bool>"))]
+    compile_bytecode: Option<CompileBytecodeRequest>,
     no_sources: Option<bool>,
     no_sources_package: Option<Vec<PackageName>>,
     no_build: Option<bool>,
@@ -2421,6 +2516,10 @@ pub struct ToolOptions {
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct ToolOptionsWire {
     index: Option<Vec<Index>>,
+    // Older receipts can contain proxy declarations.
+    // We don't use previously saved proxy configuration.
+    #[serde(rename = "proxy-index", skip_serializing)]
+    _proxy_index: Option<serde::de::IgnoredAny>,
     index_url: Option<PipIndex>,
     extra_index_url: Option<Vec<PipExtraIndex>>,
     no_index: Option<bool>,
@@ -2443,7 +2542,7 @@ pub struct ToolOptionsWire {
     #[serde(serialize_with = "serialize_exclude_newer_package_with_spans")]
     exclude_newer_package: Option<ExcludeNewerPackage>,
     link_mode: Option<LinkMode>,
-    compile_bytecode: Option<bool>,
+    compile_bytecode: Option<CompileBytecodeRequest>,
     no_sources: Option<bool>,
     no_sources_package: Option<Vec<PackageName>>,
     no_build: Option<bool>,
@@ -2453,16 +2552,27 @@ pub struct ToolOptionsWire {
     torch_backend: Option<TorchMode>,
 }
 
-impl From<ResolverInstallerOptions> for ToolOptions {
-    fn from(value: ResolverInstallerOptions) -> Self {
+impl ToolOptions {
+    /// Record the upstream indexes and their artifact URLs used to resolve the tool.
+    pub fn from_options(value: ResolverInstallerOptions, locations: &IndexLocations) -> Self {
         Self {
+            // Legacy index URLs follow the ordinary indexes and have their own receipt fields.
             index: value.indexes.index.map(|indexes| {
-                indexes
-                    .into_iter()
+                locations
+                    .index_declarations()
+                    .iter()
+                    .take(indexes.len())
+                    .cloned()
                     .map(Index::with_promoted_auth_policy)
                     .collect()
             }),
-            index_url: value.indexes.index_url,
+            // The legacy default is the last declaration. Keep only its resolved URL so
+            // the options compare equal to the receipt read back by `uv tool run`.
+            index_url: value
+                .indexes
+                .index_url
+                .and(locations.index_declarations().last())
+                .map(|index| Index::from_index_url(index.url.clone()).into()),
             extra_index_url: value.indexes.extra_index_url,
             no_index: value.indexes.no_index,
             find_links: value.indexes.find_links,
@@ -2486,9 +2596,13 @@ impl From<ResolverInstallerOptions> for ToolOptions {
             no_sources: value.no_sources,
             no_sources_package: value.no_sources_package,
             no_build: value.no_build,
-            no_build_package: value.no_build_package,
+            no_build_package: value
+                .no_build_package
+                .and_then(BuildPackageList::into_packages),
             no_binary: value.no_binary,
-            no_binary_package: value.no_binary_package,
+            no_binary_package: value
+                .no_binary_package
+                .and_then(BuildPackageList::into_packages),
             torch_backend: value.torch_backend,
         }
     }
@@ -2564,6 +2678,7 @@ impl From<ToolOptions> for ToolOptionsWire {
 
         Self {
             index: value.index,
+            _proxy_index: None,
             index_url: value.index_url,
             extra_index_url: value.extra_index_url,
             no_index: value.no_index,
@@ -2600,8 +2715,10 @@ impl From<ToolOptions> for ToolOptionsWire {
 impl From<ToolOptions> for ResolverInstallerOptions {
     fn from(value: ToolOptions) -> Self {
         Self {
+            variants_target: None,
             indexes: IndexOptions {
                 index: value.index,
+                proxy_index: None,
                 index_url: value.index_url,
                 extra_index_url: value.extra_index_url,
                 no_index: value.no_index,
@@ -2629,9 +2746,9 @@ impl From<ToolOptions> for ResolverInstallerOptions {
             upgrade: None,
             reinstall: None,
             no_build: value.no_build,
-            no_build_package: value.no_build_package,
+            no_build_package: value.no_build_package.map(Into::into),
             no_binary: value.no_binary,
-            no_binary_package: value.no_binary_package,
+            no_binary_package: value.no_binary_package.map(Into::into),
             torch_backend: value.torch_backend,
         }
     }
@@ -2640,13 +2757,13 @@ impl From<ToolOptions> for ResolverInstallerOptions {
 /// Like [`Options]`, but with any `#[serde(flatten)]` fields inlined. This leads to far, far
 /// better error messages when deserializing.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(rename_all = "kebab-case")]
 struct OptionsWire {
     // #[serde(flatten)]
     // globals: GlobalOptions
     required_version: Option<RequiredVersion>,
+    tls_ca_store: Option<TlsCaStoreOption>,
     system_certs: Option<bool>,
-    native_tls: Option<bool>,
     offline: Option<bool>,
     no_cache: Option<bool>,
     cache_dir: Option<PathBuf>,
@@ -2661,6 +2778,7 @@ struct OptionsWire {
     // #[serde(flatten)]
     // top_level: ResolverInstallerOptions
     index: Option<Vec<Index>>,
+    proxy_index: Option<Vec<ProxyIndex>>,
     index_url: Option<PipIndex>,
     extra_index_url: Option<Vec<PipExtraIndex>>,
     no_index: Option<bool>,
@@ -2686,7 +2804,7 @@ struct OptionsWire {
     exclude_newer: Option<ExcludeNewerOverride>,
     exclude_newer_package: Option<ExcludeNewerPackage>,
     link_mode: Option<LinkMode>,
-    compile_bytecode: Option<bool>,
+    compile_bytecode: Option<CompileBytecodeRequest>,
     no_sources: Option<bool>,
     no_sources_package: Option<Vec<PackageName>>,
     upgrade: Option<bool>,
@@ -2711,6 +2829,7 @@ struct OptionsWire {
     // publish: PublishOptions
     publish_url: Option<SafeUrl>,
     trusted_publishing: Option<TrustedPublishing>,
+    attestations: Option<Attestations>,
     check_url: Option<IndexUrl>,
 
     // #[serde(flatten)]
@@ -2751,12 +2870,11 @@ struct OptionsWire {
 impl TryFrom<OptionsWire> for Options {
     type Error = &'static str;
 
-    #[allow(deprecated)]
     fn try_from(value: OptionsWire) -> Result<Self, Self::Error> {
         let OptionsWire {
             required_version,
+            tls_ca_store,
             system_certs,
-            native_tls,
             offline,
             no_cache,
             cache_dir,
@@ -2773,6 +2891,7 @@ impl TryFrom<OptionsWire> for Options {
             concurrent_builds,
             concurrent_installs,
             index,
+            proxy_index,
             index_url,
             extra_index_url,
             no_index,
@@ -2821,6 +2940,7 @@ impl TryFrom<OptionsWire> for Options {
             conflicts,
             publish_url,
             trusted_publishing,
+            attestations,
             check_url,
             workspace,
             sources,
@@ -2839,8 +2959,7 @@ impl TryFrom<OptionsWire> for Options {
         Ok(Self {
             globals: GlobalOptions {
                 required_version,
-                system_certs,
-                native_tls,
+                tls: TlsOptions::new(tls_ca_store, system_certs)?,
                 offline,
                 no_cache,
                 cache_dir,
@@ -2858,6 +2977,7 @@ impl TryFrom<OptionsWire> for Options {
             },
             top_level: ResolverInstallerSchema {
                 index,
+                proxy_index,
                 index_url,
                 extra_index_url,
                 no_index,
@@ -2913,6 +3033,7 @@ impl TryFrom<OptionsWire> for Options {
             publish: PublishOptions {
                 publish_url,
                 trusted_publishing,
+                attestations,
                 check_url,
             },
             add: AddOptions { add_bounds: bounds },
@@ -2957,6 +3078,23 @@ pub struct PublishOptions {
         "#
     )]
     pub trusted_publishing: Option<TrustedPublishing>,
+
+    /// Control when to generate PEP 740 publish attestations.
+    ///
+    /// With the `pypi-attestations` preview feature enabled, uv signs distributions by default
+    /// when using trusted publishing on PyPI or TestPyPI. Use `always` to require signing, even
+    /// on other indexes, or `never` to upload only attestations that already exist.
+    ///
+    /// Signing sends the filename and digest to Sigstore's public instance and records the
+    /// signing identity and signature in its public transparency log.
+    #[option(
+        default = "never",
+        value_type = "str",
+        example = r#"
+            attestations = "always"
+        "#
+    )]
+    pub attestations: Option<Attestations>,
 
     /// Check an index URL for existing files to skip duplicate uploads.
     ///

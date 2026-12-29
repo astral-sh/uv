@@ -534,6 +534,7 @@ mod tests {
 
     use anyhow::Result;
     use insta::assert_snapshot;
+    use test_case::test_case;
     use uv_distribution_types::{Requirement, RequirementSource};
     use uv_pep440::{Version, VersionSpecifiers};
     use uv_pep508::{MarkerTree, Requirement as Pep508Requirement};
@@ -661,22 +662,23 @@ mod tests {
         Ok(())
     }
 
+    #[test_case("foo==1.*", "foo==1.0.*"; "wildcard_equality")]
+    #[test_case("foo!=1.*", "foo!=1.0.*"; "wildcard_inequality")]
+    #[test_case("foo===1", "foo==1"; "arbitrary_equality")]
+    #[test_case("foo~=1.0", "foo~=1.0.0"; "compatible_release")]
+    #[test_case("foo>=1,<=1.0", "foo==1.0"; "bounds_vs_exact")]
+    #[test_case("foo==1,>=0", "foo==1"; "redundant_lower_bound")]
+    fn precision_sensitive_requirements(left: &str, right: &str) -> Result<()> {
+        assert_ne!(
+            NormalizedRequirements::from(requirements(&[left])?),
+            NormalizedRequirements::from(requirements(&[right])?),
+            "{left} != {right}"
+        );
+        Ok(())
+    }
+
     #[test]
-    fn precision_sensitive_requirements() -> Result<()> {
-        for (left, right) in [
-            ("foo==1.*", "foo==1.0.*"),
-            ("foo!=1.*", "foo!=1.0.*"),
-            ("foo===1", "foo==1"),
-            ("foo~=1.0", "foo~=1.0.0"),
-            ("foo>=1,<=1.0", "foo==1.0"),
-            ("foo==1,>=0", "foo==1"),
-        ] {
-            assert_ne!(
-                NormalizedRequirements::from(requirements(&[left])?),
-                NormalizedRequirements::from(requirements(&[right])?),
-                "{left} != {right}"
-            );
-        }
+    fn equivalent_specifiers_normalize_identically() -> Result<()> {
         assert_eq!(
             NormalizedRequirements::from(requirements(&["foo===1"])?),
             NormalizedRequirements::from(requirements(&["foo===1.0"])?),

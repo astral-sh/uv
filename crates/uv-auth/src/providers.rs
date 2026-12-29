@@ -215,66 +215,30 @@ fn is_endpoint_url(url: &SafeUrl, endpoint_url: &SafeUrl) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
 
-    #[test]
-    fn test_endpoint_url_matches_path_prefix() {
-        let endpoint_url = SafeUrl::parse("https://example.com/private").unwrap();
-
-        for url in [
-            "https://example.com/private",
-            "https://example.com/private/",
-            "https://example.com/private/packages/anyio.whl",
-        ] {
-            assert!(
-                is_endpoint_url(&SafeUrl::parse(url).unwrap(), &endpoint_url),
-                "Failed to match endpoint URL prefix: {url}"
-            );
-        }
+    #[test_case("https://example.com/private", true; "exact path")]
+    #[test_case("https://example.com/private/", true; "trailing slash")]
+    #[test_case("https://example.com/private/packages/anyio.whl", true; "descendant path")]
+    #[test_case("https://example.com/public", false; "different path")]
+    #[test_case("https://example.com/private-bucket", false; "hyphenated segment")]
+    #[test_case("https://example.com/privatebucket", false; "extended segment")]
+    #[test_case("https://bucket.example.com/private/package.whl", true; "subdomain with path prefix")]
+    #[test_case("https://bucket.example.com/public/package.whl", false; "subdomain with different path")]
+    fn test_endpoint_url_matches_path_prefix(url: &str, is_match: bool) {
+        let endpoint_url =
+            SafeUrl::parse("https://example.com/private").expect("valid endpoint URL");
+        let url = SafeUrl::parse(url).expect("valid request URL");
+        assert_eq!(is_endpoint_url(&url, &endpoint_url), is_match);
     }
 
-    #[test]
-    fn test_endpoint_url_rejects_partial_path_segments() {
-        let endpoint_url = SafeUrl::parse("https://example.com/private").unwrap();
-
-        for url in [
-            "https://example.com/public",
-            "https://example.com/private-bucket",
-            "https://example.com/privatebucket",
-        ] {
-            assert!(
-                !is_endpoint_url(&SafeUrl::parse(url).unwrap(), &endpoint_url),
-                "Should not match URL outside endpoint path: {url}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_endpoint_url_matches_subdomain_with_path_prefix() {
-        let endpoint_url = SafeUrl::parse("https://example.com/private").unwrap();
-
-        assert!(is_endpoint_url(
-            &SafeUrl::parse("https://bucket.example.com/private/package.whl").unwrap(),
-            &endpoint_url
-        ));
-        assert!(!is_endpoint_url(
-            &SafeUrl::parse("https://bucket.example.com/public/package.whl").unwrap(),
-            &endpoint_url
-        ));
-    }
-
-    #[test]
-    fn test_endpoint_url_root_path_matches_all_paths() {
-        let endpoint_url = SafeUrl::parse("https://example.com").unwrap();
-
-        for url in [
-            "https://example.com/package.whl",
-            "https://bucket.example.com/package.whl",
-        ] {
-            assert!(
-                is_endpoint_url(&SafeUrl::parse(url).unwrap(), &endpoint_url),
-                "Failed to match URL under endpoint root: {url}"
-            );
-        }
+    #[test_case("https://example.com/package.whl"; "same host")]
+    #[test_case("https://bucket.example.com/package.whl"; "subdomain")]
+    fn test_endpoint_url_root_path_matches_all_paths(url: &str) {
+        let endpoint_url = SafeUrl::parse("https://example.com").expect("valid endpoint URL");
+        let url = SafeUrl::parse(url).expect("valid request URL");
+        assert!(is_endpoint_url(&url, &endpoint_url));
     }
 }

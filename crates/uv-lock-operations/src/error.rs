@@ -4,12 +4,19 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
+use owo_colors::OwoColorize;
+
 use uv_client::{ClientBuildError, FlatIndexError};
 use uv_command_support::UvError;
+use uv_configuration::{ExcludeNewerChange, ForkStrategy, ResolutionMode};
 use uv_distribution::{LoweringError, MetadataError};
-use uv_distribution_types::{ExtraBuildRequiresError, IndexCredentialsError, IndexUrlError};
+use uv_distribution_types::{
+    ExtraBuildRequiresError, IndexCredentialsError, IndexUrlError, RequiresPython,
+};
 use uv_errors::{Hinted, Hints};
-use uv_lock::{Lock, LockError as LockDataError, LockParseError};
+use uv_lock::{
+    Lock, LockError as LockDataError, LockParseError, LockPreviewError, LockSatisfactionError,
+};
 use uv_macros::DebugNoInline;
 use uv_normalize::{GroupName, PackageName};
 use uv_pep440::VersionSpecifiers;
@@ -19,6 +26,7 @@ use uv_python_discovery::PythonSelectionError;
 use uv_requirements::ScriptRequirementsError;
 use uv_resolve_operations::Error as ResolveError;
 use uv_settings::{FrozenSource, LockedSource};
+use uv_shell::shlex_posix;
 use uv_types::HashStrategyError;
 use uv_workspace::dependency_groups::DependencyGroupError;
 use uv_workspace::{DefaultGroupsError, WorkspaceError};
@@ -53,11 +61,74 @@ impl From<FrozenSource> for MissingLockfileSource {
     }
 }
 
+/// A validation mismatch that can explain a changed lockfile.
+#[derive(Debug, thiserror::Error)]
+pub enum LockMismatchReason {
+    #[error("An upgrade was requested")]
+    Upgrade,
+    #[error("A refresh was requested")]
+    Refresh,
+    #[error(
+        "Resolution mode changed from `{locked}` to `{requested}`",
+        locked = locked.cyan(),
+        requested = requested.cyan(),
+    )]
+    ResolutionMode {
+        locked: ResolutionMode,
+        requested: ResolutionMode,
+    },
+    #[error(
+        "Fork strategy changed from `{locked}` to `{requested}`",
+        locked = locked.cyan(),
+        requested = requested.cyan(),
+    )]
+    ForkStrategy {
+        locked: ForkStrategy,
+        requested: ForkStrategy,
+    },
+    #[error("{0}")]
+    ExcludeNewer(ExcludeNewerChange),
+    #[error("Locked forks do not cover the supported environments")]
+    ForkEnvironmentCoverage,
+    #[error("Locked forks do not cover the required Python versions")]
+    ForkPythonCoverage,
+    #[error("Supported environments changed")]
+    SupportedEnvironments,
+    #[error("Required environments changed")]
+    RequiredEnvironments,
+    #[error("Minimum libc version changed")]
+    MinimumLibcVersion,
+    #[error("Configured conflicts changed")]
+    Conflicts,
+    #[error(
+        "Python requirement changed from `{locked}` to `{requested}`",
+        locked = locked.cyan(),
+        requested = requested.cyan(),
+    )]
+    RequiresPython {
+        locked: RequiresPython,
+        requested: RequiresPython,
+    },
+    #[error("Pre-release policy changed")]
+    Prerelease,
+    #[error("Required hash algorithms changed")]
+    HashAlgorithms,
+    #[error(transparent)]
+    Satisfaction(Box<LockSatisfactionError>),
+}
+
 /// A failure while reading, validating, or resolving a lockfile.
 #[derive(thiserror::Error, DebugNoInline)]
 pub enum LockError {
-    #[error("The lockfile at `uv.lock` needs to be updated, but `{2}` was provided.")]
-    LockMismatch(Option<Box<Lock>>, Box<Lock>, LockedSource),
+    #[error("The lockfile at `{filename}` needs to be updated, but `{lock_source}` was provided.")]
+    LockMismatch {
+        filename: PathBuf,
+        lock_source: LockedSource,
+        /// The replacement lock, if resolution completed before reporting the mismatch.
+        resolved: Option<Box<Lock>>,
+        #[source]
+        reason: Option<Box<LockMismatchReason>>,
+    },
 
     #[error(
         "The lockfile at `{0}` has non-canonical formatting at line {1}, but `{2}` was provided."
@@ -69,6 +140,9 @@ pub enum LockError {
     )]
     MissingLockfile(MissingLockfileSource, PathBuf),
 
+    #[error("Unable to find lockfile for Python script, but {0} was provided.")]
+    MissingScriptLockfile(MissingLockfileSource),
+
     #[error(
         "The lockfile at `uv.lock` needs to be updated, but {1} was provided: Missing workspace member `{0}`."
     )]
@@ -78,6 +152,19 @@ pub enum LockError {
         "The lockfile at `uv.lock` uses an unsupported schema version (v{1}, but only v{0} is supported). Downgrade to a compatible uv version, or remove the `uv.lock` prior to running `uv lock` or `uv sync`."
     )]
     UnsupportedLockVersion(u32, u32),
+
+    #[error(
+        "The lockfile change would downgrade `{filename}` from revision {existing} to revision {resolved}"
+    )]
+    RevisionDowngrade {
+        filename: PathBuf,
+        script: Option<PathBuf>,
+        existing: u32,
+        resolved: u32,
+    },
+
+    #[error(transparent)]
+    Preview(#[from] LockPreviewError),
 
     #[error(
         "Failed to parse `uv.lock`, which uses an unsupported schema version (v{1}, but only v{0} is supported). Downgrade to a compatible uv version, or remove the `uv.lock` prior to running `uv lock` or `uv sync`."
@@ -176,6 +263,7 @@ impl From<LockParseError> for LockError {
                 version,
                 source,
             } => Self::UnparsableLockVersion(supported, version, source),
+            LockParseError::Preview(err) => Self::Preview(err),
             LockParseError::Toml(source) => Self::UvLockParse(source),
         }
     }
@@ -184,11 +272,17 @@ impl From<LockParseError> for LockError {
 impl From<LockError> for UvError {
     fn from(error: LockError) -> Self {
         match error {
-            error @ (LockError::LockMismatch(..)
+            error @ (LockError::LockMismatch { .. }
+            | LockError::RevisionDowngrade { .. }
+            | LockError::Preview(_)
             | LockError::LockFormat(..)
             | LockError::MissingLockfile(..)
+            | LockError::MissingScriptLockfile(..)
+            | LockError::IndexCredentials(_)
             | LockError::LockWorkspaceMismatch(..)) => Self::user(error),
             LockError::Resolve(error) => Self::from(*error),
+            LockError::ClientBuild(error) => Self::from(error),
+            LockError::PythonSelection(error) => Self::from(*error),
             error @ (LockError::UnsupportedLockVersion(..)
             | LockError::UnparsableLockVersion(..)
             | LockError::LockSerialization(_)
@@ -199,16 +293,13 @@ impl From<LockError> for UvError {
             | LockError::MissingGroupProject(_)
             | LockError::MissingGroupProjects(_)
             | LockError::MissingGroupScript(_)
-            | LockError::ClientBuild(_)
             | LockError::FlatIndex(_)
             | LockError::Lowering(_)
             | LockError::Metadata(_)
             | LockError::ExtraBuildRequires(_)
-            | LockError::IndexCredentials(_)
             | LockError::IndexUrl(_)
             | LockError::Lock(_)
             | LockError::Tags(_)
-            | LockError::PythonSelection(_)
             | LockError::HashStrategy(_)
             | LockError::DependencyGroup(_)
             | LockError::DefaultGroups(_)
@@ -223,15 +314,31 @@ impl From<LockError> for UvError {
 impl Hinted for LockError {
     fn hints(&self) -> Hints<'_> {
         match self {
-            Self::LockMismatch(..) | Self::LockWorkspaceMismatch(..) => {
+            Self::LockMismatch { .. } | Self::LockWorkspaceMismatch(..) => {
                 Hints::from("To update the lockfile, run `uv lock`.")
             }
+            Self::MissingScriptLockfile(_) => Hints::from(format!(
+                "To create a lockfile, run `{}`.",
+                "uv lock --script".green()
+            )),
             Self::LockFormat(..) => Hints::from(
                 "To regenerate the lockfile, run `uv lock --refresh --preview-features lockfile-format-check`.",
             ),
+            Self::RevisionDowngrade { script, .. } => {
+                let script = script
+                    .as_ref()
+                    .map_or_default(|path| format!(" --script {}", shlex_posix(path)));
+                Hints::from(format!(
+                    "Update uv to a newer version, or run `uv lock{script} --refresh` \
+                     to allow the downgrade."
+                ))
+            }
             Self::OverlappingMarkers(_, rhs, replacement) => {
                 Hints::from(format!("replace `{rhs}` with `{replacement}`"))
             }
+            Self::Preview(error) => error.hints(),
+            Self::Lowering(error) => error.hints(),
+            Self::Metadata(error) => error.hints(),
             Self::Resolve(error) => error.hints(),
             Self::Lock(error) => error.hints(),
             Self::PythonSelection(error) => error.hints(),
@@ -247,8 +354,6 @@ impl Hinted for LockError {
             | Self::MissingGroupScript(_)
             | Self::ClientBuild(_)
             | Self::FlatIndex(_)
-            | Self::Lowering(_)
-            | Self::Metadata(_)
             | Self::ExtraBuildRequires(_)
             | Self::IndexCredentials(_)
             | Self::IndexUrl(_)

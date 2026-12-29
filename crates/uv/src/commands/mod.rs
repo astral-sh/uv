@@ -91,6 +91,36 @@ mod error_tests {
     use uv_resolve_operations::Error as ResolveError;
 
     #[test]
+    fn empty_and_single_error_batches() -> anyhow::Result<()> {
+        UvError::batch(Vec::new())?;
+
+        let error = UvError::user(anyhow::anyhow!("missing requirement"))
+            .context("Failed to resolve".to_string());
+        let Err(UvError::User(error)) = UvError::batch(vec![error]) else {
+            bail!("expected the individual user error");
+        };
+        assert_snapshot!(format!("{error:#}"), @"Failed to resolve: missing requirement");
+        Ok(())
+    }
+
+    #[test]
+    fn user_failure_takes_precedence_in_a_mixed_batch() {
+        let errors = UvError::batch(vec![
+            UvError::unexpected(anyhow::anyhow!("index unavailable")),
+            UvError::argument(anyhow::anyhow!("invalid argument")),
+        ])
+        .expect_err("both operations failed");
+        assert!(!errors.has_user_error());
+
+        let mixed = UvError::batch(vec![
+            errors,
+            UvError::user(anyhow::anyhow!("missing requirement")),
+        ])
+        .expect_err("one operation has a user error");
+        assert!(mixed.has_user_error());
+    }
+
+    #[test]
     fn resolution_context_missing_requirements() -> anyhow::Result<()> {
         let error = ResolveError::Requirements(uv_requirements::Error::Io(Error::new(
             ErrorKind::NotFound,

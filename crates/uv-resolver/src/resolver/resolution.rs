@@ -180,8 +180,7 @@ impl Resolution<'_> {
     }
 }
 
-/// Package representation we used during resolution where each extra and also the dev-dependencies
-/// group are their own package.
+/// During resolution, each extra and dependency group has its own package.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct ResolutionPackage {
     pub(crate) name: PackageName,

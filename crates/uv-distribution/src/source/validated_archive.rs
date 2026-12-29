@@ -7,20 +7,21 @@ use tracing::warn;
 
 use uv_cache::{Cache, CacheBucket};
 use uv_distribution_filename::SourceDistExtension;
-use uv_distribution_types::{ArchiveHashPolicy, BuildableSource, SourceDist};
+use uv_distribution_types::BuildableSource;
 use uv_extract::hash::{HashReader, Hasher};
 use uv_fs::rename_with_retry;
 use uv_pypi_types::{HashAlgorithm, HashDigest};
-use uv_static::TarBackend;
 
+use super::source_index_hashes;
 use crate::error::Error;
+use crate::hash::{ArtifactHashPolicy, verify_hashes};
 
 /// The checks required before an extracted source archive can be persisted to the cache.
 pub(super) struct ArchiveValidation<'a> {
     /// Additional hashes to generate beyond those required for validation.
     pub(super) extra_algorithms: &'a [HashAlgorithm],
-    /// The caller's trusted hash policy.
-    pub(super) hash_policy: ArchiveHashPolicy<'a>,
+    /// Hash requirements for the caller and cache.
+    pub(super) hash_policy: ArtifactHashPolicy<'a>,
     /// Every digest from a cache revision being repaired must remain unchanged.
     pub(super) existing_hashes: &'a [HashDigest],
     pub(super) expected_size: Option<u64>,
@@ -49,27 +50,21 @@ impl ValidatedSourceArchive {
         source: &BuildableSource<'_>,
         ext: SourceDistExtension,
         cache: &Cache,
-        tar_backend: TarBackend,
         validation: ArchiveValidation<'_>,
     ) -> Result<Self, Error> {
         let staging_dir = tempfile::tempdir_in(cache.bucket(CacheBucket::SourceDistributions))
             .map_err(Error::CacheWrite)?;
 
-        let hash_policy = if let BuildableSource::Dist(SourceDist::Registry(dist)) = source {
+        let verifier = validation
+            .hash_policy
+            .for_download(source_index_hashes(source));
+        let algorithms = verifier.algorithms_with(
             validation
-                .hash_policy
-                .with_index_hashes(dist.file.hashes.as_slice())
-        } else {
-            validation.hash_policy
-        };
-
-        // Include the caller's algorithms alongside any index algorithms selected for validation.
-        let mut algorithms = validation.hash_policy.algorithms();
-        algorithms.extend(hash_policy.algorithms());
-        algorithms.extend_from_slice(validation.extra_algorithms);
-        algorithms.extend(validation.existing_hashes.iter().map(HashDigest::algorithm));
-        algorithms.sort();
-        algorithms.dedup();
+                .extra_algorithms
+                .iter()
+                .copied()
+                .chain(validation.existing_hashes.iter().map(HashDigest::algorithm)),
+        );
         let mut hashers = algorithms
             .iter()
             .copied()
@@ -77,10 +72,9 @@ impl ValidatedSourceArchive {
             .collect::<Vec<_>>();
         let mut hasher = HashReader::new(reader, &mut hashers);
 
-        let (staging_dir, _) =
-            uv_extract::stream::archive(&mut hasher, ext, staging_dir, tar_backend)
-                .await
-                .map_err(|err| Error::Extract(source.to_string(), err))?;
+        let (staging_dir, _) = uv_extract::stream::archive(&mut hasher, ext, staging_dir)
+            .await
+            .map_err(|err| Error::Extract(source.to_string(), err))?;
 
         if !algorithms.is_empty() || validation.expected_size.is_some() {
             hasher.finish().await.map_err(Error::HashExhaustion)?;
@@ -100,13 +94,7 @@ impl ValidatedSourceArchive {
             .into_iter()
             .map(HashDigest::from)
             .collect::<Vec<_>>();
-        if hash_policy.requires_validation() && !hash_policy.matches(&hashes) {
-            return Err(Error::hash_mismatch(
-                source.to_string(),
-                hash_policy.digests(),
-                &hashes,
-            ));
-        }
+        verify_hashes(&verifier, source, &hashes)?;
         for existing in validation.existing_hashes {
             if !hashes.contains(existing) {
                 return Err(Error::CacheHeal(source.to_string(), existing.algorithm()));
@@ -163,17 +151,19 @@ mod tests {
     use futures::TryStreamExt;
     use tokio_util::compat::FuturesAsyncReadCompatExt;
 
-    use uv_distribution_types::{DirectSourceUrl, SourceUrl};
+    use uv_distribution_types::{DirectSourceUrl, ExpectedHashes, SourceUrl};
     use uv_redacted::SafeUrl;
 
     use super::*;
 
-    const NO_VALIDATION: ArchiveValidation<'static> = ArchiveValidation {
-        extra_algorithms: &[],
-        hash_policy: ArchiveHashPolicy::None,
-        existing_hashes: &[],
-        expected_size: None,
-    };
+    fn no_validation() -> ArchiveValidation<'static> {
+        ArchiveValidation {
+            extra_algorithms: &[],
+            hash_policy: ArtifactHashPolicy::required(ExpectedHashes::none()),
+            existing_hashes: &[],
+            expected_size: None,
+        }
+    }
 
     fn cache() -> Result<Cache> {
         let cache = Cache::temp()?;
@@ -207,7 +197,6 @@ mod tests {
             &source,
             SourceDistExtension::TarGz,
             cache,
-            TarBackend::default(),
             validation,
         )
         .await
@@ -222,26 +211,28 @@ mod tests {
         )?;
         let cache = cache()?;
         let trailing_read = Cell::new(false);
-        extract(&cache, reader(&bytes, &trailing_read), NO_VALIDATION).await?;
+        extract(&cache, reader(&bytes, &trailing_read), no_validation()).await?;
         assert!(!trailing_read.get());
 
         let digest = HashDigest::from(Hasher::from(HashAlgorithm::Sha256));
         for validation in [
             ArchiveValidation {
                 extra_algorithms: &[HashAlgorithm::Sha256],
-                ..NO_VALIDATION
+                ..no_validation()
             },
             ArchiveValidation {
-                hash_policy: ArchiveHashPolicy::Generate,
-                ..NO_VALIDATION
+                hash_policy: ArtifactHashPolicy::required(ExpectedHashes::all(slice::from_ref(
+                    &digest,
+                ))),
+                ..no_validation()
             },
             ArchiveValidation {
                 existing_hashes: slice::from_ref(&digest),
-                ..NO_VALIDATION
+                ..no_validation()
             },
             ArchiveValidation {
                 expected_size: Some(bytes.len() as u64),
-                ..NO_VALIDATION
+                ..no_validation()
             },
         ] {
             assert!(matches!(
@@ -265,7 +256,7 @@ mod tests {
                 ArchiveValidation {
                     extra_algorithms: &[HashAlgorithm::Sha256],
                     expected_size: Some(1),
-                    ..NO_VALIDATION
+                    ..no_validation()
                 },
             )
             .await,
@@ -288,8 +279,8 @@ mod tests {
             &cache,
             &bytes[..],
             ArchiveValidation {
-                hash_policy: ArchiveHashPolicy::All(&[wrong_hash]),
-                ..NO_VALIDATION
+                hash_policy: ArtifactHashPolicy::required(ExpectedHashes::all(&[wrong_hash])),
+                ..no_validation()
             },
         )
         .await;
@@ -309,7 +300,7 @@ mod tests {
             &bytes[..],
             ArchiveValidation {
                 existing_hashes: slice::from_ref(&existing_hash),
-                ..NO_VALIDATION
+                ..no_validation()
             },
         )
         .await?;
@@ -320,7 +311,7 @@ mod tests {
         drop(archive);
         assert!(!staging_dir.exists());
 
-        let archive = extract(&cache, &bytes[..], NO_VALIDATION).await?;
+        let archive = extract(&cache, &bytes[..], no_validation()).await?;
         let staging_dir = archive.staging_dir.path().to_path_buf();
         // A file in place of the parent directory makes cache creation fail on every platform.
         let parent = cache.root().join("not-a-directory");

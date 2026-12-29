@@ -9,7 +9,7 @@ use tracing::debug;
 use uv_bin_install::{BinVersion, Binary, ResolvedVersion, bin_install, find_matching_version};
 use uv_cache::Cache;
 use uv_client::BaseClientBuilder;
-use uv_command_support::{ExitStatus, Printer, child::run_to_completion};
+use uv_command_support::{ExitStatus, Printer, UvError, child::run_to_completion};
 use uv_configuration::ColorChoice;
 use uv_fs::Simplified;
 use uv_pep440::Version;
@@ -67,7 +67,11 @@ pub(super) async fn run(
         (ty_path, ty_version)
     } else {
         let retry_policy = client_builder.retry_policy();
-        let ty_client = client_builder.clone().retries(0).build()?;
+        let ty_client = client_builder
+            .clone()
+            .retries(0)
+            .build()
+            .map_err(UvError::from)?;
 
         let reporter = BinaryDownloadReporter::single(printer);
         let bin_version = version

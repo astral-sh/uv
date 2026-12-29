@@ -10,8 +10,8 @@ use uv_client::{
 use uv_configuration::BuildOptions;
 use uv_distribution_filename::{DistFilename, SourceDistFilename, WheelFilename};
 use uv_distribution_types::{
-    File, Index, IndexEntryFilename, IndexLocations, IndexUrl, MinimumLibcVersion,
-    RegistryBuiltWheel, RegistrySourceDist,
+    Index, IndexEntryFilename, IndexLocations, IndexUrl, MinimumLibcVersion, RegistryBuiltWheel,
+    RegistrySourceDist, VerbatimFile,
 };
 use uv_normalize::PackageName;
 use uv_pep440::Version;
@@ -128,10 +128,10 @@ impl FlatDistributions {
         self.0.iter()
     }
 
-    /// Add the given [`File`] to the [`FlatDistributions`] for the given package.
+    /// Add the given [`VerbatimFile`] to the [`FlatDistributions`] for the given package.
     fn add_file(
         &mut self,
-        file: File,
+        file: VerbatimFile,
         filename: DistFilename,
         tags: Option<&Tags>,
         hasher: &HashStrategy,
@@ -139,6 +139,8 @@ impl FlatDistributions {
         index: IndexUrl,
         minimum_libc_version: Option<MinimumLibcVersion>,
     ) {
+        let file = file.assume_canonical();
+
         // No `requires-python` here: for source distributions, we don't have that information;
         // for wheels, we read it lazily only when selected.
         match filename {
@@ -209,19 +211,10 @@ impl FlatDistributions {
             return SourceDistCompatibility::Incompatible(IncompatibleSource::NotPep625Filename);
         }
 
-        // Check if hashes line up
-        let hash_policy = hasher.archive_policy_for_package(&filename.name, &filename.version);
-        let hash = if hash_policy.requires_validation() {
-            if hashes.is_empty() {
-                HashComparison::Missing
-            } else if hash_policy.matches(hashes) {
-                HashComparison::Matched
-            } else {
-                HashComparison::Mismatched
-            }
-        } else {
-            HashComparison::Matched
-        };
+        let hash = HashComparison::compare(
+            hasher.hashes_for_package(&filename.name, &filename.version),
+            hashes,
+        );
 
         SourceDistCompatibility::Compatible(hash)
     }
@@ -254,19 +247,10 @@ impl FlatDistributions {
             None => None,
         };
 
-        // Check if hashes line up.
-        let hash_policy = hasher.archive_policy_for_package(&filename.name, &filename.version);
-        let hash = if hash_policy.requires_validation() {
-            if hashes.is_empty() {
-                HashComparison::Missing
-            } else if hash_policy.matches(hashes) {
-                HashComparison::Matched
-            } else {
-                HashComparison::Mismatched
-            }
-        } else {
-            HashComparison::Matched
-        };
+        let hash = HashComparison::compare(
+            hasher.hashes_for_package(&filename.name, &filename.version),
+            hashes,
+        );
 
         WheelCompatibility::from_tag_priority(filename, hash, priority)
     }

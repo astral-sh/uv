@@ -9,7 +9,7 @@ use tracing::instrument;
 use uv_normalize::{ExtraName, PackageName};
 use uv_pep440::{Version, VersionSpecifiers};
 
-use crate::{LenientVersionSpecifiers, MetadataError};
+use crate::MetadataError;
 
 /// A `pyproject.toml` as specified in PEP 517.
 #[derive(Deserialize, Debug, Clone)]
@@ -49,10 +49,8 @@ impl PyProjectToml {
 
         Ok(project
             .requires_python
-            .as_ref()
-            .map(|requires_python| {
-                LenientVersionSpecifiers::from_str(requires_python).map(VersionSpecifiers::from)
-            })
+            .as_deref()
+            .map(VersionSpecifiers::from_str)
             .transpose()?)
     }
 }

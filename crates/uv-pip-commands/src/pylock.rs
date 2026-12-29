@@ -7,6 +7,7 @@ use anyhow::Context;
 use tracing::info_span;
 
 use uv_client::BaseClientBuilder;
+use uv_command_support::UvError;
 use uv_configuration::{BuildOptions, HashCheckingMode, RequirementsInput, TargetTriple};
 use uv_distribution_types::{RequiresPython, Resolution};
 use uv_lock::{PylockToml, PylockTomlError};
@@ -63,7 +64,7 @@ pub(crate) async fn read_pylock_toml(
             uv_fs::read_stdin_to_string_transcode()?,
         ),
         RequirementsInput::Remote(url) => {
-            let client = client_builder.build()?;
+            let client = client_builder.build().map_err(UvError::from)?;
             let response = client.for_host(url).get(url.clone()).send().await?;
             response.error_for_status_ref()?;
             let content = response.text().await?;

@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use glob::Pattern;
+use itertools::Itertools;
 use rustc_hash::{FxBuildHasher, FxHashSet};
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
@@ -21,7 +22,8 @@ use tracing::instrument;
 use uv_build_backend::BuildBackendSettings;
 use uv_configuration::{ExcludeDependency, GitLfsSetting, Override};
 use uv_distribution_types::{
-    Index, IndexName, MinimumLibcVersion, NameRequirementSpecification, RequirementSource,
+    Index, IndexName, MinimumLibcVersion, NameRequirementSpecification, ProxyIndex,
+    RequirementSource,
 };
 use uv_fs::{PortablePathBuf, try_relative_to_if};
 use uv_macros::{DeserializeUntagged, OptionsMetadata};
@@ -134,6 +136,10 @@ impl PyProjectToml {
     /// Parse a `PyProjectToml` from a raw TOML string.
     #[instrument("toml::from_str workspace", skip_all, fields(path = %_path.as_ref().display()))]
     pub fn from_string(raw: String, _path: impl AsRef<Path>) -> Result<Self, PyprojectTomlError> {
+        Self::parse(raw)
+    }
+
+    fn parse(raw: String) -> Result<Self, PyprojectTomlError> {
         let pyproject: Self = match toml::from_str(&raw) {
             Ok(pyproject) => pyproject,
             Err(error) => {
@@ -434,6 +440,31 @@ pub struct ToolUv {
     )]
     #[serde(deserialize_with = "deserialize_index_vec", default)]
     pub index: Option<Vec<Index>>,
+
+    /// The proxy indexes to use when resolving and downloading packages.
+    ///
+    /// `proxy-for` selects the upstream index by name or Simple API URL. uv looks up packages
+    /// at the proxy's `url` and downloads files under the proxy's `artifact-base-url`.
+    ///
+    /// In lockfiles, uv records the upstream index URL. For package file URLs, uv replaces
+    /// the proxy's `artifact-base-url` with the upstream index's `artifact-base-url`.
+    #[option(
+        default = "[]",
+        value_type = "dict",
+        example = r#"
+            [[tool.uv.index]]
+            name = "pypi"
+            url = "https://pypi.org/simple/"
+            default = true
+
+            [[tool.uv.proxy-index]]
+            name = "socket"
+            url = "https://proxy.example.com/simple/"
+            artifact-base-url = "https://proxy.example.com/files/"
+            proxy-for = "pypi"
+        "#
+    )]
+    pub proxy_index: Option<Vec<ProxyIndex>>,
 
     /// The workspace definition for the project, if any.
     #[option_group]
@@ -1166,7 +1197,7 @@ impl TryFrom<SourcesWire> for Sources {
         match wire {
             SourcesWire::One(source) => Ok(Self(vec![source])),
             SourcesWire::Many(sources) => {
-                for [lhs, rhs] in sources.array_windows() {
+                for (lhs, rhs) in sources.iter().tuple_combinations() {
                     if lhs.extra() != rhs.extra() {
                         continue;
                     }
@@ -1350,11 +1381,7 @@ impl<'de> Deserialize<'de> for Source {
             package: Option<bool>,
             index: Option<IndexName>,
             workspace: Option<WorkspaceReference>,
-            #[serde(
-                skip_serializing_if = "uv_pep508::marker::ser::is_empty",
-                serialize_with = "uv_pep508::marker::ser::serialize",
-                default
-            )]
+            #[serde(default, deserialize_with = "MarkerTree::deserialize_environment")]
             marker: MarkerTree,
             extra: Option<ExtraName>,
             group: Option<GroupName>,

@@ -1,3 +1,4 @@
+mod attestations;
 mod trusted_publishing;
 
 use std::borrow::Cow;
@@ -9,7 +10,6 @@ use std::sync::Arc;
 use std::{fmt, io};
 
 use fs_err::tokio::File;
-use futures::TryStreamExt;
 use glob::{GlobError, PatternError, glob};
 use itertools::Itertools;
 use reqwest::header::{
@@ -17,13 +17,14 @@ use reqwest::header::{
 };
 use reqwest::multipart::{Form, Part};
 use reqwest::{Body, Response, StatusCode};
+use reqwest_middleware::ClientWithMiddleware;
 use reqwest_retry::RetryError;
 use reqwest_retry::policies::ExponentialBackoff;
 use rustc_hash::FxHashMap;
 use serde::Deserialize;
 use tar_codec::{Archive as _, Member, MemberPayload as _, TarArchive};
 use thiserror::Error;
-use tokio::io::{AsyncReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::sync::Semaphore;
 use tokio_util::io::ReaderStream;
 use tracing::{Level, debug, enabled, trace, warn};
@@ -33,16 +34,17 @@ use uv_cache::{Cache, Refresh};
 use uv_client::{
     BaseClient, ClientBuildError, DEFAULT_MAX_REDIRECTS, MetadataFormat, OwnedArchive,
     ProblemDetails, RegistryClientBuilder, RequestBuilder, RetryParsingError, RetryState,
+    is_media_type,
 };
-use uv_configuration::{KeyringProviderType, TrustedPublishing};
+use uv_configuration::{Attestations, KeyringProviderType, TrustedPublishing};
 use uv_distribution_filename::{DistFilename, SourceDistExtension, SourceDistFilename};
 use uv_distribution_types::{IndexCapabilities, IndexUrl};
 use uv_extract::hash::Hasher;
+use uv_extract::stream::tar_decode_policy;
 use uv_fs::{ProgressReader, Simplified};
 use uv_metadata::read_archive_metadata;
 use uv_pypi_types::{HashAlgorithm, HashDigest, Metadata23, MetadataError};
 use uv_redacted::{SafeUrl, SafeUrlError};
-use uv_static::TarBackend;
 use uv_warnings::warn_user;
 
 use crate::trusted_publishing::TrustedPublishingService;
@@ -68,6 +70,8 @@ pub enum PublishError {
     PublishSend(PathBuf, Box<SafeUrl>, #[source] Box<PublishSendError>),
     #[error("Failed to obtain token for trusted publishing")]
     TrustedPublishing(#[from] Box<TrustedPublishingError>),
+    #[error("Cannot generate PyPI Publish attestations because trusted publishing is disabled")]
+    AttestationsWithTrustedPublishingDisabled,
     #[error("{0} are not allowed when using trusted publishing")]
     MixedCredentials(String),
     #[error("Failed to query check URL")]
@@ -113,12 +117,60 @@ pub enum PublishPrepareError {
     Decode(#[source] tar_codec::DecodeError),
     #[error("Failed to read: {0}")]
     Read(String, #[source] tar_codec::DecodeError),
-    #[error(transparent)]
-    TokioTar(io::Error),
-    #[error("Failed to read: {0}")]
-    TokioTarRead(String, #[source] io::Error),
     #[error("Invalid PEP 740 attestation (not JSON): {0}")]
     InvalidAttestation(PathBuf, #[source] serde_json::Error),
+    #[error("Failed to sign the PyPI Publish attestation")]
+    Signing(#[from] attestations::AttestationError),
+}
+
+impl PublishPrepareError {
+    /// Whether preparation failed because the distribution or its attestation is invalid.
+    pub fn is_validation_failure(&self) -> bool {
+        match self {
+            Self::Metadata23(_)
+            | Self::InvalidExtension(_)
+            | Self::MissingPkgInfo
+            | Self::MultiplePkgInfo(_)
+            | Self::InvalidAttestation(..) => true,
+            Self::Metadata(uv_metadata::Error::Io(err)) => is_archive_validation_failure(err),
+            Self::Metadata(err) => is_archive_validation_failure(err),
+            Self::Decode(err) | Self::Read(_, err) => is_archive_validation_failure(err),
+            Self::Io(err) => err.kind() == io::ErrorKind::InvalidData,
+            Self::InvalidHeaderValue(_) | Self::Signing(_) => false,
+        }
+    }
+}
+
+/// Archive decoders can wrap both malformed input and failures reading from disk.
+fn is_archive_validation_failure(mut error: &(dyn std::error::Error + 'static)) -> bool {
+    loop {
+        if let Some(err) = error.downcast_ref::<io::Error>() {
+            // `Take::seek` returns a bare `InvalidInput` for out-of-bounds offsets.
+            // A seek error from `fs_err::File` carries the underlying filesystem error.
+            if err.kind() == io::ErrorKind::InvalidInput {
+                return err.raw_os_error().is_none() && err.get_ref().is_none();
+            }
+            // The tar and DEFLATE decoders also use `Other` for malformed data.
+            if err.raw_os_error().is_some()
+                || !matches!(
+                    err.kind(),
+                    io::ErrorKind::InvalidData
+                        | io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::Other
+                )
+            {
+                return false;
+            }
+            if let Some(inner) = err.get_ref() {
+                error = inner;
+                continue;
+            }
+        }
+        let Some(source) = error.source() else {
+            return true;
+        };
+        error = source;
+    }
 }
 
 /// Failure in or after (HTTP) transport for a specific file.
@@ -257,7 +309,7 @@ impl PreparedDistribution {
     async fn read_metadata(
         &self,
         reporter: Arc<impl Reporter>,
-        tar_backend: TarBackend,
+        signing_client: Option<&ClientWithMiddleware>,
     ) -> Result<(FormMetadata, Option<String>, u64), PublishError> {
         let size = fs_err::tokio::metadata(&self.file)
             .await
@@ -271,17 +323,39 @@ impl PreparedDistribution {
         reporter.on_validation_start(&self.filename, size)?;
 
         let metadata: Result<_, PublishPrepareError> = async {
+            let [sha256, blake2b] = hash_file(
+                &self.file,
+                &self.filename,
+                [
+                    Hasher::from(HashAlgorithm::Sha256),
+                    Hasher::from(HashAlgorithm::Blake2b256),
+                ],
+                reporter,
+            )
+            .await?;
+            let metadata = metadata(&self.file, &self.filename).await?;
             let form_metadata =
-                FormMetadata::read_from_file(&self.file, &self.filename, reporter, tar_backend)
-                    .await?;
+                FormMetadata::from_metadata(metadata, &self.filename, &sha256, &blake2b);
             let mut attestations = Vec::with_capacity(self.attestations.len());
             for attestation_path in &self.attestations {
                 let contents = fs_err::tokio::read_to_string(attestation_path).await?;
-                // Only validate that attestations are JSON; their interior structure is not checked.
                 let attestation =
                     serde_json::from_str::<serde_json::Value>(&contents).map_err(|err| {
                         PublishPrepareError::InvalidAttestation(attestation_path.clone(), err)
                     })?;
+                attestations.push(attestation);
+            }
+            // Warehouse accepts only one attestation per predicate type. We use the filename
+            // to avoid duplicates and expect the index to validate the supplied attestation.
+            if let Some(client) = signing_client
+                && !self.attestations.iter().any(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.ends_with(".publish.attestation"))
+                })
+            {
+                let attestation =
+                    attestations::generate_attestation(client, &self.raw_filename, &sha256).await?;
                 attestations.push(attestation);
             }
             // PEP 740 specifies the `attestations` field as a JSON array of attestation objects.
@@ -320,7 +394,7 @@ pub struct PublishSession<'a> {
     upload_client: &'a BaseClient,
     oidc_client: &'a BaseClient,
     retry_policy: ExponentialBackoff,
-    tar_backend: TarBackend,
+    signing_client: Option<ClientWithMiddleware>,
     check_url_client: Option<CheckUrlClient<'a>>,
     download_concurrency: Semaphore,
 }
@@ -403,7 +477,8 @@ impl PublishSendError {
     ///       instead. See https://test.pypi.org/help/#apitoken and https://test.pypi.org/help/#trusted-publishers
     /// ```
     fn extract_error_message(body: String, content_type: Option<&str>) -> String {
-        if content_type == Some("application/json") {
+        if content_type.is_some_and(|content_type| is_media_type(content_type, "application/json"))
+        {
             #[derive(Deserialize)]
             struct ErrorBody {
                 code: String,
@@ -423,7 +498,7 @@ impl PublishSendError {
 /// Given a list of paths (which may contain globs), unroll them into
 /// a flat, unique list of files. Files are returned in a stable
 /// but unspecified order.
-fn unroll_paths(paths: Vec<String>) -> Result<Vec<PathBuf>, PublishError> {
+fn unroll_paths(paths: impl IntoIterator<Item = String>) -> Result<Vec<PathBuf>, PublishError> {
     let mut files = BTreeSet::default();
     for path in paths {
         for file in glob(&path).map_err(|err| PublishError::Pattern(path.clone(), err))? {
@@ -600,6 +675,13 @@ pub async fn check_trusted_publishing(
     }
 }
 
+/// Whether the destination is one of PyPI's public upload services.
+fn is_public_pypi(url: &SafeUrl) -> bool {
+    url.scheme() == "https"
+        && url.port().is_none()
+        && matches!(url.host_str(), Some("upload.pypi.org" | "test.pypi.org"))
+}
+
 impl<'a> PublishSession<'a> {
     /// Start a session with resolved credentials and configured HTTP clients.
     ///
@@ -611,7 +693,6 @@ impl<'a> PublishSession<'a> {
         upload_client: &'a BaseClient,
         oidc_client: &'a BaseClient,
         retry_policy: ExponentialBackoff,
-        tar_backend: TarBackend,
     ) -> Self {
         Self {
             publish_url,
@@ -620,7 +701,7 @@ impl<'a> PublishSession<'a> {
             upload_client,
             oidc_client,
             retry_policy,
-            tar_backend,
+            signing_client: None,
             check_url_client: None,
             // Check URL requests are made one at a time against a single index.
             download_concurrency: Semaphore::new(1),
@@ -634,6 +715,26 @@ impl<'a> PublishSession<'a> {
     pub fn with_credentials_prompt(mut self, prompt: CredentialsPrompt) -> Self {
         self.credentials_prompt = Some(prompt);
         self
+    }
+
+    /// Configure signing after resolving the upload credentials. Warehouse verifies attestations
+    /// against the Trusted Publisher that minted those credentials. For other indexes, require
+    /// explicit opt-in before sending potentially private distribution details to Sigstore.
+    pub fn configure_attestations(&mut self, mode: Attestations) -> Result<(), PublishError> {
+        let trusted = matches!(
+            self.credentials,
+            PublishingCredentials::TrustedPublishing(_)
+        );
+        let sign = match mode {
+            Attestations::Never => false,
+            Attestations::Automatic => trusted && is_public_pypi(&self.publish_url),
+            Attestations::Always if !trusted => {
+                return Err(PublishError::AttestationsWithTrustedPublishingDisabled);
+            }
+            Attestations::Always => true,
+        };
+        self.signing_client = sign.then(|| self.oidc_client.for_all_hosts());
+        Ok(())
     }
 
     /// Configure the index used to skip existing distributions and detect raced uploads.
@@ -657,7 +758,7 @@ impl<'a> PublishSession<'a> {
     /// This only collects paths. Hashing and content validation happen in [`Self::upload`]
     /// or [`Self::dry_run`], after the caller has checked whether the file can be skipped.
     pub fn prepare(
-        paths: Vec<String>,
+        paths: impl IntoIterator<Item = String>,
         no_attestations: bool,
     ) -> Result<Vec<PreparedDistribution>, PublishError> {
         let mut distributions = group_files(unroll_paths(paths)?, no_attestations);
@@ -678,7 +779,8 @@ impl<'a> PublishSession<'a> {
         prepared: &PreparedDistribution,
         reporter: Arc<impl Reporter>,
     ) -> Result<(), PublishError> {
-        prepared.read_metadata(reporter, self.tar_backend).await?;
+        // Never write to the public transparency log during a dry run.
+        prepared.read_metadata(reporter, None).await?;
         Ok(())
     }
 
@@ -693,7 +795,7 @@ impl<'a> PublishSession<'a> {
         reporter: Arc<impl Reporter>,
     ) -> Result<UploadOutcome, PublishError> {
         let (form_metadata, attestations, size) = prepared
-            .read_metadata(reporter.clone(), self.tar_backend)
+            .read_metadata(reporter.clone(), self.signing_client.as_ref())
             .await?;
         reporter.on_upload_ready(&prepared.filename, size)?;
 
@@ -878,7 +980,8 @@ impl<'a> PublishSession<'a> {
             return Ok(false);
         };
 
-        // Avoid using the PyPI 10min default cache.
+        // PyPI lets us cache the package listing for 10 minutes. Refresh it now so a cached
+        // response from before the upload can't hide a newly uploaded file.
         let cache_refresh = (*cache)
             .clone()
             .with_refresh(Refresh::from_args(None, vec![filename.name().clone()]));
@@ -1028,68 +1131,12 @@ async fn hash_file<const COUNT: usize>(
 }
 
 // Not in `uv-metadata` because we only support tar files here.
-async fn source_dist_pkg_info(
-    file: &Path,
-    tar_backend: TarBackend,
-) -> Result<Vec<u8>, PublishPrepareError> {
-    match tar_backend {
-        TarBackend::TarCodec => source_dist_pkg_info_tar_codec(file).await,
-        TarBackend::TokioTar => source_dist_pkg_info_tokio_tar(file).await,
-    }
-}
-
-async fn source_dist_pkg_info_tokio_tar(file: &Path) -> Result<Vec<u8>, PublishPrepareError> {
+async fn source_dist_pkg_info(file: &Path) -> Result<Vec<u8>, PublishPrepareError> {
     let reader = BufReader::new(File::open(&file).await?);
     let decoded = async_compression::tokio::bufread::GzipDecoder::new(reader);
-    let mut archive = tokio_tar::Archive::new(decoded);
-    let mut pkg_infos: Vec<(PathBuf, Vec<u8>)> = archive
-        .entries()
-        .map_err(PublishPrepareError::TokioTar)?
-        .map_err(PublishPrepareError::TokioTar)
-        .try_filter_map(async |mut entry| {
-            let path = entry
-                .path()
-                .map_err(PublishPrepareError::TokioTar)?
-                .to_path_buf();
-            let mut components = path.components();
-            let Some(_top_level) = components.next() else {
-                return Ok(None);
-            };
-            let Some(pkg_info) = components.next() else {
-                return Ok(None);
-            };
-            if components.next().is_some() || pkg_info.as_os_str() != "PKG-INFO" {
-                return Ok(None);
-            }
-            let mut buffer = Vec::new();
-            // We have to read while iterating or the entry is empty as we're beyond it in the file.
-            entry.read_to_end(&mut buffer).await.map_err(|err| {
-                PublishPrepareError::TokioTarRead(path.to_string_lossy().to_string(), err)
-            })?;
-            Ok(Some((path, buffer)))
-        })
-        .try_collect()
-        .await?;
-    match pkg_infos.len() {
-        0 => Err(PublishPrepareError::MissingPkgInfo),
-        1 => Ok(pkg_infos.remove(0).1),
-        _ => Err(PublishPrepareError::MultiplePkgInfo(
-            pkg_infos
-                .iter()
-                .map(|(path, _buffer)| path.to_string_lossy().into_owned())
-                .collect(),
-        )),
-    }
-}
-
-async fn source_dist_pkg_info_tar_codec(file: &Path) -> Result<Vec<u8>, PublishPrepareError> {
-    let reader = BufReader::new(File::open(&file).await?);
-    let decoded = async_compression::tokio::bufread::GzipDecoder::new(reader);
-    // TODO(ww): Consider allowing vendor pax extensions while parsing here?
-    // We shouldn't encounter those with any normal Python build backend, but users
-    // can supply arbitrary dists so we may have to loosen here until PyPI itself
-    // restricts further.
-    let mut members = TarArchive::new(decoded).members();
+    let mut members = TarArchive::new(decoded)
+        .with_policy(tar_decode_policy())
+        .members();
     let mut pkg_infos = Vec::new();
 
     while let Some(member) = members.next().await.map_err(PublishPrepareError::Decode)? {
@@ -1128,11 +1175,7 @@ async fn source_dist_pkg_info_tar_codec(file: &Path) -> Result<Vec<u8>, PublishP
     }
 }
 
-async fn metadata(
-    file: &Path,
-    filename: &DistFilename,
-    tar_backend: TarBackend,
-) -> Result<Metadata23, PublishPrepareError> {
+async fn metadata(file: &Path, filename: &DistFilename) -> Result<Metadata23, PublishPrepareError> {
     let contents = match filename {
         DistFilename::SourceDistFilename(source_dist) => {
             if source_dist.extension != SourceDistExtension::TarGz {
@@ -1140,13 +1183,16 @@ async fn metadata(
                 // support creating and uploading them.
                 return Err(PublishPrepareError::InvalidExtension(source_dist.clone()));
             }
-            source_dist_pkg_info(file, tar_backend).await?
+            source_dist_pkg_info(file).await?
         }
         DistFilename::WheelFilename(wheel) => {
             let file = file.to_path_buf();
             let wheel = wheel.clone();
             return tokio::task::spawn_blocking(move || {
-                let reader = io::BufReader::new(fs_err::File::open(file)?);
+                let file = fs_err::File::open(file)?;
+                let size = file.metadata()?.len();
+                // Reject invalid ZIP offsets before seeking on the underlying file.
+                let reader = io::BufReader::new(file).take(size);
                 let contents = read_archive_metadata(&wheel, reader)?;
                 Ok(Metadata23::parse(&contents)?)
             })
@@ -1161,36 +1207,6 @@ async fn metadata(
 struct FormMetadata(Vec<(&'static str, String)>);
 
 impl FormMetadata {
-    /// Collect the non-file fields for the multipart request from the package METADATA.
-    ///
-    /// Reference implementation: <https://github.com/pypi/warehouse/blob/d2c36d992cf9168e0518201d998b2707a3ef1e72/warehouse/forklift/legacy.py#L1376-L1430>
-    async fn read_from_file(
-        file: &Path,
-        filename: &DistFilename,
-        reporter: Arc<impl Reporter>,
-        tar_backend: TarBackend,
-    ) -> Result<Self, PublishPrepareError> {
-        let [sha256_hash, blake2b_hash] = hash_file(
-            file,
-            filename,
-            [
-                Hasher::from(HashAlgorithm::Sha256),
-                Hasher::from(HashAlgorithm::Blake2b256),
-            ],
-            reporter,
-        )
-        .await?;
-
-        let metadata = metadata(file, filename, tar_backend).await?;
-
-        Ok(Self::from_metadata(
-            metadata,
-            filename,
-            &sha256_hash,
-            &blake2b_hash,
-        ))
-    }
-
     fn from_metadata(
         metadata: Metadata23,
         filename: &DistFilename,
@@ -1442,7 +1458,9 @@ impl PublishSession<'_> {
         }
 
         // Try to parse as RFC 9457 Problem Details.
-        if content_type.as_deref() == Some(ProblemDetails::CONTENT_TYPE)
+        if content_type
+            .as_deref()
+            .is_some_and(|content_type| is_media_type(content_type, ProblemDetails::CONTENT_TYPE))
             && let Some(problem) = ProblemDetails::try_from_response_body(upload_error.as_bytes())
             && let Some(description) = problem.description()
         {
@@ -1480,9 +1498,9 @@ mod tests {
     use uv_auth::{Credentials, CredentialsPrompt, CredentialsPromptError};
     use uv_client::{AuthIntegration, BaseClient, BaseClientBuilder, RedirectPolicy};
     use uv_distribution_filename::DistFilename;
+    use uv_metadata::read_archive_metadata;
     use uv_pypi_types::{HashDigest, Metadata23};
     use uv_redacted::SafeUrl;
-    use uv_static::TarBackend;
 
     use crate::{
         FormMetadata, PublishError, PublishOutcome, PublishPrepareError, PublishSendError,
@@ -1494,8 +1512,6 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     struct DummyReporter;
-
-    const TAR_BACKENDS: [TarBackend; 2] = [TarBackend::TarCodec, TarBackend::TokioTar];
 
     impl Reporter for DummyReporter {
         fn on_progress(&self, _name: &str, _id: usize) {}
@@ -1509,6 +1525,40 @@ mod tests {
         }
         fn on_hash_progress(&self, _id: usize, _inc: u64) {}
         fn on_hash_complete(&self, _id: usize) {}
+    }
+
+    /// A write-only file makes the ZIP reader wrap a filesystem error during metadata discovery.
+    #[test]
+    fn wheel_metadata_read_error() -> Result<(), Box<dyn std::error::Error>> {
+        let file = NamedTempFile::new()?;
+        file.as_file().set_len(64)?;
+        let write_only = fs_err::OpenOptions::new().write(true).open(file.path())?;
+        let filename = "example-1.0-py3-none-any.whl".parse()?;
+        let err = read_archive_metadata(&filename, io::BufReader::new(write_only))
+            .expect_err("reading a write-only file should fail");
+        assert!(!PublishPrepareError::from(err).is_validation_failure());
+        Ok(())
+    }
+
+    /// A corrupt ZIP64 locator can request a seek beyond the filesystem's offset range.
+    #[tokio::test]
+    async fn wheel_invalid_zip64_offset() -> io::Result<()> {
+        // A 20-byte ZIP64 locator followed by a 22-byte end-of-central-directory record.
+        let mut archive = [0u8; 42];
+        archive[..4].copy_from_slice(b"PK\x06\x07");
+        archive[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        archive[16..20].copy_from_slice(&1u32.to_le_bytes());
+        archive[20..24].copy_from_slice(b"PK\x05\x06");
+
+        let file = NamedTempFile::new()?;
+        fs_err::write(file.path(), archive)?;
+        let filename =
+            DistFilename::try_from_normalized_filename("example-1.0-py3-none-any.whl").unwrap();
+        let err = super::metadata(file.path(), &filename)
+            .await
+            .expect_err("the ZIP64 offset is outside the archive");
+        assert!(err.is_validation_failure(), "{err:?}");
+        Ok(())
     }
 
     async fn source_dist(entries: &[(&str, &[u8])]) -> NamedTempFile {
@@ -1543,26 +1593,22 @@ mod tests {
         ])
         .await;
 
-        for backend in TAR_BACKENDS {
-            assert_eq!(
-                source_dist_pkg_info(file.path(), backend)
-                    .await
-                    .expect("top-level PKG-INFO should be read"),
-                expected
-            );
-        }
+        assert_eq!(
+            source_dist_pkg_info(file.path())
+                .await
+                .expect("top-level PKG-INFO should be read"),
+            expected
+        );
     }
 
     #[tokio::test]
     async fn source_dist_pkg_info_requires_a_file() {
         let file = source_dist(&[("example-1.0/nested/PKG-INFO", b"ignored")]).await;
 
-        for backend in TAR_BACKENDS {
-            assert_matches!(
-                source_dist_pkg_info(file.path(), backend).await,
-                Err(PublishPrepareError::MissingPkgInfo)
-            );
-        }
+        assert_matches!(
+            source_dist_pkg_info(file.path()).await,
+            Err(PublishPrepareError::MissingPkgInfo)
+        );
     }
 
     #[tokio::test]
@@ -1573,13 +1619,11 @@ mod tests {
         ])
         .await;
 
-        for backend in TAR_BACKENDS {
-            assert_matches!(
-                source_dist_pkg_info(file.path(), backend).await,
-                Err(PublishPrepareError::MultiplePkgInfo(paths))
-                    if paths == ["example-1.0/PKG-INFO", "other-1.0/PKG-INFO"]
-            );
-        }
+        assert_matches!(
+            source_dist_pkg_info(file.path()).await,
+            Err(PublishPrepareError::MultiplePkgInfo(paths))
+                if paths == ["example-1.0/PKG-INFO", "other-1.0/PKG-INFO"]
+        );
     }
 
     fn test_session(registry: SafeUrl, client: &BaseClient) -> PublishSession<'_> {
@@ -1592,7 +1636,6 @@ mod tests {
             client,
             client,
             client.retry_policy(),
-            TarBackend::default(),
         )
     }
 
@@ -1967,7 +2010,7 @@ mod tests {
         let session = test_session(registry, &client);
         let prepared = preparation.pop().expect("Distribution should be found");
         let (form_metadata, attestations, _) = prepared
-            .read_metadata(Arc::new(DummyReporter), TarBackend::default())
+            .read_metadata(Arc::new(DummyReporter), None)
             .await
             .expect("Failed to read upload metadata");
 
@@ -2095,7 +2138,7 @@ mod tests {
         let session = test_session(registry, &client);
         let prepared = preparation.pop().expect("Distribution should be found");
         let (form_metadata, attestations, _) = prepared
-            .read_metadata(Arc::new(DummyReporter), TarBackend::default())
+            .read_metadata(Arc::new(DummyReporter), None)
             .await
             .expect("Failed to read upload metadata");
 
@@ -2294,7 +2337,6 @@ mod tests {
             &client,
             &client,
             client.retry_policy(),
-            TarBackend::default(),
         )
         .with_credentials_prompt(prompt);
         let prepared = PublishSession::prepare(
@@ -2378,7 +2420,6 @@ mod tests {
             &client,
             &client,
             client.retry_policy(),
-            TarBackend::default(),
         )
         .with_credentials_prompt(prompt);
         let prepared = PublishSession::prepare(

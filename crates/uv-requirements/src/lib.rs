@@ -46,6 +46,27 @@ pub enum Error {
 
     #[error(transparent)]
     Io(#[from] std::io::Error),
+
+    #[error(transparent)]
+    ClientBuild(Box<uv_client::ClientBuildError>),
+
+    #[error(transparent)]
+    RequirementsTxt(Box<uv_requirements_txt::RequirementsTxtFileError>),
+
+    #[error(transparent)]
+    Anyhow(#[from] anyhow::Error),
+}
+
+impl From<uv_client::ClientBuildError> for Error {
+    fn from(error: uv_client::ClientBuildError) -> Self {
+        Self::ClientBuild(Box::new(error))
+    }
+}
+
+impl From<uv_requirements_txt::RequirementsTxtFileError> for Error {
+    fn from(error: uv_requirements_txt::RequirementsTxtFileError) -> Self {
+        Self::RequirementsTxt(Box::new(error))
+    }
 }
 
 impl Error {
@@ -54,6 +75,9 @@ impl Error {
         match self {
             Self::Dist(_, _, error) | Self::Distribution(error) => error.is_user_failure(),
             Self::FlatIndex(error) => error.is_user_failure(),
+            Self::ClientBuild(error) => error.is_user_failure(),
+            Self::RequirementsTxt(error) => error.is_user_failure(),
+            Self::Anyhow(_) => false,
             Self::DistributionTypes(_) | Self::HashStrategy(_) | Self::WheelFilename(_) => true,
             Self::Io(error) => matches!(
                 error.kind(),
@@ -129,7 +153,7 @@ pub(crate) fn required_dist(requirement: &Requirement) -> Result<Option<Dist>, E
         )?,
     };
 
-    // A direct requirement has no index from which to resolve a wheel variant.
+    // Check whether this source supports wheel variants before fetching metadata.
     if let Dist::Built(built) = &dist
         && let Err(err) = check_supported_wheel_variant(built)
     {

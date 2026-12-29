@@ -55,14 +55,23 @@ pub fn min_stack_size() -> usize {
 /// The default of 0 makes rayon use its default.
 pub static RAYON_PARALLELISM: AtomicUsize = AtomicUsize::new(0);
 
+static RAYON_INIT: Once = Once::new();
+
+/// Whether the caller can use multiple Rayon workers without initializing a pool.
+pub fn has_rayon_workers() -> bool {
+    // A single-item parallel iterator can run outside uv's pool. Check for both
+    // the global pool and a caller's local pool before querying the thread count.
+    (RAYON_INIT.is_completed() || rayon::current_thread_index().is_some())
+        && rayon::current_num_threads() > 1
+}
+
 /// Initialize the threadpool lazily. Always call before using rayon the potentially first time.
 ///
 /// The `uv` crate sets [`RAYON_PARALLELISM`] from the user settings, and the extract and install
 /// code initializes the threadpool lazily only if it is actually used by calling
 /// [`initialize_rayon_once`].
 pub fn initialize_rayon_once() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
+    RAYON_INIT.call_once(|| {
         rayon::ThreadPoolBuilder::new()
             .num_threads(RAYON_PARALLELISM.load(Ordering::Relaxed))
             .stack_size(min_stack_size())

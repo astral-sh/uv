@@ -238,8 +238,8 @@ fn retryable_on_request_failure_inner(
     }
 
     let mut has_known_error = false;
-    // IO Errors or reqwest errors may be nested through custom IO errors or stream processing
-    // crates
+    // Custom I/O errors and stream wrappers can hide a retryable `reqwest` or I/O error.
+    // Walk the source chain to find it.
     let mut current_source = Some(err);
     while let Some(source) = current_source {
         // Handle different kinds of reqwest error nesting not accessible by downcast.
@@ -264,7 +264,8 @@ fn retryable_on_request_failure_inner(
                 trace!("Fatal nested reqwest TLS certificate error");
                 return Some(Retryable::Fatal);
             }
-            // Ignore the default retry strategy returning fatal.
+            // Only act on `Transient` here. Even if the default strategy returns `Fatal`,
+            // the HTTP status or an error further down the chain may warrant a retry.
             if default_on_request_error(reqwest_err) == Some(Retryable::Transient) {
                 trace!("Transient nested reqwest error");
                 return Some(Retryable::Transient);
@@ -410,7 +411,7 @@ fn request_error_url<'a>(err: &'a (dyn Error + 'static)) -> Option<&'a SafeUrl> 
 ///
 /// Inspired by <https://github.com/seanmonstar/reqwest/issues/1602#issuecomment-1220996681>
 /// See <https://github.com/hyperium/h2/issues/862>
-fn find_source<E: Error + 'static>(orig: &dyn Error) -> Option<&E> {
+pub(crate) fn find_source<E: Error + 'static>(orig: &dyn Error) -> Option<&E> {
     let mut cause = orig.source();
     while let Some(err) = cause {
         if let Some(concrete_err) = err.downcast_ref() {

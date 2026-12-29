@@ -227,7 +227,7 @@ pub async fn remove(
         }
     }
 
-    // Update the `pypackage.toml` in-memory.
+    // Reparse the project or script metadata so locking sees the remaining requirements.
     let target = target.update(&content, &WorkspaceCache::default())?;
 
     // Determine enabled groups and extras
@@ -265,7 +265,8 @@ pub async fn remove(
                     cache,
                     printer,
                 )
-                .await?
+                .await
+                .map_err(UvError::from)?
                 .into_interpreter();
 
                 PythonTarget::Interpreter(interpreter)
@@ -289,7 +290,8 @@ pub async fn remove(
                     LinkErrorReporting::User,
                     printer,
                 )
-                .await?
+                .await
+                .map_err(UvError::from)?
                 .into_environment()?;
 
                 PythonTarget::Environment(environment)
@@ -310,7 +312,8 @@ pub async fn remove(
                 cache,
                 printer,
             )
-            .await?
+            .await
+            .map_err(UvError::from)?
             .into_interpreter();
 
             PythonTarget::Interpreter(interpreter)

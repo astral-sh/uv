@@ -1,4 +1,3 @@
-use std::fmt::Write;
 use std::path::Path;
 
 use anstream::print;
@@ -144,7 +143,8 @@ pub async fn tree(
                 cache,
                 printer,
             )
-            .await?
+            .await
+            .map_err(UvError::from)?
             .into_interpreter(),
             TreeSource::Manifest(LockTarget::Workspace(workspace)) => {
                 let project_python = ProjectPythonRequest::from_request(
@@ -168,7 +168,8 @@ pub async fn tree(
                     cache,
                     printer,
                 )
-                .await?
+                .await
+                .map_err(UvError::from)?
                 .into_interpreter()
             }
             TreeSource::Lockfile(workspace) => {
@@ -209,7 +210,8 @@ pub async fn tree(
                     cache,
                     printer,
                 )
-                .await?
+                .await
+                .map_err(UvError::from)?
                 .into_interpreter()
             }
         })
@@ -295,6 +297,7 @@ pub async fn tree(
                 prerelease: _,
                 fork_strategy: _,
                 dependency_metadata: _,
+                variants_target: _,
                 config_setting: _,
                 config_settings_package: _,
                 build_isolation: _,
@@ -321,7 +324,8 @@ pub async fn tree(
             )
             .index_locations(index_locations.clone())
             .keyring(*keyring_provider)
-            .build()?;
+            .build()
+            .map_err(UvError::from)?;
             let download_concurrency = concurrency.downloads_semaphore.clone();
 
             let exclude_newer = lock.exclude_newer();
@@ -388,18 +392,15 @@ pub async fn tree(
 
     match format {
         TreeFormat::Text => print!("{tree}"),
-        TreeFormat::Json => writeln!(
-            printer.stdout_important(),
-            "{}",
-            tree.to_json(match source {
-                TreeSource::Manifest(LockTarget::Workspace(workspace)) => {
-                    TreeJsonTarget::Workspace(workspace.install_path())
-                }
-                TreeSource::Manifest(LockTarget::Script(script)) =>
-                    TreeJsonTarget::Script(&script.path),
-                TreeSource::Lockfile(workspace) => TreeJsonTarget::Workspace(workspace.root()),
-            })?
-        )?,
+        TreeFormat::Json => printer.write_json(&tree.to_json(match source {
+            TreeSource::Manifest(LockTarget::Workspace(workspace)) => {
+                TreeJsonTarget::Workspace(workspace.install_path())
+            }
+            TreeSource::Manifest(LockTarget::Script(script)) => {
+                TreeJsonTarget::Script(&script.path)
+            }
+            TreeSource::Lockfile(workspace) => TreeJsonTarget::Workspace(workspace.root()),
+        })?)?,
     }
 
     Ok(ExitStatus::Success)

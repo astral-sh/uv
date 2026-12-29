@@ -7,7 +7,7 @@ use tracing::{debug, warn};
 
 use uv_cache::Cache;
 use uv_client::BaseClientBuilder;
-use uv_configuration::{DryRun, KeyringProviderType};
+use uv_configuration::{BreakSystemPackagesRequest, DryRun, KeyringProviderType};
 use uv_distribution_types::Requirement;
 use uv_distribution_types::{InstalledMetadata, Name, UnresolvedRequirement};
 use uv_fs::Simplified;
@@ -15,21 +15,23 @@ use uv_pep508::UnnamedRequirement;
 use uv_pypi_types::VerbatimParsedUrl;
 use uv_python_discovery::find_environment;
 use uv_python_types::{
-    EnvironmentPreference, Prefix, PythonArchitecture, PythonPreference, PythonRequest, Target,
+    EnvironmentPreference, Prefix, PythonArchitecture, PythonPreference, PythonRequest,
+    SystemPythonRequest, Target,
 };
 use uv_requirements::{RequirementsSource, RequirementsSpecification};
 
 use crate::reporters::report_target_environment;
 use uv_command_support::Printer;
-use uv_command_support::{ExitStatus, elapsed};
+use uv_command_support::{ExitStatus, UvError, elapsed};
+use uv_resolve_operations::Error as ResolveError;
 
 /// Uninstall packages from the current environment.
 pub async fn pip_uninstall(
     python_arch: Option<PythonArchitecture>,
     sources: &[RequirementsSource],
     python: Option<String>,
-    system: bool,
-    break_system_packages: bool,
+    system: SystemPythonRequest,
+    break_system_packages: BreakSystemPackagesRequest,
     target: Option<Target>,
     prefix: Option<Prefix>,
     cache: Cache,
@@ -43,7 +45,10 @@ pub async fn pip_uninstall(
     let client_builder = client_builder.clone().keyring(keyring_provider);
 
     // Read all requirements from the provided sources.
-    let spec = RequirementsSpecification::from_simple_sources(sources, &client_builder).await?;
+    let spec = RequirementsSpecification::from_simple_sources(sources, &client_builder)
+        .await
+        .map_err(ResolveError::Requirements)
+        .map_err(UvError::from)?;
 
     // Detect the current Python interpreter.
     let environment = find_environment(
@@ -78,7 +83,7 @@ pub async fn pip_uninstall(
 
     // If the environment is externally managed, abort.
     if let Some(externally_managed) = environment.interpreter().is_externally_managed() {
-        if break_system_packages {
+        if break_system_packages.is_enabled() {
             debug!("Ignoring externally managed environment due to `--break-system-packages`");
         } else {
             return if let Some(error) = externally_managed.into_error() {

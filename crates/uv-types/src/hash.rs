@@ -7,9 +7,8 @@ use rustc_hash::FxHashMap;
 
 use uv_configuration::{Constraints, HashCheckingMode};
 use uv_distribution_types::{
-    ArchiveHashPolicy, DistributionMetadata, HashCollection, HashValidation, MetadataHashPolicy,
-    Name, Requirement, RequirementSource, Resolution, UnresolvedRequirement, VersionId,
-    satisfies_require_hashes,
+    ArchiveHashOptions, DistributionMetadata, ExpectedHashes, HashOutput, Name, Requirement,
+    RequirementSource, Resolution, UnresolvedRequirement, VersionId, satisfies_require_hashes,
 };
 use uv_normalize::PackageName;
 use uv_pep440::{Operator, Version};
@@ -24,7 +23,7 @@ use uv_redacted::SafeUrl;
 /// applies to the remaining distributions.
 #[derive(Debug, Default, Clone)]
 pub struct HashStrategy {
-    collection: HashCollection,
+    output: HashOutput,
     verification: HashVerification,
 }
 
@@ -42,9 +41,9 @@ pub enum HashVerification {
 
 impl HashStrategy {
     /// Collect declared hashes for resolution, computing missing hashes according to the policy.
-    pub fn collect(collection: HashCollection) -> Self {
+    pub fn collect(output: HashOutput) -> Self {
         Self {
-            collection,
+            output,
             ..Self::default()
         }
     }
@@ -123,9 +122,9 @@ impl HashStrategy {
         Ok(self)
     }
 
-    /// Return the hash collection policy.
-    pub fn collection(&self) -> HashCollection {
-        self.collection
+    /// Return which hashes the resolution output needs.
+    pub fn output(&self) -> HashOutput {
+        self.output
     }
 
     /// Return the hash verification policy.
@@ -133,80 +132,55 @@ impl HashStrategy {
         &self.verification
     }
 
-    /// Return the [`ArchiveHashPolicy`] for the given distribution.
-    pub fn archive_policy<T: DistributionMetadata>(
-        &self,
-        distribution: &T,
-    ) -> ArchiveHashPolicy<'_> {
-        self.archive_policy_for_id(|| distribution.version_id())
+    /// Hashes expected for a distribution's archive.
+    pub fn expected_for<T: DistributionMetadata>(&self, distribution: &T) -> ExpectedHashes<'_> {
+        self.expected_for_id(|| distribution.version_id())
     }
 
-    /// Return the [`MetadataHashPolicy`] for retrieving the given distribution's metadata.
-    pub fn metadata_policy<T: DistributionMetadata>(
+    /// Return the [`ArchiveHashOptions`] for retrieving the given distribution's metadata.
+    pub fn hash_options_for_metadata<T: DistributionMetadata>(
         &self,
         distribution: &T,
-    ) -> MetadataHashPolicy<'_> {
-        MetadataHashPolicy {
-            collection: self.collection,
-            validation: self.validation_for_id(|| distribution.version_id()),
+    ) -> ArchiveHashOptions<'_> {
+        ArchiveHashOptions {
+            output: self.output,
+            expected: self.expected_for(distribution),
         }
     }
 
-    /// Return the [`ArchiveHashPolicy`] for the given registry-based package.
-    pub fn archive_policy_for_package(
+    pub fn expected_for_url(&self, url: &SafeUrl) -> ExpectedHashes<'_> {
+        self.expected_for_id(|| VersionId::from_url(url))
+    }
+
+    pub fn expected_for_package(
         &self,
         name: &PackageName,
         version: &Version,
-    ) -> ArchiveHashPolicy<'_> {
-        self.archive_policy_for_id(|| VersionId::from_registry(name.clone(), version.clone()))
+    ) -> ExpectedHashes<'_> {
+        self.expected_for_id(|| VersionId::from_registry(name.clone(), version.clone()))
     }
 
-    /// Return the [`ArchiveHashPolicy`] for the given direct URL package.
-    ///
-    /// A direct URL identifies a single concrete artifact, so every provided digest must match.
-    pub fn archive_policy_for_url(&self, url: &SafeUrl) -> ArchiveHashPolicy<'_> {
-        self.archive_policy_for_id(|| VersionId::from_url(url))
-    }
-
-    /// Return the [`MetadataHashPolicy`] for a URL whose package name is not yet known.
-    pub fn metadata_policy_for_url(&self, url: &SafeUrl) -> MetadataHashPolicy<'_> {
-        MetadataHashPolicy {
-            collection: self.collection,
-            validation: self.validation_for_id(|| VersionId::from_url(url)),
-        }
-    }
-
-    /// Return the archive hash policy for a distribution identity.
-    fn archive_policy_for_id(&self, id: impl FnOnce() -> VersionId) -> ArchiveHashPolicy<'_> {
-        let validation = self.validation_for_id(id);
-        match validation {
-            HashValidation::None => match self.collection {
-                HashCollection::None => ArchiveHashPolicy::None,
-                HashCollection::Url | HashCollection::All => ArchiveHashPolicy::Generate,
-            },
-            HashValidation::Any(_) | HashValidation::All(_) => validation.into(),
+    fn expected_for_id(&self, id: impl FnOnce() -> VersionId) -> ExpectedHashes<'_> {
+        match self.lookup_for_verification(id) {
+            Some((id, hashes)) => expected_hashes(&id, hashes),
+            None => ExpectedHashes::none(),
         }
     }
 
     /// Construct an identity only when verification requires a lookup.
-    fn validation_for_id(&self, id: impl FnOnce() -> VersionId) -> HashValidation<'_> {
-        match &self.verification {
-            HashVerification::IfPresent(_) => {
-                let id = id();
-                if let Some(hashes) = self.hashes_for_id(&id) {
-                    return hash_validation(&id, hashes);
-                }
-            }
-            HashVerification::Required(hashes) => {
-                let id = id();
-                return hash_validation(
-                    &id,
-                    hashes.get(&id).map(Vec::as_slice).unwrap_or_default(),
-                );
-            }
-            HashVerification::Unspecified => {}
-        }
-        HashValidation::None
+    fn lookup_for_verification(
+        &self,
+        id: impl FnOnce() -> VersionId,
+    ) -> Option<(VersionId, &[HashDigest])> {
+        let missing: Option<&[HashDigest]> = match self.verification {
+            HashVerification::Unspecified => return None,
+            HashVerification::IfPresent(_) => None,
+            // An empty list rejects every archive when a hash is required.
+            HashVerification::Required(_) => Some(&[]),
+        };
+        let id = id();
+        let hashes = self.hashes_for_id(&id).or(missing)?;
+        Some((id, hashes))
     }
 
     /// Look up supplied hashes, including public-version pins in verification mode.
@@ -232,6 +206,16 @@ impl HashStrategy {
                 .map(Vec::as_slice),
             HashVerification::Required(hashes) => hashes.get(id).map(Vec::as_slice),
         }
+    }
+
+    /// Declared hashes for ranking registry files without constructing archive checks.
+    pub fn hashes_for_package(
+        &self,
+        name: &PackageName,
+        version: &Version,
+    ) -> Option<&[HashDigest]> {
+        self.lookup_for_verification(|| VersionId::from_registry(name.clone(), version.clone()))
+            .map(|(_, hashes)| hashes)
     }
 
     /// Returns `true` if the given registry-based package is allowed.
@@ -297,7 +281,7 @@ impl HashStrategy {
     /// When the environment is not given, this treats all marker expressions
     /// that reference the environment as true. In other words, it does
     /// environment independent expression evaluation. (Which in turn devolves
-    /// to "only evaluate marker expressions that reference an extra name.")
+    /// to "only evaluate marker expressions that reference an extra name or a wheel variant.")
     pub fn from_requirements<'a>(
         requirements: impl Iterator<Item = (&'a UnresolvedRequirement, &'a [String])>,
         constraints: impl Iterator<Item = (&'a Requirement, &'a [String])>,
@@ -471,6 +455,11 @@ impl HashStrategy {
         let mut hashes = None;
 
         for requirement in requirements {
+            // TODO(konsti): A contradiction folded during parsing has already lost its
+            // variant marker. Decide how to handle hashes on all such declarations.
+            if requirement.marker.resolve_dependency_variants().is_none() {
+                continue;
+            }
             let Some((id, digests)) = Self::requirement_hashes(requirement)? else {
                 continue;
             };
@@ -554,14 +543,14 @@ impl HashStrategy {
     }
 }
 
-fn hash_validation<'a>(id: &VersionId, digests: &'a [HashDigest]) -> HashValidation<'a> {
+fn expected_hashes<'a>(id: &VersionId, digests: &'a [HashDigest]) -> ExpectedHashes<'a> {
     match id {
-        VersionId::NameVersion { .. } => HashValidation::Any(digests),
+        VersionId::NameVersion { .. } => ExpectedHashes::any(digests),
         VersionId::ArchiveUrl { .. }
         | VersionId::Git { .. }
         | VersionId::Path { .. }
         | VersionId::Directory { .. }
-        | VersionId::Unknown { .. } => HashValidation::All(digests),
+        | VersionId::Unknown { .. } => ExpectedHashes::all(digests),
     }
 }
 
@@ -720,8 +709,8 @@ mod tests {
     use uv_configuration::HashCheckingMode;
     use uv_distribution_filename::DistExtension;
     use uv_distribution_types::{
-        ArchiveHashPolicy, HashCollection, HashValidation, MetadataHashPolicy, Requirement,
-        RequirementScope, RequirementSource, UnresolvedRequirement, VersionId,
+        ExpectedHashes, HashOutput, Requirement, RequirementScope, RequirementSource,
+        UnresolvedRequirement, VersionId,
     };
     use uv_normalize::PackageName;
     use uv_pep440::Version;
@@ -738,7 +727,9 @@ mod tests {
             groups: Box::default(),
             marker: "python_version >= '3.8'".parse().unwrap(),
             source: RequirementSource::Url {
-                location: "https://files.pythonhosted.org/packages/36/55/ad4de788d84a630656ece71059665e01ca793c04294c463fd84132f40fe6/anyio-4.0.0-py3-none-any.whl"
+                location: url
+                    .split_once('#')
+                    .map_or(url, |(location, _)| location)
                     .parse::<SafeUrl>()
                     .unwrap()
                     .with_policy(Raw),
@@ -788,15 +779,27 @@ mod tests {
                 panic!("expected direct URL requirement");
             };
             assert_eq!(
-                hasher.archive_policy_for_url(url),
-                ArchiveHashPolicy::All(expected.as_slice())
+                hasher.expected_for_url(url),
+                ExpectedHashes::all(expected.as_slice())
             );
         }
     }
 
     #[test]
-    fn generate_and_verify_validates_known_hashes_and_generates_unknown_hashes()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn inactive_variant_dependency_cannot_authorize_url() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let url = "https://example.com/anyio-4.0.0-py3-none-any.whl";
+        let digest = "cfdb2b588b9fc25ede96d8db56ed50848b0b649dca3dd1df0b11f683bb9e0b5f";
+        let mut dependency = requirement(&format!("{url}#sha256={digest}"));
+        dependency.marker = "variant_label == 'gpu'".parse()?;
+        let hasher = HashStrategy::require(Arc::default())
+            .augment_with_requirements(std::iter::once(&dependency))?;
+        assert!(!hasher.allows_url(&url.parse()?));
+        Ok(())
+    }
+
+    #[test]
+    fn collecting_hashes_preserves_expected_hashes() -> Result<(), Box<dyn std::error::Error>> {
         let url: SafeUrl = "https://example.com/anyio-4.0.0.tar.gz".parse()?;
         let unknown_url: SafeUrl = "https://example.com/anyio-4.1.0.tar.gz".parse()?;
         let name: PackageName = "anyio".parse()?;
@@ -812,12 +815,12 @@ mod tests {
                 vec![digest.clone()],
             ),
         ]);
-        let strategy = HashStrategy::collect(HashCollection::All)
+        let strategy = HashStrategy::collect(HashOutput::All)
             .with_verification(HashVerification::IfPresent(Arc::new(hashes)));
 
         assert_eq!(
-            strategy.archive_policy_for_url(&url),
-            ArchiveHashPolicy::All(slice::from_ref(&digest))
+            strategy.expected_for_url(&url),
+            ExpectedHashes::all(slice::from_ref(&digest))
         );
         for fragment in [
             "#subdirectory=.",
@@ -827,35 +830,22 @@ mod tests {
         ] {
             let root_url = format!("{url}{fragment}").parse()?;
             assert_eq!(
-                strategy.archive_policy_for_url(&root_url),
-                ArchiveHashPolicy::All(slice::from_ref(&digest))
+                strategy.expected_for_url(&root_url),
+                ExpectedHashes::all(slice::from_ref(&digest))
             );
         }
         assert_eq!(
-            strategy.archive_policy_for_url(&unknown_url),
-            ArchiveHashPolicy::Generate
+            strategy.expected_for_url(&unknown_url),
+            ExpectedHashes::none()
+        );
+        assert_eq!(strategy.output(), HashOutput::All);
+        assert_eq!(
+            strategy.expected_for_package(&name, &version),
+            ExpectedHashes::any(slice::from_ref(&digest))
         );
         assert_eq!(
-            strategy.metadata_policy_for_url(&unknown_url),
-            MetadataHashPolicy {
-                collection: HashCollection::All,
-                validation: HashValidation::None,
-            }
-        );
-        assert_eq!(
-            strategy.metadata_policy_for_url(&url),
-            MetadataHashPolicy {
-                collection: HashCollection::All,
-                validation: HashValidation::All(slice::from_ref(&digest)),
-            }
-        );
-        assert_eq!(
-            strategy.archive_policy_for_package(&name, &version),
-            ArchiveHashPolicy::Any(slice::from_ref(&digest))
-        );
-        assert_eq!(
-            strategy.archive_policy_for_package(&name, &unknown_version),
-            ArchiveHashPolicy::Generate
+            strategy.expected_for_package(&name, &unknown_version),
+            ExpectedHashes::none()
         );
 
         Ok(())
@@ -866,23 +856,14 @@ mod tests {
         let url: SafeUrl = "https://example.com/anyio-4.0.0.tar.gz".parse()?;
         let name: PackageName = "anyio".parse()?;
         let version: Version = "4.0.0".parse()?;
-        let strategy = HashStrategy::collect(HashCollection::All)
+        let strategy = HashStrategy::collect(HashOutput::All)
             .with_verification(HashVerification::Required(Arc::default()));
 
+        assert_eq!(strategy.expected_for_url(&url), ExpectedHashes::all(&[]));
+        assert_eq!(strategy.output(), HashOutput::All);
         assert_eq!(
-            strategy.archive_policy_for_url(&url),
-            ArchiveHashPolicy::All(&[])
-        );
-        assert_eq!(
-            strategy.metadata_policy_for_url(&url),
-            MetadataHashPolicy {
-                collection: HashCollection::All,
-                validation: HashValidation::All(&[]),
-            }
-        );
-        assert_eq!(
-            strategy.archive_policy_for_package(&name, &version),
-            ArchiveHashPolicy::Any(&[])
+            strategy.expected_for_package(&name, &version),
+            ExpectedHashes::any(&[])
         );
         assert!(!strategy.allows_url(&url));
         assert!(!strategy.allows_package(&name, &version));
@@ -904,12 +885,12 @@ mod tests {
             constraints.with_constraint_hashes(&strategy)?,
         ] {
             assert_eq!(
-                strategy.archive_policy_for_url(&url),
-                ArchiveHashPolicy::All(slice::from_ref(&digest))
+                strategy.expected_for_url(&url),
+                ExpectedHashes::all(slice::from_ref(&digest))
             );
             assert_eq!(
-                strategy.archive_policy_for_package(&name, &version),
-                ArchiveHashPolicy::Any(&[])
+                strategy.expected_for_package(&name, &version),
+                ExpectedHashes::any(&[])
             );
             assert!(!strategy.allows_package(&name, &version));
         }
@@ -955,7 +936,7 @@ mod tests {
                 vec![digest.clone(), sha512],
             ),
         ] {
-            let locked = HashStrategy::collect(HashCollection::All).with_verification(
+            let locked = HashStrategy::collect(HashOutput::All).with_verification(
                 HashVerification::IfPresent(Arc::new(FxHashMap::from_iter([(
                     id.clone(),
                     vec![digest.clone()],
@@ -966,7 +947,7 @@ mod tests {
                 vec![constraint],
             )])));
             let combined = locked.clone().with_constraint_hashes(&constraints)?;
-            assert_eq!(combined.collection(), HashCollection::All);
+            assert_eq!(combined.output(), HashOutput::All);
             assert_eq!(combined.hashes_for_id(&id), Some(expected.as_slice()));
 
             let conflicting = HashStrategy::verify(Arc::new(FxHashMap::from_iter([(

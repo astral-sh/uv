@@ -42,8 +42,7 @@ use uv_platform::{Arch, Libc, Os, Platform};
 use uv_pypi_types::{Digest, HashAlgorithm, HashDigest};
 use uv_redacted::{SafeUrl, SafeUrlError};
 use uv_static::{
-    EnvVars, TarBackend, astral_mirror_base_url, astral_mirror_url_from_env,
-    custom_astral_mirror_url,
+    EnvVars, astral_mirror_base_url, astral_mirror_url_from_env, custom_astral_mirror_url,
 };
 
 use uv_python_types::{
@@ -151,11 +150,7 @@ impl RetriableError for Error {
         0
     }
 
-    /// Returns `true` if trying an alternative URL makes sense after this error.
-    ///
-    /// HTTP-level failures (4xx, 5xx) and connection-level failures return `true`.
-    /// Hash mismatches, extraction failures, and similar post-download errors return `false`
-    /// because switching to a different host would not fix them.
+    /// Try another URL for download failures, but not for invalid archives or hash mismatches.
     fn should_try_next_url(&self) -> bool {
         match self {
             // There are two primary reasons to try an alternative URL:
@@ -165,6 +160,10 @@ impl RetriableError for Error {
             Self::NetworkError(..)
             | Self::NetworkMiddlewareError(..)
             | Self::NetworkErrorWithRetries { .. } => true,
+            // When streaming, both the extractor and the hasher read from the HTTP response.
+            Self::ExtractError(..) | Self::HashExhaustion(_) => {
+                uv_extract::is_transport_error(self)
+            }
             // `Io` uses `#[error(transparent)]`, so `source()` delegates to the inner error's
             // own source rather than returning the `io::Error` itself. We must unwrap it
             // explicitly so that `retryable_on_request_failure` can inspect the io error kind.
@@ -467,7 +466,6 @@ impl ManagedPythonDownload {
         reporter: Option<&dyn Reporter>,
     ) -> Result<DownloadResult, Error> {
         let urls = self.download_urls(mirrors)?;
-        let tar_backend = TarBackend::from_env();
         if urls.is_empty() {
             return Err(Error::NoPythonDownloadUrlFound);
         }
@@ -479,7 +477,6 @@ impl ManagedPythonDownload {
                 scratch_dir,
                 reinstall,
                 reporter,
-                tar_backend,
             )
         })
         .await
@@ -494,7 +491,6 @@ impl ManagedPythonDownload {
         scratch_dir: &Path,
         reinstall: bool,
         reporter: Option<&dyn Reporter>,
-        tar_backend: TarBackend,
     ) -> Result<DownloadResult, Error> {
         let path = installation_dir.join(self.key().to_string());
 
@@ -587,7 +583,6 @@ impl ManagedPythonDownload {
                 size,
                 reporter,
                 Direction::Extract,
-                tar_backend,
             )
             .await?
         } else {
@@ -607,7 +602,6 @@ impl ManagedPythonDownload {
                 size,
                 reporter,
                 Direction::Download,
-                tar_backend,
             )
             .await?
         };
@@ -742,7 +736,6 @@ impl ManagedPythonDownload {
         size: Option<u64>,
         reporter: Option<&dyn Reporter>,
         direction: Direction,
-        tar_backend: TarBackend,
     ) -> Result<TempDir, Error> {
         let mut hashers = self
             .sha256
@@ -753,13 +746,13 @@ impl ManagedPythonDownload {
         let target = if let Some(reporter) = reporter {
             let progress_key = reporter.on_request_start(direction, &self.key, size);
             let mut reader = ProgressReader::new(&mut hasher, progress_key, reporter);
-            let (target, _) = uv_extract::stream::archive(&mut reader, ext, target, tar_backend)
+            let (target, _) = uv_extract::stream::archive(&mut reader, ext, target)
                 .await
                 .map_err(|err| Error::ExtractError(filename.to_owned(), err))?;
             reporter.on_request_complete(direction, progress_key);
             target
         } else {
-            let (target, _) = uv_extract::stream::archive(&mut hasher, ext, target, tar_backend)
+            let (target, _) = uv_extract::stream::archive(&mut hasher, ext, target)
                 .await
                 .map_err(|err| Error::ExtractError(filename.to_owned(), err))?;
             target
@@ -1188,6 +1181,8 @@ mod tests {
 
     use std::collections::HashSet;
 
+    use test_case::test_case;
+
     use uv_platform::{Arch, Libc, Os, Platform};
     use uv_python_types::{LenientImplementationName, PythonInstallationKey};
 
@@ -1304,9 +1299,16 @@ mod tests {
         assert_eq!(downloads.len(), 0);
     }
 
-    #[test]
     #[cfg(target_arch = "aarch64")]
-    fn windows_aarch64_download_selection() {
+    // Python 3.10 has no managed Windows ARM64 build.
+    #[test_case("3.10", false; "python_3_10_falls_back_to_x86_64")]
+    // The native preference also applies to versions released before Python 3.15.
+    #[test_case("3.11", true; "python_3_11")]
+    #[test_case("3.12", true; "python_3_12")]
+    #[test_case("3.13", true; "python_3_13")]
+    #[test_case("3.14", true; "python_3_14")]
+    #[test_case("3.15", true; "python_3_15")]
+    fn windows_aarch64_download_selection(version: &str, has_native_build: bool) {
         let downloads =
             ManagedPythonDownloadList::new_only_embedded().expect("valid embedded downloads");
         let native_arch = Arch::from_str("aarch64").expect("valid architecture");
@@ -1316,23 +1318,18 @@ mod tests {
         request.libc = Some(Libc::None);
         request.arch = Some(ArchRequest::Environment(native_arch));
 
-        // The native preference also applies to versions released before Python 3.15.
-        for version in ["3.11", "3.12", "3.13", "3.14", "3.15"] {
-            let request = request
-                .clone()
-                .with_version(VersionRequest::from_str(version).expect("valid version"));
-            let download = downloads.find(&request).expect("native download available");
-            assert_eq!(*download.key.arch(), native_arch);
-
-            let request = request.with_arch(x86_64_arch);
-            let download = downloads.find(&request).expect("x86_64 download available");
-            assert_eq!(*download.key.arch(), x86_64_arch);
-        }
-
-        // Python 3.10 has no managed Windows ARM64 build.
         let request =
-            request.with_version(VersionRequest::from_str("3.10").expect("valid version"));
-        let download = downloads.find(&request).expect("x86_64 fallback available");
+            request.with_version(VersionRequest::from_str(version).expect("valid version"));
+        let download = downloads.find(&request).expect("download available");
+        let expected_arch = if has_native_build {
+            native_arch
+        } else {
+            x86_64_arch
+        };
+        assert_eq!(*download.key.arch(), expected_arch);
+
+        let request = request.with_arch(x86_64_arch);
+        let download = downloads.find(&request).expect("x86_64 download available");
         assert_eq!(*download.key.arch(), x86_64_arch);
     }
 
@@ -1500,15 +1497,22 @@ mod tests {
         assert!(!err.should_try_next_url());
     }
 
-    /// A local filesystem error during extraction (e.g. permission denied writing to disk) is not
-    /// a network failure — a different URL would produce the same outcome.
-    #[test]
-    fn test_should_try_next_url_extract_error_filesystem() {
+    /// A truncated archive can produce an unexpected EOF even if the entire response arrived.
+    #[test_case(io::ErrorKind::TimedOut, true; "timeout")]
+    #[test_case(io::ErrorKind::UnexpectedEof, false; "truncated_archive")]
+    #[test_case(io::ErrorKind::PermissionDenied, false; "filesystem")]
+    fn test_should_try_next_url_extract_error(kind: io::ErrorKind, expected: bool) {
         let err = Error::ExtractError(
             "archive.tar.gz".to_string(),
-            uv_extract::Error::Io(io::Error::new(io::ErrorKind::PermissionDenied, "")),
+            uv_extract::Error::Io(kind.into()),
         );
-        assert!(!err.should_try_next_url());
+        assert_eq!(err.should_try_next_url(), expected);
+    }
+
+    #[test]
+    fn test_should_try_next_url_hash_exhaustion_timeout() {
+        let err = Error::HashExhaustion(io::ErrorKind::TimedOut.into());
+        assert!(err.should_try_next_url());
     }
 
     /// A generic IO error from a local filesystem operation (e.g. permission denied on cache

@@ -1,12 +1,14 @@
 use std::sync::Arc;
 
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
+use rustc_hash::FxHashSet;
 use tokio::sync::oneshot;
 use tracing::{instrument, warn};
 
-use uv_cache::Cache;
-use uv_distribution_types::CachedDist;
-use uv_install_wheel::{Layout, LinkMode};
+use uv_cache::{Cache, CacheBucket};
+use uv_distribution_types::{CachedDist, Name, Resolution};
+use uv_install_wheel::{InstallState, InstallerMetadata, Layout, LinkMode};
+use uv_normalize::PackageName;
 use uv_preview::Preview;
 use uv_python_interpreter::PythonEnvironment;
 use uv_threads::initialize_rayon_once;
@@ -28,17 +30,58 @@ pub enum InstallError {
     },
 }
 
+impl InstallError {
+    /// Return whether this is an expected user-facing failure.
+    pub fn is_user_failure(&self) -> bool {
+        match self {
+            Self::Wheel { source, .. } => source.is_user_failure(),
+            Self::SymlinkWithoutCache | Self::WorkerPanicked => false,
+        }
+    }
+}
+
+/// The packages to mark as `REQUESTED` when installing wheels.
+#[derive(Debug)]
+pub enum RequestedPackages {
+    /// Skip writing installer metadata.
+    Disabled,
+    /// Mark only the direct requirements of the resolution.
+    Direct(FxHashSet<PackageName>),
+}
+
+impl RequestedPackages {
+    /// Determine which packages to mark when installing a resolution.
+    pub fn from_resolution(resolution: &Resolution, installer_metadata: bool) -> Self {
+        if installer_metadata {
+            Self::Direct(
+                resolution
+                    .direct_dependencies()
+                    .map(|dist| dist.name().clone())
+                    .collect(),
+            )
+        } else {
+            Self::Disabled
+        }
+    }
+
+    /// Return the installer metadata to write for a package.
+    pub(crate) fn metadata_for(&self, name: &PackageName) -> InstallerMetadata {
+        match self {
+            Self::Disabled => InstallerMetadata::Disabled,
+            Self::Direct(names) if names.contains(name) => InstallerMetadata::Direct,
+            Self::Direct(_) => InstallerMetadata::Transitive,
+        }
+    }
+}
+
 pub struct Installer<'a> {
     venv: &'a PythonEnvironment,
-    link_mode: LinkMode,
+    link_mode: Option<LinkMode>,
     cache: Option<&'a Cache>,
     reporter: Option<Arc<dyn Reporter>>,
     /// The name of the [`Installer`].
     name: Option<String>,
-    /// The metadata associated with the [`Installer`].
-    metadata: bool,
-    /// Preview settings for the installer.
-    preview: Preview,
+    state: InstallState,
 }
 
 impl<'a> Installer<'a> {
@@ -46,18 +89,17 @@ impl<'a> Installer<'a> {
     pub fn new(venv: &'a PythonEnvironment, preview: Preview) -> Self {
         Self {
             venv,
-            link_mode: LinkMode::default(),
+            link_mode: None,
             cache: None,
             reporter: None,
             name: Some("uv".to_string()),
-            metadata: true,
-            preview,
+            state: InstallState::new(preview),
         }
     }
 
-    /// Set the [`LinkMode`][`uv_install_wheel::LinkMode`] to use for this installer.
+    /// Set the [`LinkMode`], or let the wheel installer choose if unset.
     #[must_use]
-    pub fn with_link_mode(self, link_mode: LinkMode) -> Self {
+    pub fn with_link_mode(self, link_mode: Option<LinkMode>) -> Self {
         Self { link_mode, ..self }
     }
 
@@ -66,6 +108,9 @@ impl<'a> Installer<'a> {
     pub fn with_cache(self, cache: &'a Cache) -> Self {
         Self {
             cache: Some(cache),
+            state: self
+                .state
+                .with_archive_metadata(cache.bucket(CacheBucket::ArchiveMetadata)),
             ..self
         }
     }
@@ -88,32 +133,26 @@ impl<'a> Installer<'a> {
         }
     }
 
-    /// Set whether to install uv-specifier files in the dist-info directory.
-    #[must_use]
-    pub fn with_installer_metadata(self, installer_metadata: bool) -> Self {
-        Self {
-            metadata: installer_metadata,
-            ..self
-        }
-    }
-
     /// Install a set of wheels into a Python virtual environment.
     #[instrument(skip_all, fields(num_wheels = %wheels.len()))]
-    pub async fn install(self, wheels: Vec<CachedDist>) -> Result<Vec<CachedDist>, InstallError> {
+    pub async fn install(
+        self,
+        wheels: Vec<CachedDist>,
+        requested: RequestedPackages,
+    ) -> Result<Vec<CachedDist>, InstallError> {
         let Self {
             venv,
             cache,
             link_mode,
             reporter,
             name: installer_name,
-            metadata: installer_metadata,
-            preview,
+            state,
         } = self;
 
-        if cache.is_some_and(Cache::is_temporary) {
-            if link_mode.is_symlink() {
-                return Err(InstallError::SymlinkWithoutCache);
-            }
+        if cache.is_some_and(Cache::is_temporary)
+            && link_mode.as_ref().is_some_and(LinkMode::is_symlink)
+        {
+            return Err(InstallError::SymlinkWithoutCache);
         }
 
         let (tx, rx) = oneshot::channel();
@@ -125,13 +164,13 @@ impl<'a> Installer<'a> {
         rayon::spawn(move || {
             let result = install(
                 wheels,
+                &requested,
                 &layout,
                 installer_name.as_deref(),
                 link_mode,
                 reporter.as_ref(),
                 relocatable,
-                installer_metadata,
-                preview,
+                state,
             );
 
             // This may fail if the main task was cancelled.
@@ -146,22 +185,23 @@ impl<'a> Installer<'a> {
     pub fn install_blocking(
         self,
         wheels: Vec<CachedDist>,
+        requested: &RequestedPackages,
     ) -> Result<Vec<CachedDist>, InstallError> {
-        if self.cache.is_some_and(Cache::is_temporary) {
-            if self.link_mode.is_symlink() {
-                return Err(InstallError::SymlinkWithoutCache);
-            }
+        if self.cache.is_some_and(Cache::is_temporary)
+            && self.link_mode.as_ref().is_some_and(LinkMode::is_symlink)
+        {
+            return Err(InstallError::SymlinkWithoutCache);
         }
 
         install(
             wheels,
+            requested,
             &self.venv.interpreter().layout(),
             self.name.as_deref(),
             self.link_mode,
             self.reporter.as_ref(),
             self.venv.relocatable(),
-            self.metadata,
-            self.preview,
+            self.state,
         )
     }
 }
@@ -170,17 +210,16 @@ impl<'a> Installer<'a> {
 #[instrument(skip_all, fields(num_wheels = %wheels.len()))]
 fn install(
     wheels: Vec<CachedDist>,
+    requested: &RequestedPackages,
     layout: &Layout,
     installer_name: Option<&str>,
-    link_mode: LinkMode,
+    link_mode: Option<LinkMode>,
     reporter: Option<&Arc<dyn Reporter>>,
     relocatable: bool,
-    installer_metadata: bool,
-    preview: Preview,
+    state: InstallState,
 ) -> Result<Vec<CachedDist>, InstallError> {
     // Initialize the threadpool with the user settings.
     initialize_rayon_once();
-    let state = uv_install_wheel::InstallState::new(preview);
     wheels.par_iter().try_for_each(|wheel| {
         uv_install_wheel::install_wheel(
             layout,
@@ -198,7 +237,7 @@ fn install(
             },
             wheel.build_info(),
             installer_name,
-            installer_metadata,
+            requested.metadata_for(wheel.name()),
             link_mode,
             &state,
         )

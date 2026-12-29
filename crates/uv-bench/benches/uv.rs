@@ -32,12 +32,11 @@ use uv_distribution_filename::{SourceDistExtension, WheelFilename};
 use uv_distribution_types::Requirement;
 use uv_extract::dirhash::UnhashedFile;
 use uv_extract::hash::{HashReader, Hasher};
-use uv_install_wheel::{InstallState, Layout, LinkMode};
+use uv_install_wheel::{InstallState, InstallerMetadata, Layout};
 use uv_preview::Preview;
 use uv_pypi_types::{HashAlgorithm, Scheme};
 use uv_python_interpreter::PythonEnvironment;
 use uv_resolver::Manifest;
-use uv_static::TarBackend;
 
 const MANY_FILES_WHEEL_FILENAME: &str = "manyfiles-0.0.0-py3-none-any.whl";
 const MANY_FILES_WHEEL_FILE_COUNT: usize = 10_000;
@@ -255,7 +254,6 @@ fn unpack_sdist_many_files(c: &mut Criterion<WallTime>) {
                         &mut archive,
                         SourceDistExtension::TarGz,
                         extracted_sdist,
-                        TarBackend::default(),
                     ))
                     .expect("Failed to unpack sdist");
                 drop(archive);
@@ -266,10 +264,6 @@ fn unpack_sdist_many_files(c: &mut Criterion<WallTime>) {
             BatchSize::PerIteration,
         );
     });
-
-    uv_preview::set(Preview::default())
-        .expect("Failed to restore default preview features after tar benchmark");
-    uv_preview::finalize().expect("Failed to finalize preview features");
 }
 
 fn unzip_wheel_many_files(c: &mut Criterion<WallTime>) {
@@ -355,8 +349,8 @@ fn install_wheel_many_files(c: &mut Criterion<WallTime>) {
                     None::<&()>,
                     None::<&()>,
                     Some("uv"),
-                    true,
-                    LinkMode::default(),
+                    InstallerMetadata::Direct,
+                    None,
                     &state,
                 )
                 .expect("Failed to install wheel");
@@ -457,6 +451,7 @@ fn resolve_warm_airflow(c: &mut Criterion<WallTime>) {
 fn criterion_with_preview() -> Criterion<WallTime> {
     uv_preview::set(Preview::default())
         .expect("Global preview features should not have been initialized already");
+    uv_preview::finalize().expect("Failed to finalize preview features");
 
     Criterion::default()
 }
@@ -546,7 +541,6 @@ mod resolver {
         ConfigSettings, DependencyMetadata, ExtraBuildRequires, ExtraBuildVariables,
         IndexLocations, PackageConfigSettings, RequiresPython,
     };
-    use uv_install_wheel::LinkMode;
     use uv_pep440::Version;
     use uv_pep508::{MarkerEnvironment, MarkerEnvironmentBuilder};
     use uv_platform_tags::{Arch, Os, Platform, Tags, TagsOptions};
@@ -613,7 +607,7 @@ mod resolver {
         let config_settings_package = PackageConfigSettings::default();
         let exclude_newer = ExcludeNewer::global(
             jiff::civil::date(2024, 9, 1)
-                .to_zoned(jiff::tz::TimeZone::UTC)
+                .to_zoned_datetime(jiff::tz::TimeZone::UTC)
                 .unwrap()
                 .timestamp()
                 .into(),
@@ -647,6 +641,7 @@ mod resolver {
             &cache,
             &build_constraints,
             interpreter,
+            None,
             &index_locations,
             &flat_index,
             &dependency_metadata,
@@ -657,7 +652,7 @@ mod resolver {
             build_isolation,
             &extra_build_requires,
             &extra_build_variables,
-            LinkMode::default(),
+            None,
             &build_options,
             &hashes,
             exclude_newer,

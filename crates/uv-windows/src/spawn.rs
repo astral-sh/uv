@@ -15,6 +15,7 @@ use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, GetExitCodeProcess, INFINITE, WaitForSingleObject,
 };
+use windows::Win32::UI::WindowsAndMessaging::IsGUIThread;
 
 use crate::job::JobError;
 use crate::{Job, install_ctrl_handler};
@@ -44,6 +45,13 @@ impl<'a> SupervisedChild<'a> {
     fn raw_handle(&self) -> HANDLE {
         HANDLE(self.handle.as_raw_handle())
     }
+}
+
+/// Makes a best-effort attempt to convert the calling thread to a GUI thread if needed.
+#[expect(unsafe_code)]
+pub fn ensure_gui_thread() {
+    // SAFETY: `IsGUIThread` operates on the calling thread and takes no pointers.
+    let _ = unsafe { IsGUIThread(true) };
 }
 
 /// Spawns a child process using Job Objects to ensure proper cleanup.

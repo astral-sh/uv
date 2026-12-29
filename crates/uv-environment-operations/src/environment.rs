@@ -5,7 +5,7 @@ use crate::{
     sync_environment,
 };
 use uv_command_support::Printer;
-use uv_configuration::{Concurrency, Constraints, HashCheckingMode, Modifications, TargetTriple};
+use uv_configuration::{Concurrency, Constraints, HashCheckingMode, TargetTriple};
 use uv_dispatch::PlatformState;
 use uv_install_operations::loggers::InstallLogger;
 use uv_resolve_operations::loggers::ResolveLogger;
@@ -40,6 +40,7 @@ struct CachedEnvironmentDist {
     dist: ResolvedDist,
     hashes: uv_pypi_types::HashDigests,
     cache_info: Option<CacheInfo>,
+    requested: bool,
 }
 
 fn cached_environment_resolution_hash(
@@ -189,27 +190,21 @@ impl CachedEnvironment {
         printer: Printer,
         preview: Preview,
     ) -> Result<Self, EnvironmentError> {
-        // Hash the resolution by hashing the generated lockfile.
+        // The same distributions can be installed with different `REQUESTED` markers.
         let resolution_hash = {
-            let mut distributions = resolution
-                .graph()
-                .node_weights()
-                .filter_map(|node| match node {
-                    Node::Dist {
-                        dist,
-                        hashes,
-                        install: true,
-                    } => Some((dist, hashes)),
-                    Node::Dist { install: false, .. } | Node::Root => None,
-                })
-                .map(|(dist, hashes)| {
-                    Ok(CachedEnvironmentDist {
-                        dist: dist.clone(),
-                        hashes: hashes.clone(),
-                        cache_info: Self::cache_info(dist).map_err(EnvironmentError::from)?,
-                    })
-                })
-                .collect::<Result<Vec<_>, EnvironmentError>>()?;
+            let graph = resolution.graph();
+            let mut distributions = Vec::with_capacity(graph.node_count());
+            for index in graph.node_indices() {
+                let Node::Dist { dist, hashes } = &graph[index] else {
+                    continue;
+                };
+                distributions.push(CachedEnvironmentDist {
+                    dist: dist.clone(),
+                    hashes: hashes.clone(),
+                    cache_info: Self::cache_info(dist)?,
+                    requested: installer_metadata && resolution.is_direct(index),
+                });
+            }
             distributions.sort_unstable_by(|left, right| {
                 left.dist
                     .distribution_id()
@@ -236,12 +231,26 @@ impl CachedEnvironment {
             cache_digest(&canonicalize_executable(interpreter.sys_executable())?);
 
         // Search in the content-addressed cache.
-        let cache_entry = cache.entry(CacheBucket::Environments, interpreter_hash, resolution_hash);
+        let cache_entry = cache.entry(
+            CacheBucket::Environments,
+            interpreter_hash,
+            &resolution_hash,
+        );
+        let cached_environment = || {
+            let root = cache.resolve_link(cache_entry.path()).ok()?;
+            PythonEnvironment::from_root(root, cache).ok()
+        };
+        if let Some(environment) = cached_environment() {
+            return Ok(Self(environment));
+        }
 
-        if let Ok(root) = cache.resolve_link(cache_entry.path()) {
-            if let Ok(environment) = PythonEnvironment::from_root(root, cache) {
-                return Ok(Self(environment));
-            }
+        // Another process may have built the environment while we waited for the lock.
+        let _lock = cache_entry
+            .with_file(format!("{resolution_hash}.lock"))
+            .lock()
+            .await?;
+        if let Some(environment) = cached_environment() {
+            return Ok(Self(environment));
         }
 
         // Create the environment in the cache, then relocate it to its content-addressed location.
@@ -258,10 +267,11 @@ impl CachedEnvironment {
         )?;
 
         sync_environment(
-            venv,
+            &venv,
+            None,
             resolution,
             hash_strategy,
-            Modifications::Exact,
+            None,
             build_constraints,
             settings.into(),
             client_builder,

@@ -23,7 +23,6 @@ project are called _indirect_ or _transitive dependencies_.
 
 To help demonstrate the resolution process, consider the following dependencies:
 
-<!-- prettier-ignore -->
 - The project depends on `foo` and `bar`.
 - `foo` has one version, 1.0.0:
     - `foo 1.0.0` depends on `lib>=1.0.0`.
@@ -39,7 +38,6 @@ resolution must also include the transitive dependencies, so a version of `lib` 
 
 In some resolutions, there may be more than one valid solution. Consider the following dependencies:
 
-<!-- prettier-ignore -->
 - The project depends on `foo` and `bar`.
 - `foo` has two versions, 1.0.0 and 2.0.0:
     - `foo 1.0.0` has no dependencies.
@@ -67,8 +65,8 @@ Python version, Python implementation, and more.
 
 !!! note
 
-    See the [environment
-    markers](https://packaging.python.org/en/latest/specifications/dependency-specifiers/#environment-markers)
+    See the
+    [environment markers](https://packaging.python.org/en/latest/specifications/dependency-specifiers/#environment-markers)
     section in the Python Packaging documentation for more details about markers.
 
 Markers are important for resolution because their values change the required dependencies.
@@ -96,12 +94,13 @@ not a lower bound.
 
 !!! note
 
-    Python's environment markers expose far more information about the current machine
-    than can be expressed by a simple `--python-platform` argument. For example, the `platform_version` marker
+    Python's environment markers expose far more information about the current machine than can be
+    expressed by a simple `--python-platform` argument. For example, the `platform_version` marker
     on macOS includes the time at which the kernel was built, which can (in theory) be encoded in
     package requirements. uv's resolver makes a best-effort attempt to generate a resolution that is
-    compatible with any machine running on the target `--python-platform`, which should be sufficient for
-    most use cases, but may lose fidelity for complex package and platform combinations.
+    compatible with any machine running on the target `--python-platform`, which should be
+    sufficient for most use cases, but may lose fidelity for complex package and platform
+    combinations.
 
 ## Universal resolution
 
@@ -311,7 +310,7 @@ is requested or an upgrade is explicitly requested with `--upgrade`.
 ## Resolution strategy
 
 By default, uv tries to use the latest version of each package. For example,
-`uv pip install flask>=2.0.0` will install the latest version of Flask, e.g., 3.0.0. If
+`uv pip install "flask>=2.0.0"` will install the latest version of Flask, e.g., 3.0.0. If
 `flask>=2.0.0` is a dependency of the project, only `flask` 3.0.0 will be used. This is important,
 for example, because running tests will not check that the project is actually compatible with its
 stated lower bound of `flask` 2.0.0.
@@ -597,6 +596,10 @@ package's metadata is incorrect or incomplete, or when a package is not availabl
 index. While dependency overrides allow overriding the allowed versions of a package globally,
 metadata overrides allow overriding the declared metadata of a _specific package_.
 
+For a variant wheel at a direct URL, the wheel's `METADATA` must still be parseable even when
+`tool.uv.dependency-metadata` supplies its dependencies. For example, an override can replace an
+incorrect version constraint, but the original `Requires-Dist` entry must use valid syntax.
+
 !!! note
 
     The `version` field in `tool.uv.dependency-metadata` is optional for registry-based
@@ -837,11 +840,18 @@ This option is also supported in the `pyproject.toml`, e.g.:
 exclude-newer = "2006-12-02T02:07:43Z"
 ```
 
+In configuration files, uv warns when a date or datetime in `exclude-newer` or
+`exclude-newer-package` has no UTC offset. The cutoff depends on the system time zone, so uv
+suggests an equivalent UTC timestamp you can use to keep the cutoff consistent across machines.
+Enabling the [`local-date-exclude-newer` preview feature](./preview.md#local-date-exclude-newer)
+turns this warning into an error.
+
+On the command line and in `UV_EXCLUDE_NEWER`, uv accepts local dates without warning and uses
+the system time zone, even with the preview feature enabled.
+
 To disable a global cutoff from a lower-priority configuration source, pass `--exclude-newer false`,
 set `UV_EXCLUDE_NEWER=false`, or set `exclude-newer = false` in a higher-priority configuration
 file.
-
-When specified in persistent configuration, local date times are not allowed.
 
 Values may also be specified for specific packages, e.g.,
 `--exclude-newer-package setuptools=2006-12-02`, or:
@@ -959,8 +969,9 @@ versions within a given minor uv release are guaranteed to have full lockfile co
 other words, lockfiles may only be rejected across minor releases.
 
 The `revision` field of the lockfile is used to track backwards compatible changes to the lockfile.
-For example, adding a new field to distributions. Changes to the revision will not cause older
-versions of uv to error.
+For example, adding a new field to distributions. Older versions of uv can read and install
+lockfiles with a newer revision. However, older uv version of uv will reject changing a lockfile
+with a revision they don't recognize, as they may lose fields from the newer version.
 
 ## Learn more
 
