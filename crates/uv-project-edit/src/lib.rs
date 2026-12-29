@@ -1411,9 +1411,18 @@ fn add_dependency(
                     //     "flask",
                     // ]
                     // ```
+                    //
+                    // Only the first line of the prefix can hold that comment. Any own-line comments
+                    // below it describe the existing entry, so they stay with it.
                     let targeted_decor = deps.get_mut(val).unwrap().decor_mut();
-                    decor.set_prefix(targeted_decor.prefix().unwrap().clone());
-                    targeted_decor.set_prefix(""); // Re-formatted later by `reformat_array_multiline`
+                    let prefix = targeted_decor
+                        .prefix()
+                        .and_then(RawString::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let (first_line, rest) = prefix.split_once('\n').unwrap_or((&prefix, ""));
+                    decor.set_prefix(first_line);
+                    targeted_decor.set_prefix(format!("\n{rest}")); // Re-formatted later by `reformat_array_multiline`
                 }
             }
 
