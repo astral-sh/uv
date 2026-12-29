@@ -261,6 +261,9 @@ Excludes are not anchored, which means that `__pycache__` excludes all directori
 `__pycache__` regardless of its parent directory. All children of an exclusion are excluded as well.
 To anchor a directory, use a `/` prefix, e.g., `/dist` will exclude only `<root>/dist`.
 
+A pattern written in Unicode Normalization Form C or D also excludes a file name stored in the other
+form.
+
 All fields accepting patterns use the reduced portable glob syntax from
 [PEP 639](https://peps.python.org/pep-0639/#add-license-FILES-key), with the addition that
 characters can be escaped with a backslash.

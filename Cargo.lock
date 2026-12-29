@@ -5927,6 +5927,7 @@ dependencies = [
  "futures-lite",
  "globset",
  "hex",
+ "icu_normalizer",
  "indexmap",
  "indoc",
  "insta",

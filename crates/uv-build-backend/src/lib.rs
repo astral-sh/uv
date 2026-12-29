@@ -1137,6 +1137,64 @@ mod tests {
         assert_eq!(build1, build2);
     }
 
+    /// Check that excludes apply to file names stored in another Unicode normalization form.
+    ///
+    /// The composed (NFC) rule has a decomposed (NFD) file, and the decomposed rule a composed one.
+    /// A third file has no rule and is kept.
+    #[test]
+    fn exclude_unicode_normalization() {
+        let _preview = uv_preview::test::with_features(&[]);
+        let src = TempDir::new().unwrap();
+        fs_err::write(
+            src.path().join("pyproject.toml"),
+            indoc! {r#"
+            [project]
+            name = "unicode-exclude"
+            version = "1.0.0"
+
+            [build-system]
+            requires = ["uv_build>=0.5.15,<0.6.0"]
+            build-backend = "uv_build"
+
+            [tool.uv.build-backend]
+            source-exclude = ["composed_\u00e9.txt", "decomposed_\u1112\u1161\u11ab.txt"]
+            "#
+            },
+        )
+        .unwrap();
+
+        let module = src.path().join("src").join("unicode_exclude");
+        fs_err::create_dir_all(&module).unwrap();
+        File::create(module.join("__init__.py")).unwrap();
+        File::create(module.join("composed_e\u{301}.txt")).unwrap();
+        File::create(module.join("decomposed_\u{d55c}.txt")).unwrap();
+        File::create(module.join("kept_\u{e9}.txt")).unwrap();
+
+        let dist = TempDir::new().unwrap();
+        let build = build(src.path(), dist.path()).unwrap();
+
+        assert_snapshot!(build.source_dist_contents.join("\n"), @"
+        unicode_exclude-1.0.0/
+        unicode_exclude-1.0.0/PKG-INFO
+        unicode_exclude-1.0.0/pyproject.toml
+        unicode_exclude-1.0.0/pyproject.toml.orig
+        unicode_exclude-1.0.0/src
+        unicode_exclude-1.0.0/src/unicode_exclude
+        unicode_exclude-1.0.0/src/unicode_exclude/__init__.py
+        unicode_exclude-1.0.0/src/unicode_exclude/kept_é.txt
+        ");
+
+        assert_snapshot!(build.wheel_contents.join("\n"), @"
+        unicode_exclude-1.0.0.dist-info/
+        unicode_exclude-1.0.0.dist-info/METADATA
+        unicode_exclude-1.0.0.dist-info/RECORD
+        unicode_exclude-1.0.0.dist-info/WHEEL
+        unicode_exclude/
+        unicode_exclude/__init__.py
+        unicode_exclude/kept_é.txt
+        ");
+    }
+
     /// Check that upper case letters in module names work.
     #[test]
     fn test_camel_case() {
