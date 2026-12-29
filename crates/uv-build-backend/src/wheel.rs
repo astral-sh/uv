@@ -5,6 +5,7 @@ use fs_err::File;
 use futures::io::{AllowStdIo, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use futures_lite::future::block_on;
 use globset::{GlobSet, GlobSetBuilder};
+use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
 use itertools::Itertools;
 use rustc_hash::FxHashSet;
 use sha2::{Digest, Sha256};
@@ -151,7 +152,7 @@ fn write_wheel(
         for entry in WalkDir::new(src_root.join(module_relative))
             .sort_by(compare_build_entries)
             .into_iter()
-            .filter_entry(|entry| !exclude_matcher.is_match(entry.path()))
+            .filter_entry(|entry| !matches_exclude(&exclude_matcher, entry.path()))
         {
             let entry = entry.map_err(|err| Error::WalkDir {
                 root: source_tree.to_path_buf(),
@@ -176,7 +177,7 @@ fn write_wheel(
                 .path()
                 .strip_prefix(&src_root)
                 .expect("walkdir starts with root");
-            if exclude_matcher.is_match(match_path) {
+            if matches_exclude(&exclude_matcher, match_path) {
                 trace!("Excluding from module: {}", match_path.user_display());
                 continue;
             }
@@ -540,6 +541,25 @@ pub(crate) fn build_exclude_matcher<'a>(
     Ok(exclude_matcher)
 }
 
+/// Whether a path matches any of the excludes from [`build_exclude_matcher`].
+///
+/// A file name can be stored composed (NFC) or decomposed (NFD), and APFS opens the same file for
+/// both. We try the path as stored, then in each form. Patterns are left as written, since
+/// normalizing them would change escaped characters.
+pub(crate) fn matches_exclude(exclude_matcher: &GlobSet, path: &Path) -> bool {
+    if exclude_matcher.is_match(path) {
+        return true;
+    }
+    // ASCII is the same in every form.
+    let Some(path) = path.to_str().filter(|path| !path.is_ascii()) else {
+        return false;
+    };
+    let composed = ComposingNormalizerBorrowed::new_nfc().normalize(path);
+    let decomposed = DecomposingNormalizerBorrowed::new_nfd().normalize(path);
+    exclude_matcher.is_match(Path::new(&*composed))
+        || exclude_matcher.is_match(Path::new(&*decomposed))
+}
+
 /// Add the files and directories matching from the source tree matching any of the globs in the
 /// wheel subdirectory.
 fn wheel_subdir_from_globs(
@@ -579,7 +599,7 @@ fn wheel_subdir_from_globs(
     let is_excluded = |path: &Path| {
         exclude_matcher.is_some_and(|(exclude_matcher, source_tree)| {
             if let Ok(relative) = path.strip_prefix(source_tree) {
-                exclude_matcher.is_match(relative)
+                matches_exclude(exclude_matcher, relative)
             } else {
                 true
             }
