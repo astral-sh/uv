@@ -1157,7 +1157,7 @@ mod tests {
             build-backend = "uv_build"
 
             [tool.uv.build-backend]
-            source-exclude = ["composed_caf\u00e9.txt", "decomposed_\u1112\u1161\u11ab.txt"]
+            source-exclude = ["composed_\u00e9.txt", "decomposed_\u1112\u1161\u11ab.txt"]
             "#
             },
         )
@@ -1166,9 +1166,9 @@ mod tests {
         let module = src.path().join("src").join("unicode_exclude");
         fs_err::create_dir_all(&module).unwrap();
         File::create(module.join("__init__.py")).unwrap();
-        File::create(module.join("composed_cafe\u{301}.txt")).unwrap();
+        File::create(module.join("composed_e\u{301}.txt")).unwrap();
         File::create(module.join("decomposed_\u{d55c}.txt")).unwrap();
-        File::create(module.join("kept_caf\u{e9}.txt")).unwrap();
+        File::create(module.join("kept_\u{e9}.txt")).unwrap();
 
         let dist = TempDir::new().unwrap();
         let build = build(src.path(), dist.path()).unwrap();
@@ -1181,7 +1181,7 @@ mod tests {
         unicode_exclude-1.0.0/src
         unicode_exclude-1.0.0/src/unicode_exclude
         unicode_exclude-1.0.0/src/unicode_exclude/__init__.py
-        unicode_exclude-1.0.0/src/unicode_exclude/kept_café.txt
+        unicode_exclude-1.0.0/src/unicode_exclude/kept_é.txt
         ");
 
         assert_snapshot!(build.wheel_contents.join("\n"), @"
@@ -1191,7 +1191,7 @@ mod tests {
         unicode_exclude-1.0.0.dist-info/WHEEL
         unicode_exclude/
         unicode_exclude/__init__.py
-        unicode_exclude/kept_café.txt
+        unicode_exclude/kept_é.txt
         ");
     }
 
