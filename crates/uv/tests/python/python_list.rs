@@ -874,6 +874,123 @@ async fn python_list_all_variants() {
     ");
 }
 
+/// A version request must not restrict variants when all variants are requested.
+#[tokio::test]
+async fn python_list_all_variants_version() {
+    let context = uv_test::test_context_with_versions!(&[]).with_collapsed_whitespace();
+    let server = MockServer::start().await;
+
+    let remote_json = r#"
+    {
+        "cpython-3.15.0-linux-x86_64-gnu": {
+            "name": "cpython",
+            "arch": {
+                "family": "x86_64",
+                "variant": null
+            },
+            "os": "linux",
+            "libc": "gnu",
+            "major": 3,
+            "minor": 15,
+            "patch": 0,
+            "prerelease": "",
+            "url": "https://custom.com/cpython-3.15.0-linux-x86_64-gnu.tar.gz",
+            "sha256": null,
+            "variant": null,
+            "build": "20261201"
+        },
+        "cpython-3.15.0+freethreaded-linux-x86_64-gnu": {
+            "name": "cpython",
+            "arch": {
+                "family": "x86_64",
+                "variant": null
+            },
+            "os": "linux",
+            "libc": "gnu",
+            "major": 3,
+            "minor": 15,
+            "patch": 0,
+            "prerelease": "",
+            "url": "https://custom.com/cpython-3.15.0+freethreaded-linux-x86_64-gnu.tar.gz",
+            "sha256": null,
+            "variant": "freethreaded",
+            "build": "20261201"
+        },
+        "cpython-3.15.0+debug-linux-x86_64-gnu": {
+            "name": "cpython",
+            "arch": {
+                "family": "x86_64",
+                "variant": null
+            },
+            "os": "linux",
+            "libc": "gnu",
+            "major": 3,
+            "minor": 15,
+            "patch": 0,
+            "prerelease": "",
+            "url": "https://custom.com/cpython-3.15.0+debug-linux-x86_64-gnu.tar.gz",
+            "sha256": null,
+            "variant": "debug",
+            "build": "20261201"
+        },
+        "cpython-3.15.0+freethreaded+debug-linux-x86_64-gnu": {
+            "name": "cpython",
+            "arch": {
+                "family": "x86_64",
+                "variant": null
+            },
+            "os": "linux",
+            "libc": "gnu",
+            "major": 3,
+            "minor": 15,
+            "patch": 0,
+            "prerelease": "",
+            "url": "https://custom.com/cpython-3.15.0+freethreaded+debug-linux-x86_64-gnu.tar.gz",
+            "sha256": null,
+            "variant": "freethreaded+debug",
+            "build": "20261201"
+        },
+        "cpython-3.14.0-linux-x86_64-gnu": {
+            "name": "cpython",
+            "arch": {
+                "family": "x86_64",
+                "variant": null
+            },
+            "os": "linux",
+            "libc": "gnu",
+            "major": 3,
+            "minor": 14,
+            "patch": 0,
+            "prerelease": "",
+            "url": "https://custom.com/cpython-3.14.0-linux-x86_64-gnu.tar.gz",
+            "sha256": null,
+            "variant": null,
+            "build": "20261201"
+        }
+    }
+    "#;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(remote_json, "application/json"))
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(context.filters(), context
+        .python_list()
+        .arg("--all-variants")
+        .arg("3.15")
+        .arg("--only-downloads")
+        .arg("--all-platforms")
+        .arg("--python-downloads-json-url").arg(server.uri()), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    cpython-3.15.0-linux-x86_64-gnu <download available>
+    cpython-3.15.0+debug-linux-x86_64-gnu <download available>
+    cpython-3.15.0+freethreaded-linux-x86_64-gnu <download available>
+    cpython-3.15.0+freethreaded+debug-linux-x86_64-gnu <download available>
+    ");
+}
+
 #[test]
 fn python_list_with_mirrors() -> Result<()> {
     let context = uv_test::test_context_with_versions!(&[])

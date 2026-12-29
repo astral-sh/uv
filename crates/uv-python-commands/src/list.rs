@@ -116,7 +116,11 @@ pub async fn list(
             }
         }
         // Include pre-release versions
-        .map(|request| request.with_prereleases(true))
+        .map(|request| {
+            request
+                .with_prereleases(true)
+                .with_all_variants(all_variants)
+        })
     } else {
         None
     };
