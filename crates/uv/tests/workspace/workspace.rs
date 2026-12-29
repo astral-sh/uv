@@ -381,7 +381,8 @@ fn test_uv_run_with_package_virtual_workspace() -> Result<()> {
     Success
 
     ----- stderr -----
-    warning: `VIRTUAL_ENV=[VENV]/` does not match the project environment path `.venv` and will be ignored; use `--active` to target the active environment instead
+    warning: `VIRTUAL_ENV=[VENV]/` does not match the project environment path `.venv` and will be ignored
+      hint: Use `--active` to target the active environment instead
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     Creating virtual environment at: .venv
     Resolved 7 packages in [TIME]
@@ -406,7 +407,8 @@ fn test_uv_run_with_package_virtual_workspace() -> Result<()> {
     Success
 
     ----- stderr -----
-    warning: `VIRTUAL_ENV=[VENV]/` does not match the project environment path `.venv` and will be ignored; use `--active` to target the active environment instead
+    warning: `VIRTUAL_ENV=[VENV]/` does not match the project environment path `.venv` and will be ignored
+      hint: Use `--active` to target the active environment instead
     Resolved 7 packages in [TIME]
     Prepared 2 packages in [TIME]
     Installed 2 packages in [TIME]
@@ -440,7 +442,8 @@ fn test_uv_run_virtual_workspace_root() -> Result<()> {
     Success
 
     ----- stderr -----
-    warning: `VIRTUAL_ENV=[VENV]/` does not match the project environment path `.venv` and will be ignored; use `--active` to target the active environment instead
+    warning: `VIRTUAL_ENV=[VENV]/` does not match the project environment path `.venv` and will be ignored
+      hint: Use `--active` to target the active environment instead
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     Creating virtual environment at: .venv
     Resolved 7 packages in [TIME]
@@ -479,7 +482,8 @@ fn test_uv_run_with_package_root_workspace() -> Result<()> {
     Success
 
     ----- stderr -----
-    warning: `VIRTUAL_ENV=[VENV]/` does not match the project environment path `.venv` and will be ignored; use `--active` to target the active environment instead
+    warning: `VIRTUAL_ENV=[VENV]/` does not match the project environment path `.venv` and will be ignored
+      hint: Use `--active` to target the active environment instead
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     Creating virtual environment at: .venv
     Resolved 5 packages in [TIME]
@@ -503,7 +507,8 @@ fn test_uv_run_with_package_root_workspace() -> Result<()> {
     Success
 
     ----- stderr -----
-    warning: `VIRTUAL_ENV=[VENV]/` does not match the project environment path `.venv` and will be ignored; use `--active` to target the active environment instead
+    warning: `VIRTUAL_ENV=[VENV]/` does not match the project environment path `.venv` and will be ignored
+      hint: Use `--active` to target the active environment instead
     Resolved 5 packages in [TIME]
     Prepared 1 package in [TIME]
     Installed 1 package in [TIME]
@@ -535,7 +540,8 @@ fn test_uv_run_isolate() -> Result<()> {
     Success
 
     ----- stderr -----
-    warning: `VIRTUAL_ENV=[VENV]/` does not match the project environment path `.venv` and will be ignored; use `--active` to target the active environment instead
+    warning: `VIRTUAL_ENV=[VENV]/` does not match the project environment path `.venv` and will be ignored
+      hint: Use `--active` to target the active environment instead
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     Creating virtual environment at: .venv
     Resolved 5 packages in [TIME]
@@ -563,7 +569,8 @@ fn test_uv_run_isolate() -> Result<()> {
     Success
 
     ----- stderr -----
-    warning: `VIRTUAL_ENV=[VENV]/` does not match the project environment path `.venv` and will be ignored; use `--active` to target the active environment instead
+    warning: `VIRTUAL_ENV=[VENV]/` does not match the project environment path `.venv` and will be ignored
+      hint: Use `--active` to target the active environment instead
     Resolved 5 packages in [TIME]
     Checked 4 packages in [TIME]
     "
@@ -614,7 +621,7 @@ fn workspace_lock_idempotence(workspace: &str, subdirectories: &[&str]) -> Resul
             .assert()
             .success();
 
-        let lock = fs_err::read_to_string(work_dir.join("uv.lock"))?;
+        let lock = context.read(PathBuf::from(workspace).join("uv.lock"));
         // Check the lockfile is the same for all resolutions.
         if let Some(shared_lock) = &shared_lock {
             assert_eq!(shared_lock, &lock);
@@ -748,8 +755,7 @@ fn workspace_to_workspace_paths_dependencies() -> Result<()> {
     "
     );
 
-    let lock: SourceLock =
-        toml::from_str(&fs_err::read_to_string(main_workspace.join("uv.lock"))?)?;
+    let lock: SourceLock = toml::from_str(&context.read("main-workspace/uv.lock"))?;
 
     assert_json_snapshot!(lock.sources(), @r#"
     {
@@ -861,7 +867,7 @@ fn workspace_gitignored_member() -> Result<()> {
     "
     );
 
-    let lock: SourceLock = toml::from_str(&fs_err::read_to_string(workspace.join("uv.lock"))?)?;
+    let lock: SourceLock = toml::from_str(&context.read("workspace/uv.lock"))?;
 
     assert_json_snapshot!(lock.sources(), @r#"
     {
@@ -934,7 +940,7 @@ fn workspace_gitignored_member_in_subdirectory() -> Result<()> {
     "
     );
 
-    let lock: SourceLock = toml::from_str(&fs_err::read_to_string(workspace.join("uv.lock"))?)?;
+    let lock: SourceLock = toml::from_str(&context.read("workspace/uv.lock"))?;
 
     assert_json_snapshot!(lock.sources(), @r#"
     {
@@ -1000,7 +1006,7 @@ fn workspace_ignored_member() -> Result<()> {
     "
     );
 
-    let lock: SourceLock = toml::from_str(&fs_err::read_to_string(workspace.join("uv.lock"))?)?;
+    let lock: SourceLock = toml::from_str(&context.read("workspace/uv.lock"))?;
 
     assert_json_snapshot!(lock.sources(), @r#"
     {
@@ -1102,7 +1108,7 @@ fn workspace_hidden_files() -> Result<()> {
     "
     );
 
-    let lock: SourceLock = toml::from_str(&fs_err::read_to_string(workspace.join("uv.lock"))?)?;
+    let lock: SourceLock = toml::from_str(&context.read("workspace/uv.lock"))?;
 
     assert_json_snapshot!(lock.sources(), @r#"
     {
@@ -1163,7 +1169,7 @@ fn workspace_hidden_member() -> Result<()> {
     "
     );
 
-    let lock: SourceLock = toml::from_str(&fs_err::read_to_string(workspace.join("uv.lock"))?)?;
+    let lock: SourceLock = toml::from_str(&context.read("workspace/uv.lock"))?;
 
     assert_json_snapshot!(lock.sources(), @r#"
     {
@@ -1225,9 +1231,7 @@ fn workspace_non_included_member() -> Result<()> {
     "
     );
 
-    let lock: SourceLock = toml::from_str(&fs_err::read_to_string(
-        workspace.join("c").join("uv.lock"),
-    )?)?;
+    let lock: SourceLock = toml::from_str(&context.read("workspace/c/uv.lock"))?;
 
     assert_json_snapshot!(lock.sources(), @r#"
     {
@@ -1373,7 +1377,7 @@ fn workspace_inherit_sources() -> Result<()> {
     "
     );
 
-    let lock = fs_err::read_to_string(workspace.join("uv.lock")).unwrap();
+    let lock = context.read("workspace/uv.lock");
 
     // The lockfile should use a path relative to the workspace root.
     insta::with_settings!({
@@ -1382,7 +1386,7 @@ fn workspace_inherit_sources() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -1777,8 +1781,8 @@ fn workspace_unsatisfiable_member_dependencies_conflicting_dev() -> Result<()> {
         requires = ["uv_build>=0.7,<10000"]
         build-backend = "uv_build"
 
-        [tool.uv]
-        dev-dependencies = ["anyio==4.2.0"]
+        [dependency-groups]
+        dev = ["anyio==4.2.0"]
     "#})?;
     bar.child("src/__init__.py").touch()?;
 
@@ -1786,7 +1790,6 @@ fn workspace_unsatisfiable_member_dependencies_conflicting_dev() -> Result<()> {
     uv_snapshot!(context.filters(), context.lock().current_dir(&workspace), @"
     exit_code: 1 (failure)
     ----- stderr -----
-    warning: The `tool.uv.dev-dependencies` field (used in `packages/bar/pyproject.toml`) is deprecated and will be removed in a future release; use `dependency-groups.dev` instead
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     error: No solution found when resolving dependencies
       cause: Because bar:dev depends on anyio==4.2.0 and foo depends on anyio==4.1.0, we can conclude that foo and bar:dev are incompatible.
@@ -1902,8 +1905,7 @@ fn test_path_hopping() -> Result<()> {
     "
     );
 
-    let lock: SourceLock =
-        toml::from_str(&fs_err::read_to_string(main_project_dir.join("uv.lock"))?)?;
+    let lock: SourceLock = toml::from_str(&context.read("project/uv.lock"))?;
     assert_json_snapshot!(lock.sources(), @r#"
     {
       "bar": {
@@ -1945,8 +1947,7 @@ fn transitive_dep_in_git_workspace_no_root() -> Result<()> {
 
     context.lock().assert().success();
 
-    let lock1: SourceLock =
-        toml::from_str(&fs_err::read_to_string(context.temp_dir.child("uv.lock"))?)?;
+    let lock1: SourceLock = toml::from_str(&context.read("uv.lock"))?;
 
     assert_json_snapshot!(lock1.sources(), @r#"
     {
@@ -1988,8 +1989,7 @@ fn transitive_dep_in_git_workspace_no_root() -> Result<()> {
 
     context.lock().assert().success();
 
-    let lock2: SourceLock =
-        toml::from_str(&fs_err::read_to_string(context.temp_dir.child("uv.lock"))?)?;
+    let lock2: SourceLock = toml::from_str(&context.read("uv.lock"))?;
 
     assert_eq!(lock1, lock2, "sources changed");
 
@@ -2022,8 +2022,7 @@ fn transitive_dep_in_git_workspace_with_root() -> Result<()> {
 
     context.lock().assert().success();
 
-    let lock1: SourceLock =
-        toml::from_str(&fs_err::read_to_string(context.temp_dir.child("uv.lock"))?)?;
+    let lock1: SourceLock = toml::from_str(&context.read("uv.lock"))?;
     assert_json_snapshot!(lock1.sources(), @r#"
     {
       "git-with-root": {
@@ -2057,8 +2056,7 @@ fn transitive_dep_in_git_workspace_with_root() -> Result<()> {
     )?;
 
     context.lock().assert().success();
-    let lock2: SourceLock =
-        toml::from_str(&fs_err::read_to_string(context.temp_dir.child("uv.lock"))?)?;
+    let lock2: SourceLock = toml::from_str(&context.read("uv.lock"))?;
 
     assert_eq!(lock1, lock2, "sources changed");
 
@@ -2137,7 +2135,7 @@ fn transitive_dep_in_git_workspace_with_cache_inside_workspace() -> Result<()> {
     }, {
         assert_snapshot!(context.read("uv.lock"), @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -2215,7 +2213,7 @@ fn workspace_members_with_leading_dot_slash() -> Result<()> {
     "
     );
 
-    let lock: SourceLock = toml::from_str(&fs_err::read_to_string(workspace.join("uv.lock"))?)?;
+    let lock: SourceLock = toml::from_str(&context.read("workspace/uv.lock"))?;
 
     assert_json_snapshot!(lock.sources(), @r#"
     {
@@ -2275,7 +2273,7 @@ fn workspace_members_with_parent_directory() -> Result<()> {
     "
     );
 
-    let lock: SourceLock = toml::from_str(&fs_err::read_to_string(workspace.join("uv.lock"))?)?;
+    let lock: SourceLock = toml::from_str(&context.read("workspace/uv.lock"))?;
 
     assert_json_snapshot!(lock.sources(), @r#"
     {
@@ -2318,7 +2316,7 @@ fn workspace_members_with_complex_relative_paths() -> Result<()> {
     "
     );
 
-    let lock: SourceLock = toml::from_str(&fs_err::read_to_string(workspace.join("uv.lock"))?)?;
+    let lock: SourceLock = toml::from_str(&context.read("workspace/uv.lock"))?;
 
     assert_json_snapshot!(lock.sources(), @r#"
     {

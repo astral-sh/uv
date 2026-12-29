@@ -1,3 +1,6 @@
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
 use anyhow::Result;
 use assert_cmd::assert::OutputAssertExt;
 use assert_fs::{fixture::PathChild, prelude::FileWriteStr};
@@ -8,7 +11,7 @@ use uv_test::uv_snapshot;
 
 #[tokio::test]
 async fn invalid_cloud_endpoint_urls() {
-    let context = uv_test::test_context!("3.12");
+    let context = uv_test::test_context!("3.12").with_filtered_http_retries();
     let proxy = crate::pypi_proxy::start().await;
     let mut filters = context.filters();
     filters.push((r"UV_(S3|GCS|AZURE)_ENDPOINT_URL", "UV_[CLOUD]_ENDPOINT_URL"));
@@ -27,7 +30,7 @@ async fn invalid_cloud_endpoint_urls() {
                 .env(env_var, "not-a-url"), @"
             exit_code: 2 (failure)
             ----- stderr -----
-            error: Failed to fetch: `http://[LOCALHOST]/basic-auth/simple/iniconfig/`
+            error: Failed to fetch: http://[LOCALHOST]/basic-auth/simple/iniconfig/
               cause: Invalid `UV_[CLOUD]_ENDPOINT_URL`
               cause: relative URL without a base
             ");
@@ -70,7 +73,6 @@ async fn add_package_native_auth_realm() -> Result<()> {
       cause: Because anyio was not found in the package registry and your project depends on anyio, we can conclude that your project's requirements are unsatisfiable.
 
     hint: An index URL (http://[LOCALHOST]/basic-auth/simple) could not be queried due to a lack of valid authentication credentials (401 Unauthorized)
-
     hint: If you want to add the package regardless of the failed resolution, provide the `--frozen` flag to skip locking and syncing
     "
     );
@@ -126,7 +128,6 @@ async fn add_package_native_auth_realm() -> Result<()> {
       cause: Because iniconfig was not found in the package registry and your project depends on iniconfig, we can conclude that your project's requirements are unsatisfiable.
 
     hint: An index URL (http://[LOCALHOST]/basic-auth/simple) could not be queried due to a lack of valid authentication credentials (401 Unauthorized)
-
     hint: If you want to add the package regardless of the failed resolution, provide the `--frozen` flag to skip locking and syncing
     "
     );
@@ -170,7 +171,6 @@ async fn add_package_native_auth() -> Result<()> {
       cause: Because anyio was not found in the package registry and your project depends on anyio, we can conclude that your project's requirements are unsatisfiable.
 
     hint: An index URL (http://[LOCALHOST]/basic-auth/simple) could not be queried due to a lack of valid authentication credentials (401 Unauthorized)
-
     hint: If you want to add the package regardless of the failed resolution, provide the `--frozen` flag to skip locking and syncing
     "
     );
@@ -226,7 +226,6 @@ async fn add_package_native_auth() -> Result<()> {
       cause: Because iniconfig was not found in the package registry and your project depends on iniconfig, we can conclude that your project's requirements are unsatisfiable.
 
     hint: An index URL (http://[LOCALHOST]/basic-auth/simple) could not be queried due to a lack of valid authentication credentials (401 Unauthorized)
-
     hint: If you want to add the package regardless of the failed resolution, provide the `--frozen` flag to skip locking and syncing
     "
     );
@@ -255,7 +254,7 @@ async fn token_native_auth() -> Result<()> {
         .env(EnvVars::UV_PREVIEW_FEATURES, "native-auth"), @r"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to fetch credentials for http://[LOCALHOST]/basic-auth/simple
+    error: Failed to fetch credentials for `http://[LOCALHOST]/basic-auth/simple`
     ");
 
     // Without persisted credentials (with a username in the request)
@@ -266,7 +265,7 @@ async fn token_native_auth() -> Result<()> {
         .env(EnvVars::UV_PREVIEW_FEATURES, "native-auth"), @r"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to fetch credentials for public@http://[LOCALHOST]/basic-auth/simple
+    error: Failed to fetch credentials for `public@http://[LOCALHOST]/basic-auth/simple`
     ");
 
     // Login to the index
@@ -301,7 +300,7 @@ async fn token_native_auth() -> Result<()> {
         .env(EnvVars::UV_PREVIEW_FEATURES, "native-auth"), @r"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to fetch credentials for http://[LOCALHOST]/basic-auth/simple
+    error: Failed to fetch credentials for `http://[LOCALHOST]/basic-auth/simple`
     ");
 
     // With a mismatched username
@@ -313,7 +312,7 @@ async fn token_native_auth() -> Result<()> {
         .env(EnvVars::UV_PREVIEW_FEATURES, "native-auth"), @r"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to fetch credentials for private@http://[LOCALHOST]/basic-auth/simple
+    error: Failed to fetch credentials for `private@http://[LOCALHOST]/basic-auth/simple`
     ");
 
     // Login to the index with a token
@@ -400,7 +399,7 @@ async fn token_native_auth_realm() -> Result<()> {
         .env(EnvVars::UV_PREVIEW_FEATURES, "native-auth"), @r"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to fetch credentials for http://[LOCALHOST]/
+    error: Failed to fetch credentials for `http://[LOCALHOST]/`
     ");
 
     // Without persisted credentials (with a username in the request)
@@ -411,7 +410,7 @@ async fn token_native_auth_realm() -> Result<()> {
         .env(EnvVars::UV_PREVIEW_FEATURES, "native-auth"), @r"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to fetch credentials for public@http://[LOCALHOST]/
+    error: Failed to fetch credentials for `public@http://[LOCALHOST]/`
     ");
 
     // Login to the index
@@ -456,7 +455,7 @@ async fn token_native_auth_realm() -> Result<()> {
         .env(EnvVars::UV_PREVIEW_FEATURES, "native-auth"), @r"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to fetch credentials for http://[LOCALHOST]/
+    error: Failed to fetch credentials for `http://[LOCALHOST]/`
     ");
 
     // Without the username (defaults to __token__ which wasn't stored)
@@ -465,7 +464,7 @@ async fn token_native_auth_realm() -> Result<()> {
         .env(EnvVars::UV_PREVIEW_FEATURES, "native-auth"), @r"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to fetch credentials for http://[LOCALHOST]/basic-auth/simple
+    error: Failed to fetch credentials for `http://[LOCALHOST]/basic-auth/simple`
     ");
 
     // With a mismatched username
@@ -477,7 +476,7 @@ async fn token_native_auth_realm() -> Result<()> {
         .env(EnvVars::UV_PREVIEW_FEATURES, "native-auth"), @r"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to fetch credentials for private@http://[LOCALHOST]/
+    error: Failed to fetch credentials for `private@http://[LOCALHOST]/`
     ");
 
     // With a mismatched port
@@ -488,7 +487,7 @@ async fn token_native_auth_realm() -> Result<()> {
         .env(EnvVars::UV_PREVIEW_FEATURES, "native-auth"), @r"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to fetch credentials for public@https://192.0.2.1:1000/
+    error: Failed to fetch credentials for `public@https://192.0.2.1:1000/`
     ");
 
     // Login to the index with a token
@@ -663,7 +662,7 @@ async fn logout_native_auth() -> Result<()> {
         .env(EnvVars::UV_PREVIEW_FEATURES, "native-auth"), @r"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Unable to remove credentials for http://[LOCALHOST]/basic-auth
+    error: Unable to remove credentials for `http://[LOCALHOST]/basic-auth`
       cause: No matching entry found in secure storage
     ");
 
@@ -675,7 +674,7 @@ async fn logout_native_auth() -> Result<()> {
         .env(EnvVars::UV_PREVIEW_FEATURES, "native-auth"), @r"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Unable to remove credentials for public@http://[LOCALHOST]/basic-auth
+    error: Unable to remove credentials for `public@http://[LOCALHOST]/basic-auth`
       cause: No matching entry found in secure storage
     ");
 
@@ -700,7 +699,7 @@ async fn logout_native_auth() -> Result<()> {
         .env(EnvVars::UV_PREVIEW_FEATURES, "native-auth"), @r"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Unable to remove credentials for http://[LOCALHOST]/basic-auth
+    error: Unable to remove credentials for `http://[LOCALHOST]/basic-auth`
       cause: No matching entry found in secure storage
     ");
 
@@ -941,7 +940,7 @@ fn login_native_auth_url() {
 }
 
 #[tokio::test]
-async fn login_text_store() {
+async fn login_text_store() -> Result<()> {
     let context = uv_test::test_context_with_versions!(&[]);
     let proxy = crate::pypi_proxy::start().await;
 
@@ -958,6 +957,24 @@ async fn login_text_store() {
     "
     );
 
+    #[cfg(unix)]
+    let store_modes = {
+        let dir = context.home_dir.join("data/uv/credentials");
+        [
+            (dir.join("credentials.toml"), 0o600, 0o644),
+            (dir.join("credentials.toml.lock"), 0o600, 0o666),
+            (dir, 0o700, 0o755),
+        ]
+    };
+
+    // Check a fresh store, then give it the permissions used by older versions.
+    #[cfg(unix)]
+    for (path, private, legacy) in &store_modes {
+        let mode = fs_err::metadata(path)?.permissions().mode() & 0o777;
+        assert_eq!(mode, *private, "{path:?}");
+        fs_err::set_permissions(path, std::fs::Permissions::from_mode(*legacy))?;
+    }
+
     // Login with a token
     uv_snapshot!(context.filters(), context.auth_login()
         .arg("https://example.com/simple")
@@ -968,6 +985,12 @@ async fn login_text_store() {
     Stored credentials for https://example.com/
     "
     );
+
+    #[cfg(unix)]
+    for (path, private, _) in store_modes {
+        let mode = fs_err::metadata(&path)?.permissions().mode() & 0o777;
+        assert_eq!(mode, private, "{path:?}");
+    }
 
     // Empty username should fail
     uv_snapshot!(context.filters(), context.auth_login()
@@ -1046,6 +1069,20 @@ async fn login_text_store() {
     ----- stderr -----
     Stored credentials for testuser@http://localhost/
     ");
+
+    // HTTP should be allowed on IPv6 loopback
+    uv_snapshot!(context.filters(), context.auth_login()
+        .arg("http://[::1]:1324/simple")
+        .arg("--username")
+        .arg("testuser")
+        .arg("--password")
+        .arg("testpass"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Stored credentials for testuser@http://[::1]:1324/
+    ");
+
+    Ok(())
 }
 
 #[test]
@@ -1507,7 +1544,7 @@ fn token_text_store_username() {
         .arg("https://example.com/simple"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to fetch credentials for https://example.com/simple
+    error: Failed to fetch credentials for `https://example.com/simple`
     "
     );
 
@@ -1518,7 +1555,7 @@ fn token_text_store_username() {
         .arg("wronguser"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to fetch credentials for wronguser@https://example.com/simple
+    error: Failed to fetch credentials for `wronguser@https://example.com/simple`
     "
     );
 
@@ -1556,7 +1593,7 @@ fn token_text_store_username() {
         .arg("https://userexample.com/simple"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to fetch credentials for https://userexample.com/simple
+    error: Failed to fetch credentials for `https://userexample.com/simple`
     "
     );
 }
@@ -1604,7 +1641,7 @@ fn logout_text_store_multiple_usernames() {
         .arg("user1"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to fetch credentials for user1@https://example.com/simple
+    error: Failed to fetch credentials for `user1@https://example.com/simple`
     "
     );
 
@@ -1623,7 +1660,7 @@ fn logout_text_store_multiple_usernames() {
         .arg("https://example.com/simple"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: No matching entry found for https://example.com/
+    error: No matching entry found for `https://example.com/`
     "
     );
 }
@@ -1720,7 +1757,7 @@ fn native_auth_host_fallback() -> Result<()> {
         .env(EnvVars::UV_PREVIEW_FEATURES, "native-auth"), @r"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to fetch credentials for testuser@https://another-example.com/any/path
+    error: Failed to fetch credentials for `testuser@https://another-example.com/any/path`
     "
     );
 
@@ -1730,7 +1767,7 @@ fn native_auth_host_fallback() -> Result<()> {
 /// Test credential helper with basic auth credentials
 #[test]
 fn bazel_helper_basic_auth() {
-    let context = uv_test::test_context!("3.12");
+    let context = uv_test::test_context_with_versions!(&[]);
 
     // Store credentials
     uv_snapshot!(context.filters(), context.auth_login()
@@ -1760,7 +1797,7 @@ fn bazel_helper_basic_auth() {
 /// Test credential helper with token credentials
 #[test]
 fn bazel_helper_token() {
-    let context = uv_test::test_context!("3.12");
+    let context = uv_test::test_context_with_versions!(&[]);
 
     // Store token
     uv_snapshot!(context.filters(), context.auth_login()
@@ -1821,7 +1858,7 @@ fn bazel_helper_invalid_bearer_token() -> Result<()> {
 /// Test credential helper with no credentials found
 #[test]
 fn bazel_helper_no_credentials() {
-    let context = uv_test::test_context!("3.12");
+    let context = uv_test::test_context_with_versions!(&[]);
     uv_snapshot!(context.filters(), context.auth_helper()
         .arg("--protocol=bazel")
         .arg("get"),
@@ -1840,7 +1877,7 @@ fn bazel_helper_no_credentials() {
 /// Test credential helper with invalid JSON input
 #[test]
 fn bazel_helper_invalid_json() {
-    let context = uv_test::test_context!("3.12");
+    let context = uv_test::test_context_with_versions!(&[]);
 
     uv_snapshot!(context.filters(), context.auth_helper()
         .arg("--protocol=bazel")
@@ -1859,7 +1896,7 @@ fn bazel_helper_invalid_json() {
 /// Test credential helper with invalid URI
 #[test]
 fn bazel_helper_invalid_uri() {
-    let context = uv_test::test_context!("3.12");
+    let context = uv_test::test_context_with_versions!(&[]);
 
     uv_snapshot!(context.filters(), context.auth_helper()
         .arg("--protocol=bazel")
@@ -1878,7 +1915,7 @@ fn bazel_helper_invalid_uri() {
 /// Test credential helper with username in URI
 #[test]
 fn bazel_helper_username_in_uri() {
-    let context = uv_test::test_context!("3.12");
+    let context = uv_test::test_context_with_versions!(&[]);
 
     // Store credentials with specific username
     uv_snapshot!(context.filters(), context.auth_login()
@@ -1909,7 +1946,7 @@ fn bazel_helper_username_in_uri() {
 /// Test credential helper with unknown username in URI
 #[test]
 fn bazel_helper_unknown_username_in_uri() {
-    let context = uv_test::test_context!("3.12");
+    let context = uv_test::test_context_with_versions!(&[]);
 
     // Store credentials with specific username
     uv_snapshot!(context.filters(), context.auth_login()

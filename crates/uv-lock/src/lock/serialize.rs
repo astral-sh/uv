@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::fmt;
 
 use rustc_hash::FxHashMap;
@@ -39,6 +38,11 @@ fn write_lock(writer: &mut LockWriter, lock: &Lock) -> Result<(), WriteError> {
         writer.key_value("revision", lock.revision)?;
     }
     writer.key_value("requires-python", lock.requires_python.to_string())?;
+    write_serialized_non_empty_array(
+        writer,
+        "requires-preview-features",
+        &lock.requires_preview_features,
+    )?;
 
     if !lock.fork_markers.is_empty() {
         let markers = simplified_universal_markers(&lock.fork_markers, &lock.requires_python);
@@ -128,7 +132,6 @@ fn write_lock(writer: &mut LockWriter, lock: &Lock) -> Result<(), WriteError> {
             &lock.requires_python,
             simplified_environment,
             &dist_count_by_name,
-            lock.supports_missing_package_metadata(),
         )?;
     }
 
@@ -213,27 +216,26 @@ fn write_options(writer: &mut LockWriter, options: &ResolverOptions) -> Result<(
 }
 
 fn write_manifest(writer: &mut LockWriter, manifest: &ResolverManifest) -> Result<(), WriteError> {
-    let has_dependency_groups = manifest
-        .dependency_groups
-        .values()
-        .any(|requirements| !requirements.is_empty());
-    let has_manifest = !manifest.members.is_empty()
+    let has_dependency_groups = !manifest.dependency_groups.is_empty();
+    let has_manifest = manifest.default_groups.is_some()
+        || !manifest.members.is_empty()
         || !manifest.requirements.is_empty()
         || !manifest.constraints.is_empty()
         || !manifest.overrides.is_empty()
         || !manifest.excludes.is_empty()
-        || !manifest.build_constraints.is_empty()
-        || has_dependency_groups
-        || !manifest.dependency_metadata.is_empty();
-    if !has_manifest {
-        return Ok(());
+        || !manifest.build_constraints.is_empty();
+    // Subtables define their parent implicitly, so only write the header for direct entries.
+    if has_manifest {
+        writer.table(&["manifest"])?;
     }
 
-    writer.table(&["manifest"])?;
     if !manifest.members.is_empty() {
         writer.key_multiline_array("members", &manifest.members, |writer, member| {
             writer.value(member.as_ref())
         })?;
+    }
+    if let Some(groups) = &manifest.default_groups {
+        writer.key_value("default-groups", serialize_value(groups)?)?;
     }
     write_serialized_non_empty_array(writer, "requirements", &manifest.requirements)?;
     write_serialized_non_empty_array(writer, "constraints", &manifest.constraints)?;
@@ -244,10 +246,16 @@ fn write_manifest(writer: &mut LockWriter, manifest: &ResolverManifest) -> Resul
     if has_dependency_groups {
         writer.table(&["manifest", "dependency-groups"])?;
         for (group, requirements) in &manifest.dependency_groups {
-            if requirements.is_empty() {
-                continue;
+            write_serialized_array(writer, group.as_ref(), requirements)?;
+        }
+    }
+
+    if !manifest.group_requires_python.is_empty() {
+        writer.table(&["manifest", "group-requires-python"])?;
+        for (group, metadata) in &manifest.group_requires_python {
+            if let Some(requires_python) = &metadata.requires_python {
+                writer.key_value(group.as_ref(), serialize_value(requires_python)?)?;
             }
-            write_serialized_non_empty_array(writer, group.as_ref(), requirements)?;
         }
     }
 
@@ -279,10 +287,12 @@ fn write_package(
     requires_python: &RequiresPython,
     simplified_environment: MarkerTree,
     dist_count_by_name: &FxHashMap<PackageName, u64>,
-    preserve_empty_contexts: bool,
 ) -> Result<(), WriteError> {
     writer.array_of_tables(&["package"])?;
     write_package_id(writer, &package.id, None, PackageIdLocation::Table)?;
+    if let Some(groups) = &package.default_groups {
+        writer.key_value("default-groups", serialize_value(groups)?)?;
+    }
 
     if !package.fork_markers.is_empty() {
         let markers = simplified_universal_markers(&package.fork_markers, requires_python);
@@ -318,18 +328,12 @@ fn write_package(
         writer.key_multiline_array("wheels", &package.wheels, write_wheel_inline)?;
     }
 
-    if package
-        .optional_dependencies
-        .values()
-        .any(|dependencies| preserve_empty_contexts || !dependencies.is_empty())
-    {
+    if !package.optional_dependencies.is_empty() {
         writer.table(&["package", "optional-dependencies"])?;
         for (extra, dependencies) in &package.optional_dependencies {
             if dependencies.is_empty() {
-                if preserve_empty_contexts {
-                    writer.key_start(extra.as_ref())?;
-                    writer.raw("[]\n");
-                }
+                writer.key_start(extra.as_ref())?;
+                writer.raw("[]\n");
                 continue;
             }
             writer.key_multiline_array(extra.as_ref(), dependencies, |writer, dependency| {
@@ -343,18 +347,12 @@ fn write_package(
         }
     }
 
-    if package
-        .dependency_groups
-        .values()
-        .any(|dependencies| preserve_empty_contexts || !dependencies.is_empty())
-    {
+    if !package.dependency_groups.is_empty() {
         writer.table(&["package", "dev-dependencies"])?;
         for (group, dependencies) in &package.dependency_groups {
             if dependencies.is_empty() {
-                if preserve_empty_contexts {
-                    writer.key_start(group.as_ref())?;
-                    writer.raw("[]\n");
-                }
+                writer.key_start(group.as_ref())?;
+                writer.raw("[]\n");
                 continue;
             }
             writer.key_multiline_array(group.as_ref(), dependencies, |writer, dependency| {
@@ -365,6 +363,15 @@ fn write_package(
                     dist_count_by_name,
                 )
             })?;
+        }
+    }
+
+    if !package.group_requires_python.is_empty() {
+        writer.table(&["package", "group-requires-python"])?;
+        for (group, metadata) in &package.group_requires_python {
+            if let Some(requires_python) = &metadata.requires_python {
+                writer.key_value(group.as_ref(), serialize_value(requires_python)?)?;
+            }
         }
     }
 
@@ -602,9 +609,10 @@ fn write_dependency_inline(
 fn write_serialized_non_empty_array<T: Serialize>(
     writer: &mut LockWriter,
     key: &str,
-    values: &BTreeSet<T>,
+    values: impl IntoIterator<Item = T, IntoIter: ExactSizeIterator>,
 ) -> Result<(), WriteError> {
-    if values.is_empty() {
+    let values = values.into_iter();
+    if values.len() == 0 {
         return Ok(());
     }
     write_serialized_array(writer, key, values)
@@ -617,11 +625,12 @@ fn write_serialized_non_empty_array<T: Serialize>(
 fn write_serialized_array<T: Serialize>(
     writer: &mut LockWriter,
     key: &str,
-    values: &BTreeSet<T>,
+    values: impl IntoIterator<Item = T, IntoIter: ExactSizeIterator>,
 ) -> Result<(), WriteError> {
+    let values = values.into_iter();
     writer.key_start(key)?;
-    let write_value = |writer: &mut LockWriter, value: &T| {
-        let value = serialize_value(value)?;
+    let write_value = |writer: &mut LockWriter, value: T| {
+        let value = serialize_value(&value)?;
         writer.value(value)
     };
     if values.len() <= 1 {
@@ -810,24 +819,22 @@ impl LockWriter {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::{LockWriter, Value};
 
-    #[test]
-    fn string_encoding_matches_toml_edit() {
-        for value in [
-            "",
-            "https://example.com/packages/example-1.0.0-py3-none-any.whl",
-            "it's valid",
-            "unicode-λ",
-            "contains\"quote",
-            r"contains\backslash",
-            "contains\ttab",
-            "contains\nnewline",
-            "contains\u{7f}delete",
-        ] {
-            let mut writer = LockWriter::default();
-            writer.value(value).expect("writing to a string succeeds");
-            assert_eq!(writer.output, Value::from(value).to_string());
-        }
+    #[test_case(""; "empty")]
+    #[test_case("https://example.com/packages/example-1.0.0-py3-none-any.whl"; "url")]
+    #[test_case("it's valid"; "apostrophe")]
+    #[test_case("unicode-λ"; "unicode")]
+    #[test_case("contains\"quote"; "double quote")]
+    #[test_case(r"contains\backslash"; "backslash")]
+    #[test_case("contains\ttab"; "tab")]
+    #[test_case("contains\nnewline"; "newline")]
+    #[test_case("contains\u{7f}delete"; "delete")]
+    fn string_encoding_matches_toml_edit(value: &str) {
+        let mut writer = LockWriter::default();
+        writer.value(value).expect("writing to a string succeeds");
+        assert_eq!(writer.output, Value::from(value).to_string());
     }
 }

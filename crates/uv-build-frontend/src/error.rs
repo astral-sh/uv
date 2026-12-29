@@ -22,7 +22,7 @@ pub enum Error {
     Io(#[from] io::Error),
     #[error(transparent)]
     Lowering(#[from] uv_distribution::MetadataError),
-    #[error("{} does not appear to be a Python project, as neither `pyproject.toml` nor `setup.py` are present in the directory", _0.simplified_display())]
+    #[error("`{}` does not appear to be a Python project, as neither `pyproject.toml` nor `setup.py` are present in the directory", _0.simplified_display())]
     InvalidSourceDist(PathBuf),
     #[error("Invalid `pyproject.toml`")]
     InvalidPyprojectTomlSyntax(#[from] toml_edit::TomlError),
@@ -193,21 +193,21 @@ impl Display for MissingHeaderCause {
                 {
                     write!(
                         f,
-                        "This error likely indicates that you need to install a library that provides \"{}\" for `{}`",
+                        "This error likely indicates that you need to install a library that provides `{}` for `{}`",
                         header.cyan(),
                         format!("{package_name}@{package_version}").cyan(),
                     )
                 } else if let Some(version_id) = &self.version_id {
                     write!(
                         f,
-                        "This error likely indicates that you need to install a library that provides \"{}\" for `{}`",
+                        "This error likely indicates that you need to install a library that provides `{}` for `{}`",
                         header.cyan(),
                         version_id.cyan(),
                     )
                 } else {
                     write!(
                         f,
-                        "This error likely indicates that you need to install a library that provides \"{}\"",
+                        "This error likely indicates that you need to install a library that provides `{}`",
                         header.cyan(),
                     )
                 }
@@ -351,7 +351,7 @@ impl Error {
     /// Construct an [`Error`] from the output of a failed command.
     pub(crate) fn from_command_output(
         message: String,
-        output: &PythonRunnerOutput,
+        output: PythonRunnerOutput,
         level: BuildOutput,
         name: Option<&PackageName>,
         version: Option<&Version>,
@@ -433,8 +433,8 @@ impl Error {
                 BuildOutput::Debug => Self::MissingHeader(Box::new(MissingHeaderError {
                     message,
                     exit_code: output.status,
-                    stdout: output.stdout.clone(),
-                    stderr: output.stderr.clone(),
+                    stdout: output.stdout,
+                    stderr: output.stderr,
                     cause: MissingHeaderCause {
                         missing_library,
                         package_name: name.cloned(),
@@ -455,8 +455,8 @@ impl Error {
             BuildOutput::Debug => Self::BuildBackend(BuildBackendError {
                 message,
                 exit_code: output.status,
-                stdout: output.stdout.clone(),
-                stderr: output.stderr.clone(),
+                stdout: output.stdout,
+                stderr: output.stderr,
             }),
         }
     }
@@ -476,7 +476,11 @@ mod test {
     use uv_pep440::Version;
 
     fn format_error_with_hints(err: &Error) -> String {
-        // Unix uses exit status, Windows uses exit code.
+        // These fixtures use `ExitStatus::default()` because `from_raw` is platform-specific.
+        // That gives us exit code 0 even for a failed build. The hints come from `stderr`.
+        //
+        // Unix prints `exit status` and Windows prints `exit code`. Use the Windows spelling
+        // so both platforms can share the same snapshots.
         let formatted = std::error::Error::source(err)
             .unwrap()
             .to_string()
@@ -488,7 +492,8 @@ mod test {
     #[test]
     fn missing_header() {
         let output = PythonRunnerOutput {
-            status: ExitStatus::default(), // This is wrong but `from_raw` is platform-gated.
+            // A placeholder status suffices because `stderr` identifies the missing header.
+            status: ExitStatus::default(),
             stdout: indoc!(r"
                 running bdist_wheel
                 running build
@@ -513,7 +518,7 @@ mod test {
 
         let err = Error::from_command_output(
             "Failed building wheel through setup.py".to_string(),
-            &output,
+            output,
             BuildOutput::Debug,
             None,
             None,
@@ -543,14 +548,15 @@ mod test {
         compilation terminated.
         error: command '/usr/bin/gcc' failed with exit code 1
 
-        hint: This error likely indicates that you need to install a library that provides "graphviz/cgraph.h" for `pygraphviz-1.11`
+        hint: This error likely indicates that you need to install a library that provides `graphviz/cgraph.h` for `pygraphviz-1.11`
         "#);
     }
 
     #[test]
     fn missing_linker_library() {
         let output = PythonRunnerOutput {
-            status: ExitStatus::default(), // This is wrong but `from_raw` is platform-gated.
+            // A placeholder status suffices because `stderr` names the missing library.
+            status: ExitStatus::default(),
             stdout: Vec::new(),
             stderr: indoc!(
                 r"
@@ -567,7 +573,7 @@ mod test {
 
         let err = Error::from_command_output(
             "Failed building wheel through setup.py".to_string(),
-            &output,
+            output,
             BuildOutput::Debug,
             None,
             None,
@@ -592,7 +598,8 @@ mod test {
     #[test]
     fn missing_wheel_package() {
         let output = PythonRunnerOutput {
-            status: ExitStatus::default(), // This is wrong but `from_raw` is platform-gated.
+            // Use a placeholder status. The `bdist_wheel` error in `stderr` triggers the hint.
+            status: ExitStatus::default(),
             stdout: Vec::new(),
             stderr: indoc!(
                 r"
@@ -610,7 +617,7 @@ mod test {
 
         let err = Error::from_command_output(
             "Failed building wheel through setup.py".to_string(),
-            &output,
+            output,
             BuildOutput::Debug,
             None,
             None,
@@ -641,7 +648,8 @@ mod test {
     #[test]
     fn missing_distutils() {
         let output = PythonRunnerOutput {
-            status: ExitStatus::default(), // This is wrong but `from_raw` is platform-gated.
+            // Use a placeholder status. The import error in `stderr` triggers the hint.
+            status: ExitStatus::default(),
             stdout: Vec::new(),
             stderr: indoc!(
                 r"
@@ -656,7 +664,7 @@ mod test {
 
         let err = Error::from_command_output(
             "Failed building wheel through setup.py".to_string(),
-            &output,
+            output,
             BuildOutput::Debug,
             Some(&PackageName::from_str("pygraphviz").unwrap()),
             Some(&Version::new([1, 11])),

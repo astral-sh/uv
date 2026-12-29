@@ -2,6 +2,7 @@ use anyhow::Result;
 use assert_cmd::assert::OutputAssertExt;
 use assert_fs::fixture::PathChild;
 use fs_err as fs;
+use indoc::formatdoc;
 use insta::assert_snapshot;
 use uv_static::EnvVars;
 use uv_test::uv_snapshot;
@@ -12,7 +13,7 @@ use wiremock::{
 
 #[test]
 fn tool_list() {
-    let context = uv_test::test_context!("3.12")
+    let context = uv_test::test_context_with_versions!(&["3.12"])
         .with_filtered_exe_suffix()
         .with_tool_dirs();
 
@@ -34,7 +35,7 @@ fn tool_list() {
 
 #[test]
 fn tool_list_paths() {
-    let context = uv_test::test_context!("3.12")
+    let context = uv_test::test_context_with_versions!(&["3.12"])
         .with_filtered_exe_suffix()
         .with_tool_dirs();
 
@@ -57,7 +58,7 @@ fn tool_list_paths() {
 #[cfg(windows)]
 #[test]
 fn tool_list_paths_windows() {
-    let context = uv_test::test_context!("3.12")
+    let context = uv_test::test_context_with_versions!(&["3.12"])
         .clear_filters()
         .with_filtered_windows_temp_dir()
         .with_tool_dirs();
@@ -80,7 +81,7 @@ fn tool_list_paths_windows() {
 
 #[test]
 fn tool_list_empty() {
-    let context = uv_test::test_context!("3.12")
+    let context = uv_test::test_context_with_versions!(&[])
         .with_filtered_exe_suffix()
         .with_tool_dirs();
 
@@ -93,7 +94,7 @@ fn tool_list_empty() {
 
 #[test]
 fn tool_list_outdated_empty() {
-    let context = uv_test::test_context!("3.12")
+    let context = uv_test::test_context_with_versions!(&[])
         .with_filtered_exe_suffix()
         .with_tool_dirs();
 
@@ -108,7 +109,7 @@ fn tool_list_outdated_empty() {
 
 #[test]
 fn tool_list_outdated() {
-    let context = uv_test::test_context!("3.12")
+    let context = uv_test::test_context_with_versions!(&["3.12"])
         .with_filtered_exe_suffix()
         .with_tool_dirs();
 
@@ -132,7 +133,7 @@ fn tool_list_outdated() {
 
 #[tokio::test]
 async fn tool_list_outdated_respects_configured_index() -> Result<()> {
-    let context = uv_test::test_context!("3.12")
+    let context = uv_test::test_context_with_versions!(&["3.12"])
         .with_filtered_exe_suffix()
         .with_tool_dirs();
 
@@ -164,10 +165,12 @@ async fn tool_list_outdated_respects_configured_index() -> Result<()> {
 
     fs::write(
         context.temp_dir.child("uv.toml"),
-        format!(
-            "[[index]]\nname = \"ordinary\"\nurl = \"{}/simple\"\ndefault = true\n",
-            server.uri()
-        ),
+        formatdoc! {r#"
+            [[index]]
+            name = "ordinary"
+            url = "{}/simple"
+            default = true
+        "#, server.uri()},
     )?;
 
     uv_snapshot!(context.filters(), context.tool_list()
@@ -184,9 +187,55 @@ async fn tool_list_outdated_respects_configured_index() -> Result<()> {
     Ok(())
 }
 
+/// If a tool was installed before its proxy was configured, `uv tool list --outdated`
+/// must use the new proxy to check for updates.
+#[tokio::test]
+async fn tool_list_outdated_uses_proxy_index_from_env() {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let server = MockServer::start().await;
+    context
+        .tool_install()
+        .arg("--no-config")
+        .arg(
+            context
+                .workspace_root
+                .join("test/links/simple_launcher-0.1.0-py3-none-any.whl"),
+        )
+        .env(
+            EnvVars::UV_DEFAULT_INDEX,
+            format!("private={}/upstream", server.uri()),
+        )
+        .assert()
+        .success();
+
+    Mock::given(method("GET"))
+        .and(path("/upstream/simple-launcher/"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/mirror/simple-launcher/"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(context.filters(), context.tool_list()
+        .arg("--outdated")
+        .arg("--no-config")
+        .env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .env(EnvVars::UV_PROXY_INDEX, format!("mirror={}/mirror", server.uri()))
+        .env(EnvVars::proxy_index_proxy_for("MIRROR"), "private")
+        .env(EnvVars::proxy_index_artifact_base_url("MIRROR"), format!("{}/files/", server.uri()))
+        .env(EnvVars::index_artifact_base_url("PRIVATE"), format!("{}/packages/", server.uri())), @"
+    exit_code: 0 (success)
+    ");
+}
+
 #[test]
 fn tool_list_outdated_respects_exclude_newer() {
-    let context = uv_test::test_context!("3.12")
+    let context = uv_test::test_context_with_versions!(&["3.12"])
         .with_filtered_exe_suffix()
         .with_tool_dirs();
 
@@ -209,7 +258,7 @@ fn tool_list_outdated_respects_exclude_newer() {
 
 #[test]
 fn tool_list_outdated_recomputes_relative_exclude_newer() {
-    let context = uv_test::test_context!("3.12")
+    let context = uv_test::test_context_with_versions!(&["3.12"])
         .with_filtered_exe_suffix()
         .with_tool_dirs();
 
@@ -242,7 +291,7 @@ fn tool_list_outdated_recomputes_relative_exclude_newer() {
 
 #[test]
 fn tool_list_outdated_cli_exclude_newer() {
-    let context = uv_test::test_context!("3.12")
+    let context = uv_test::test_context_with_versions!(&["3.12"])
         .with_filtered_exe_suffix()
         .with_tool_dirs();
 
@@ -265,7 +314,7 @@ fn tool_list_outdated_cli_exclude_newer() {
 
 #[test]
 fn tool_list_missing_receipt() {
-    let context = uv_test::test_context!("3.12")
+    let context = uv_test::test_context_with_versions!(&["3.12"])
         .with_filtered_exe_suffix()
         .with_tool_dirs();
     let tool_dir = context.temp_dir.child("tools");
@@ -282,13 +331,14 @@ fn tool_list_missing_receipt() {
     uv_snapshot!(context.filters(), context.tool_list(), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: Ignoring malformed tool `black` (run `uv tool uninstall black` to remove)
+    warning: Ignoring malformed tool `black`
+      hint: Run `uv tool uninstall black` to remove it
     ");
 }
 
 #[test]
 fn tool_list_bad_environment() -> Result<()> {
-    let context = uv_test::test_context!("3.12")
+    let context = uv_test::test_context_with_versions!(&["3.12"])
         .with_filtered_python_names()
         .with_filtered_virtualenv_bin()
         .with_filtered_exe_suffix()
@@ -322,7 +372,8 @@ fn tool_list_bad_environment() -> Result<()> {
     - ruff
 
     ----- stderr -----
-    warning: Invalid environment at `tools/black`: missing Python executable at `tools/black/[BIN]/[PYTHON]` (run `uv tool install black --reinstall` to reinstall)
+    warning: Invalid environment at `tools/black`: missing Python executable at `tools/black/[BIN]/[PYTHON]`
+      hint: Run `uv tool install black --reinstall` to reinstall it
     "
     );
 
@@ -331,7 +382,7 @@ fn tool_list_bad_environment() -> Result<()> {
 
 #[test]
 fn tool_list_deprecated() -> Result<()> {
-    let context = uv_test::test_context!("3.12")
+    let context = uv_test::test_context_with_versions!(&["3.12"])
         .with_filtered_exe_suffix()
         .with_tool_dirs();
     let tool_dir = context.temp_dir.child("tools");
@@ -347,7 +398,7 @@ fn tool_list_deprecated() -> Result<()> {
     insta::with_settings!({
         filters => context.filters(),
     }, {
-        assert_snapshot!(fs_err::read_to_string(tool_dir.join("black").join("uv-receipt.toml")).unwrap(), @r#"
+        assert_snapshot!(context.read("tools/black/uv-receipt.toml"), @r#"
         [tool]
         requirements = [{ name = "black", specifier = "==24.2.0" }]
         entrypoints = [
@@ -399,7 +450,8 @@ fn tool_list_deprecated() -> Result<()> {
     uv_snapshot!(context.filters(), context.tool_list(), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: Ignoring malformed tool `black` (run `uv tool uninstall black` to remove)
+    warning: Ignoring malformed tool `black`
+      hint: Run `uv tool uninstall black` to remove it
     ");
 
     Ok(())
@@ -407,7 +459,7 @@ fn tool_list_deprecated() -> Result<()> {
 
 #[test]
 fn tool_list_show_version_specifiers() {
-    let context = uv_test::test_context!("3.12")
+    let context = uv_test::test_context_with_versions!(&["3.12"])
         .with_filtered_exe_suffix()
         .with_tool_dirs();
 
@@ -445,7 +497,7 @@ fn tool_list_show_version_specifiers() {
 
 #[test]
 fn tool_list_show_with() {
-    let context = uv_test::test_context!("3.12")
+    let context = uv_test::test_context_with_versions!(&["3.12"])
         .with_filtered_exe_suffix()
         .with_tool_dirs();
 
@@ -534,7 +586,7 @@ fn tool_list_show_with() {
 
 #[test]
 fn tool_list_show_extras() {
-    let context = uv_test::test_context!("3.12")
+    let context = uv_test::test_context_with_versions!(&["3.12"])
         .with_filtered_exe_suffix()
         .with_tool_dirs();
 
@@ -616,7 +668,7 @@ fn tool_list_show_extras() {
 
 #[test]
 fn tool_list_show_python() {
-    let context = uv_test::test_context!("3.12")
+    let context = uv_test::test_context_with_versions!(&["3.12"])
         .with_filtered_exe_suffix()
         .with_tool_dirs();
 
@@ -639,7 +691,7 @@ fn tool_list_show_python() {
 
 #[test]
 fn tool_list_show_all() {
-    let context = uv_test::test_context!("3.12")
+    let context = uv_test::test_context_with_versions!(&["3.12"])
         .with_filtered_exe_suffix()
         .with_tool_dirs();
 

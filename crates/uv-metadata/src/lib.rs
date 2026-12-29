@@ -3,20 +3,30 @@
 //! This module reads all fields exhaustively. The fields are defined in the [Core metadata
 //! specification](https://packaging.python.org/en/latest/specifications/core-metadata/).
 
-use futures::executor::block_on;
-use futures::io::AllowStdIo;
 use std::io;
 use std::path::Path;
+
+use async_zip::base::read::seek::ZipFileReader;
+use futures::executor::block_on;
+use futures::io::{AllowStdIo, AsyncBufRead, AsyncSeek, BufReader};
 use thiserror::Error;
 use tokio::io::AsyncReadExt;
-use tokio_util::compat::FuturesAsyncReadCompatExt;
-use uv_distribution_filename::WheelFilename;
+use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
+use uv_distribution_filename::{VariantLabel, WheelFilename};
+use uv_distribution_types::{VariantsJsonContent, VariantsJsonParseError};
 use uv_normalize::InvalidNameError;
 use uv_pypi_types::ResolutionMetadata;
 
 pub use dist_info_stem::DistInfoStem;
 
 mod dist_info_stem;
+
+/// The contents of `METADATA` and any variant requirements read from a remote wheel.
+#[derive(Debug)]
+pub struct WheelMetadata {
+    pub core: Vec<u8>,
+    pub variant: Option<Box<VariantsJsonContent>>,
+}
 
 /// The caller is responsible for attaching the path or url we failed to read.
 #[derive(Debug, Error)]
@@ -28,15 +38,19 @@ pub enum Error {
     #[error("Multiple .dist-info directories found: {0}")]
     MultipleDistInfo(String),
     #[error(
-        "The .dist-info directory does not consist of the normalized package name and version: `{0}`"
+        "The .dist-info directory does not consist of the normalized package name and version: {0}"
     )]
     MissingDistInfoSegments(String),
-    #[error("The .dist-info directory {0} does not start with the normalized package name: {1}")]
+    #[error("The .dist-info directory `{0}` does not start with the normalized package name: {1}")]
     MissingDistInfoPackageName(String, String),
     #[error("The .dist-info directory name contains invalid characters")]
     InvalidName(#[from] InvalidNameError),
-    #[error("The metadata at {0} is invalid")]
+    #[error("The metadata at `{0}` is invalid")]
     InvalidMetadata(String, Box<uv_pypi_types::MetadataError>),
+    #[error("Missing `variant.json` in the wheel's .dist-info directory")]
+    MissingVariantMetadata,
+    #[error(transparent)]
+    InvalidVariantMetadata(#[from] VariantsJsonParseError),
     #[error("Bad CRC (got {computed:08x}, expected {expected:08x}) for file: {path}")]
     BadCrc32 {
         path: String,
@@ -45,6 +59,8 @@ pub enum Error {
     },
     #[error("Failed to read from zip file")]
     AsyncZip(#[source] async_zip::error::ZipError),
+    #[error("Failed to read `{0}` from wheel")]
+    ReadEntry(String, #[source] io::Error),
     #[error(
         "Archive contains a file with an unsupported compression method; files must be compressed with 'stored', 'DEFLATE', or 'zstd'"
     )]
@@ -103,15 +119,16 @@ pub fn find_archive_dist_info<'a, T: Copy>(
     Ok((payload, DistInfoStem::new(dist_info_stem, &filename.name)?))
 }
 
-/// Return the validated [`DistInfoStem`] if the path is a `METADATA` entry.
-fn metadata_entry<'a>(
+/// Return the validated [`DistInfoStem`] if the path is the requested entry.
+fn dist_info_entry<'a>(
     path: &'a str,
     filename: &WheelFilename,
+    entry_name: &str,
 ) -> Result<Option<DistInfoStem<'a>>, Error> {
     let Some((dist_info_dir, file)) = path.split_once('/') else {
         return Ok(None);
     };
-    if file != "METADATA" {
+    if file != entry_name {
         return Ok(None);
     }
     let Some(dist_info_stem) = dist_info_dir.strip_suffix(".dist-info") else {
@@ -127,10 +144,9 @@ pub fn read_archive_metadata(
     reader: impl std::io::BufRead + std::io::Seek + Unpin,
 ) -> Result<Vec<u8>, Error> {
     block_on(async {
-        let mut zip_reader =
-            async_zip::base::read::seek::ZipFileReader::new(AllowStdIo::new(reader)).await?;
+        let mut zip_reader = ZipFileReader::new(AllowStdIo::new(reader)).await?;
 
-        let (metadata_index, _dist_info_stem) = find_archive_dist_info(
+        let (metadata_index, dist_info_stem) = find_archive_dist_info(
             filename,
             zip_reader
                 .file()
@@ -139,6 +155,10 @@ pub fn read_archive_metadata(
                 .enumerate()
                 .filter_map(|(index, entry)| Some((index, entry.filename().as_str().ok()?))),
         )?;
+        if let Some(label) = filename.variant() {
+            let path = format!("{dist_info_stem}.dist-info/variant.json");
+            read_archive_variant_entry(&mut zip_reader, &path, label).await?;
+        }
 
         let mut buffer = Vec::new();
         zip_reader
@@ -151,10 +171,51 @@ pub fn read_archive_metadata(
     })
 }
 
+/// Read the variant metadata from a wheel archive.
+pub async fn read_archive_wheel_variant(
+    filename: &WheelFilename,
+    path: &Path,
+    label: &VariantLabel,
+) -> Result<VariantsJsonContent, Error> {
+    let file = fs_err::tokio::File::open(path).await.map_err(Error::Io)?;
+    let mut reader = ZipFileReader::new(BufReader::new(file.compat())).await?;
+    let ((), dist_info_stem) = find_archive_dist_info(
+        filename,
+        reader
+            .file()
+            .entries()
+            .iter()
+            .filter_map(|entry| Some(((), entry.filename().as_str().ok()?))),
+    )?;
+    let path = format!("{dist_info_stem}.dist-info/variant.json");
+    read_archive_variant_entry(&mut reader, &path, label).await
+}
+
+/// Read and validate the `variant.json` next to the wheel's `METADATA`.
+pub async fn read_archive_variant_entry<R: AsyncBufRead + AsyncSeek + Unpin>(
+    reader: &mut ZipFileReader<R>,
+    path: &str,
+    label: &VariantLabel,
+) -> Result<VariantsJsonContent, Error> {
+    let index = reader
+        .file()
+        .entries()
+        .iter()
+        .position(|entry| entry.filename().as_str().ok() == Some(path))
+        .ok_or(Error::MissingVariantMetadata)?;
+    let mut contents = Vec::new();
+    reader
+        .reader_with_entry(index)
+        .await?
+        .read_to_end_checked(&mut contents)
+        .await?;
+    Ok(VariantsJsonContent::from_wheel(&contents, label)?)
+}
+
 /// Find the `.dist-info` directory in an unzipped wheel.
 ///
 /// See: <https://github.com/PyO3/python-pkginfo-rs>
-fn find_flat_dist_info(
+pub fn find_flat_dist_info(
     filename: &WheelFilename,
     path: impl AsRef<Path>,
 ) -> Result<DistInfoStem<'static>, Error> {
@@ -196,23 +257,42 @@ fn read_dist_info_metadata(
     fs_err::read(metadata_file).map_err(Error::Io)
 }
 
-/// Read and parse a wheel's `METADATA` file from a zip stream without seeking.
+/// Read `METADATA` and the embedded `variant.json` in the same pass.
 pub async fn read_metadata_async_stream<R: futures::AsyncRead + Unpin>(
     filename: &WheelFilename,
-    debug_path: &str,
     reader: R,
-) -> Result<ResolutionMetadata, Error> {
+) -> Result<WheelMetadata, Error> {
     let reader = futures::io::BufReader::with_capacity(128 * 1024, reader);
     let mut zip = async_zip::base::read::stream::ZipFileReader::new(reader);
+    let mut dist_info = None;
+    let mut metadata = None;
+    let mut pending_variant = filename.variant();
+    let mut variant = None;
 
     while let Some(mut entry) = zip.next_with_entry().await? {
-        // Find the `METADATA` entry.
         let path = entry.reader().entry().filename().as_str()?.to_owned();
+        let file = if let Some(stem) = dist_info_entry(&path, filename, "METADATA")? {
+            Some((stem, None))
+        } else if let Some(label) = pending_variant
+            && let Some(stem) = dist_info_entry(&path, filename, "variant.json")?
+        {
+            Some((stem, Some(label)))
+        } else {
+            None
+        };
 
-        if metadata_entry(&path, filename)?.is_some() {
+        if let Some((stem, variant_label)) = file {
+            // A variant wheel needs both files from the same directory, in either archive order.
+            let dir = dist_info.get_or_insert_with(|| stem.to_string());
+            if dir != stem.as_str() {
+                return Err(Error::MultipleDistInfo(format!("{dir}, {stem}")));
+            }
+
             let mut reader = entry.reader_mut().compat();
             let mut contents = Vec::new();
-            reader.read_to_end(&mut contents).await.map_err(Error::Io)?;
+            if let Err(err) = reader.read_to_end(&mut contents).await {
+                return Err(Error::ReadEntry(path, err));
+            }
 
             // Validate the CRC of any file we unpack
             // (It would be nice if async_zip made it harder to Not do this...)
@@ -237,9 +317,20 @@ pub async fn read_metadata_async_stream<R: futures::AsyncRead + Unpin>(
                 }
             }
 
-            let metadata = ResolutionMetadata::parse_metadata(&contents)
-                .map_err(|err| Error::InvalidMetadata(debug_path.to_string(), Box::new(err)))?;
-            return Ok(metadata);
+            if let Some(label) = variant_label {
+                variant = Some(Box::new(VariantsJsonContent::from_wheel(&contents, label)?));
+                pending_variant = None;
+            } else {
+                metadata = Some(contents);
+            }
+            if pending_variant.is_none()
+                && let Some(metadata) = metadata.take()
+            {
+                return Ok(WheelMetadata {
+                    core: metadata,
+                    variant,
+                });
+            }
         }
 
         // Close current file to get access to the next one. See docs:
@@ -247,7 +338,11 @@ pub async fn read_metadata_async_stream<R: futures::AsyncRead + Unpin>(
         (.., zip) = entry.skip().await?;
     }
 
-    Err(Error::MissingDistInfo)
+    if metadata.is_some() {
+        Err(Error::MissingVariantMetadata)
+    } else {
+        Err(Error::MissingDistInfo)
+    }
 }
 
 /// Read the [`ResolutionMetadata`] from an unzipped wheel.
@@ -255,8 +350,13 @@ pub fn read_flat_wheel_metadata(
     filename: &WheelFilename,
     wheel: impl AsRef<Path>,
 ) -> Result<ResolutionMetadata, Error> {
-    let dist_info_stem = find_flat_dist_info(filename, &wheel)?;
-    let metadata = read_dist_info_metadata(&dist_info_stem, &wheel)?;
+    let wheel = wheel.as_ref();
+    let dist_info_stem = find_flat_dist_info(filename, wheel)?;
+    if let Some(label) = filename.variant() {
+        let path = wheel.join(format!("{dist_info_stem}.dist-info/variant.json"));
+        read_wheel_variant(&path, label)?;
+    }
+    let metadata = read_dist_info_metadata(&dist_info_stem, wheel)?;
     ResolutionMetadata::parse_metadata(&metadata).map_err(|err| {
         Error::InvalidMetadata(
             format!("{dist_info_stem}.dist-info/METADATA"),
@@ -265,11 +365,20 @@ pub fn read_flat_wheel_metadata(
     })
 }
 
+/// Read a wheel's `variant.json` and check that it describes the variant named in the filename.
+pub fn read_wheel_variant(path: &Path, label: &VariantLabel) -> Result<VariantsJsonContent, Error> {
+    let contents = fs_err::read(path).map_err(Error::Io)?;
+    Ok(VariantsJsonContent::from_wheel(&contents, label)?)
+}
+
 #[cfg(test)]
 mod test {
-    use super::{DistInfoStem, find_archive_dist_info, metadata_entry};
     use std::str::FromStr;
+
+    use test_case::test_case;
     use uv_distribution_filename::WheelFilename;
+
+    use super::{DistInfoStem, dist_info_entry, find_archive_dist_info};
 
     #[test]
     fn test_dot_in_name() {
@@ -290,31 +399,27 @@ mod test {
         assert_eq!(dist_info_stem.as_str(), "Mastodon.py-1.5.1");
     }
 
-    #[test]
-    fn test_dist_info_stem_compatibility() {
+    #[test_case("friendly-bard-1.0"; "hyphenated package")]
+    #[test_case("FrIeNdLy-._.-bArD-1.0"; "mixed case and separators")]
+    #[test_case("friendly_bard-1.0+local"; "local version")]
+    #[test_case("friendly_bard"; "missing version")]
+    #[test_case("friendly_bard_extra-2.0"; "extended package name")]
+    fn test_dist_info_stem_compatibility(name: &str) {
         let filename = WheelFilename::from_str("friendly_bard-1.0-py3-none-any.whl")
             .expect("valid wheel filename");
-        for name in [
-            "friendly-bard-1.0",
-            "FrIeNdLy-._.-bArD-1.0",
-            "friendly_bard-1.0+local",
-            "friendly_bard",
-            "friendly_bard_extra-2.0",
-        ] {
-            let path = format!("{name}.dist-info/METADATA");
-            let ((), archive_name) =
-                find_archive_dist_info(&filename, [((), path.as_str())].into_iter())
-                    .expect("accepted archive directory name");
-            let stream_name = metadata_entry(&path, &filename)
-                .expect("accepted streaming directory name")
-                .expect("metadata entry");
-            let owned_name = DistInfoStem::new(name.to_owned(), &filename.name)
-                .expect("accepted owned directory name");
+        let path = format!("{name}.dist-info/METADATA");
+        let ((), archive_name) =
+            find_archive_dist_info(&filename, [((), path.as_str())].into_iter())
+                .expect("accepted archive directory name");
+        let stream_name = dist_info_entry(&path, &filename, "METADATA")
+            .expect("accepted streaming directory name")
+            .expect("metadata entry");
+        let owned_name = DistInfoStem::new(name.to_owned(), &filename.name)
+            .expect("accepted owned directory name");
 
-            assert_eq!(archive_name.as_str(), name);
-            assert_eq!(stream_name.as_str(), name);
-            assert_eq!(owned_name.as_str(), name);
-        }
+        assert_eq!(archive_name.as_str(), name);
+        assert_eq!(stream_name.as_str(), name);
+        assert_eq!(owned_name.as_str(), name);
     }
 
     #[test]
@@ -323,7 +428,7 @@ mod test {
             .expect("valid wheel filename");
         let name = "other_package-1.0";
         let path = format!("{name}.dist-info/METADATA");
-        let expected = "The .dist-info directory other_package-1.0 does not start with the normalized package name: friendly-bard";
+        let expected = "The .dist-info directory `other_package-1.0` does not start with the normalized package name: friendly-bard";
 
         assert_eq!(
             find_archive_dist_info(&filename, [((), path.as_str())].into_iter())
@@ -332,7 +437,7 @@ mod test {
             expected
         );
         assert_eq!(
-            metadata_entry(&path, &filename)
+            dist_info_entry(&path, &filename, "METADATA")
                 .expect_err("mismatched streaming directory name")
                 .to_string(),
             expected
@@ -345,7 +450,7 @@ mod test {
         );
 
         assert!(
-            metadata_entry("other_package-1.0.dist-info/WHEEL", &filename)
+            dist_info_entry("other_package-1.0.dist-info/WHEEL", &filename, "METADATA")
                 .expect("non-metadata entry")
                 .is_none()
         );

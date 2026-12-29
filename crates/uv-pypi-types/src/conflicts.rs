@@ -1,4 +1,5 @@
 use indexmap::IndexSet;
+use itertools::Itertools;
 use petgraph::{
     algo::toposort,
     graph::{DiGraph, NodeIndex},
@@ -217,8 +218,10 @@ impl Conflicts {
             conflict_sets.extend(new_conflict_sets);
         }
 
-        // Everything past the seeded originals is newly inferred.
-        self.0.extend(conflict_sets.into_iter().skip(seeded));
+        // Keep declared conflicts in their original order. Sort the inferred sets so that
+        // hash table iteration order doesn't affect the lockfile.
+        self.0
+            .extend(conflict_sets.into_iter().skip(seeded).sorted_unstable());
     }
 }
 
@@ -231,7 +234,7 @@ impl Conflicts {
 ///
 /// A `TryFrom<Vec<ConflictItem>>` impl may be used to build a set from a
 /// sequence. Note though that at least 2 items are required.
-#[derive(Debug, Default, Clone, Hash, Eq, PartialEq)]
+#[derive(Debug, Default, Clone, Hash, Eq, PartialEq, PartialOrd, Ord)]
 pub struct ConflictSet {
     set: BTreeSet<ConflictItem>,
 }
@@ -856,7 +859,6 @@ mod tests {
     use std::str::FromStr;
 
     use anyhow::Result;
-    use rustc_hash::FxHashSet;
     use uv_normalize::{GroupName, PackageName};
 
     use super::{ConflictItem, ConflictSet, Conflicts};
@@ -870,34 +872,29 @@ mod tests {
     }
 
     #[test]
-    fn expand_transitive_group_includes_preserves_original_sets() -> Result<()> {
-        let package = PackageName::from_str("project")?;
-        let original_sets = vec![
-            conflict_set(&package, "inner-a", "inner-b")?,
+    fn expand_transitive_group_includes_sorts_only_inferred_sets() -> Result<()> {
+        let package = PackageName::from_str("example")?;
+        let mut conflicts = Conflicts(vec![
             conflict_set(&package, "outer-a", "inner-b")?,
-        ];
+            conflict_set(&package, "inner-a", "inner-b")?,
+        ]);
         let groups: DependencyGroups = serde_json::from_value(serde_json::json!({
             "inner-a": [],
             "inner-b": [],
             "outer-a": [{ "include-group": "inner-a" }],
             "outer-b": [{ "include-group": "inner-b" }],
         }))?;
-        let mut conflicts = Conflicts(original_sets.clone());
 
         conflicts.expand_transitive_group_includes(&package, &groups);
 
-        assert_eq!(&conflicts.0[..original_sets.len()], original_sets);
-        assert_eq!(conflicts.0.len(), 4);
         assert_eq!(
-            conflicts.0.into_iter().collect::<FxHashSet<_>>(),
+            conflicts.0,
             [
-                conflict_set(&package, "inner-a", "inner-b")?,
                 conflict_set(&package, "outer-a", "inner-b")?,
+                conflict_set(&package, "inner-a", "inner-b")?,
                 conflict_set(&package, "inner-a", "outer-b")?,
                 conflict_set(&package, "outer-a", "outer-b")?,
             ]
-            .into_iter()
-            .collect::<FxHashSet<_>>(),
         );
 
         Ok(())

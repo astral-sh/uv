@@ -1,0 +1,111 @@
+on:
+  workflow_call:
+    inputs:
+      publish-artifact:
+        description: "Publish one Astral code quality review artifact instead of inline comments"
+        type: boolean
+        default: false
+    secrets:
+      OPENAI_IDENTITY_PROVIDER_ID:
+        required: true
+      OPENAI_SERVICE_ACCOUNT_ID:
+        required: true
+      STS_API_URL:
+        required: true
+
+permissions: {}
+
+env:
+  UV_LOCKED: 1
+  REVIEW_ARTIFACT_NAME: &artifact-name ${{ inputs.publish-artifact && 'Astral code quality review' || '' }}
+
+jobs:
+  review:
+    if: >-
+      ${{
+        github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        (github.repository == 'astral-sh/uv' || github.repository == 'astral-sh/uv-dev')
+      }}
+    permissions:
+      contents: read
+      id-token: write # Authenticate Codex to OpenAI via OIDC.
+      issues: read
+      pull-requests: read
+    uses: $/.github/workflows/codex-pull-request-code-quality-review.yml
+    with:
+      artifact-name: *artifact-name
+    secrets:
+      OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
+      OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
+
+  prepare:
+    needs: review
+    if: needs.review.outputs.result != ''
+    runs-on: github-ubuntu-24.04-x86_64-4
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      result: ${{ steps.comments.outputs.result }}
+    steps:
+      - name: "Checkout review helpers"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: astral-sh/github-actions
+          ref: 999996b006ba2a3fc1a6de043b530ee2628f81f5 # 2026.12.20
+          sparse-checkout: pull-request-review
+          persist-credentials: false
+
+      - uses: $/.github/actions/setup-uv-toolchain
+        with:
+          enable-cache: auto
+
+      - name: "Prepare review findings"
+        id: comments
+        run: bash pull-request-review/scripts/prepare.sh
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MERGE_BASE: ${{ needs.review.outputs.merge-base }}
+          REVIEW_RESULT: ${{ needs.review.outputs.result }}
+
+  report:
+    needs: prepare
+    # A clean review replaces the previous artifact too.
+    if: >-
+      needs.prepare.outputs.result != '' &&
+      (inputs.publish-artifact || fromJSON(needs.prepare.outputs.result).comments[0] != null)
+    runs-on: github-ubuntu-24.04-x86_64-4
+    environment:
+      name: automations
+      deployment: false
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write # for the credential broker
+    steps:
+      - name: "Checkout review helpers"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: astral-sh/github-actions
+          ref: 999996b006ba2a3fc1a6de043b530ee2628f81f5 # 2026.12.20
+          sparse-checkout: pull-request-review
+          persist-credentials: false
+
+      - name: "Get repository token"
+        id: token
+        uses: astral-sh/github-actions/simple-token-service@999996b006ba2a3fc1a6de043b530ee2628f81f5 # 2026.12.20
+        with:
+          exchange-url: ${{ secrets.STS_API_URL }}/exchange
+          audience: ${{ secrets.STS_API_URL }}
+          repository: ${{ github.repository }}
+          permissions: |
+            pull_requests: write
+
+      - name: "Publish review findings"
+        run: bash pull-request-review/scripts/publish.sh
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PULL_REQUEST_NUMBER: ${{ github.event.pull_request.number }}
+          REVIEW_RESULT: ${{ needs.prepare.outputs.result }}

@@ -6,17 +6,21 @@ use tokio::task::JoinError;
 
 use crate::metadata::MetadataError;
 use uv_cache::Error as CacheError;
-use uv_client::WrappedReqwestError;
-use uv_distribution_filename::{WheelFilename, WheelFilenameError};
-use uv_distribution_types::{InstalledDist, InstalledDistError, IsBuildBackendError};
+use uv_client::{DownloadTooLarge, WrappedReqwestError};
+use uv_distribution_filename::{VariantLabel, WheelFilename, WheelFilenameError};
+use uv_distribution_types::{
+    InstalledDist, InstalledDistError, IsBuildBackendError, UnsupportedVariantProperties,
+};
+use uv_errors::format_bytes;
 use uv_fs::Simplified;
 use uv_git::GitError;
+use uv_macros::DebugNoInline;
 use uv_normalize::PackageName;
 use uv_pep440::{Version, VersionSpecifiers};
 use uv_platform_tags::Platform;
 use uv_pypi_types::{HashAlgorithm, HashDigest};
-use uv_python::PythonVariant;
-use uv_redacted::DisplaySafeUrl;
+use uv_python_types::PythonVariant;
+use uv_redacted::SafeUrl;
 use uv_types::AnyErrorBuild;
 
 #[derive(Debug, Clone, Copy)]
@@ -32,8 +36,15 @@ impl fmt::Display for PythonVersion {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(DebugNoInline, thiserror::Error)]
 pub enum Error {
+    #[error("Wheel variant `{0}` requires `--preview-features wheel-variants`")]
+    WheelVariantsDisabled(Box<WheelFilename>),
+    #[error("Wheel variant `{label}` requires unsupported properties: {properties}")]
+    IncompatibleWheelVariant {
+        label: VariantLabel,
+        properties: UnsupportedVariantProperties,
+    },
     #[error("Building source distributions is disabled")]
     NoBuild,
     #[error("Building source distributions for `{0}` is disabled")]
@@ -43,7 +54,7 @@ pub enum Error {
     #[error(transparent)]
     InvalidUrl(#[from] uv_distribution_types::ToUrlError),
     #[error("Expected a file URL, but received: {0}")]
-    NonFileUrl(DisplaySafeUrl),
+    NonFileUrl(SafeUrl),
     #[error(transparent)]
     Git(#[from] uv_git::GitResolverError),
     #[error(transparent)]
@@ -104,7 +115,7 @@ pub enum Error {
     )]
     BuiltWheelIncompatibleHostPlatform {
         filename: WheelFilename,
-        python_platform: Platform,
+        python_platform: Box<Platform>,
         python_version: PythonVersion,
     },
     /// This may happen when trying to cross-install native dependencies without their build backend
@@ -117,12 +128,12 @@ pub enum Error {
     )]
     BuiltWheelIncompatibleTargetPlatform {
         filename: WheelFilename,
-        python_platform: Platform,
+        python_platform: Box<Platform>,
         python_version: PythonVersion,
     },
     #[error("Failed to parse metadata from built wheel")]
     Metadata(#[from] uv_pypi_types::MetadataError),
-    #[error("Failed to read metadata: `{}`", _0.user_display())]
+    #[error("Failed to read metadata: {}", _0.user_display())]
     WheelMetadata(PathBuf, #[source] Box<uv_metadata::Error>),
     #[error("Failed to read metadata from installed package `{0}`")]
     ReadInstalled(Box<InstalledDist>, #[source] InstalledDistError),
@@ -131,11 +142,11 @@ pub enum Error {
     #[error("The source distribution is missing a `PKG-INFO` file")]
     MissingPkgInfo,
     #[error("The source distribution `{}` has no subdirectory `{}`", _0, _1.display())]
-    MissingSubdirectory(DisplaySafeUrl, PathBuf),
+    MissingSubdirectory(SafeUrl, PathBuf),
     #[error("The source distribution `{0}` is missing Git LFS artifacts.")]
-    MissingSourceDistGitLfsArtifacts(DisplaySafeUrl, #[source] GitError),
+    MissingSourceDistGitLfsArtifacts(SafeUrl, #[source] GitError),
     #[error("The wheel `{0}` is missing Git LFS artifacts.")]
-    MissingWheelGitLfsArtifacts(DisplaySafeUrl, #[source] GitError),
+    MissingWheelGitLfsArtifacts(SafeUrl, #[source] GitError),
     #[error("Failed to extract static metadata from `PKG-INFO`")]
     PkgInfo(#[source] uv_pypi_types::MetadataError),
     #[error("The source distribution is missing a `pyproject.toml` file")]
@@ -144,8 +155,10 @@ pub enum Error {
     PyprojectToml(#[source] uv_pypi_types::MetadataError),
     #[error(transparent)]
     MetadataLowering(#[from] MetadataError),
+    #[error("Failed to inspect source distribution")]
+    SourceRead(#[source] std::io::Error),
     #[error("Distribution not found at: {0}")]
-    NotFound(DisplaySafeUrl),
+    NotFound(SafeUrl),
     #[error("Attempted to re-extract the source distribution for `{}`, but the {} hash didn't match. Run `{}` to clear the cache.", _0, _1, "uv cache clean".green())]
     CacheHeal(String, HashAlgorithm),
     #[error("The source distribution requires Python {0}, but {1} is installed")]
@@ -174,7 +187,9 @@ pub enum Error {
     },
 
     #[error(
-        "Size mismatch for `{distribution}`: expected {expected} bytes, but downloaded {actual} bytes"
+        "Size mismatch for `{distribution}`: expected {}, but downloaded {}",
+        format_bytes(*expected),
+        format_bytes(*actual),
     )]
     MismatchedSize {
         distribution: String,
@@ -182,8 +197,13 @@ pub enum Error {
         actual: u64,
     },
 
+    #[error(transparent)]
+    DownloadTooLarge(#[from] DownloadTooLarge),
+
     #[error(
-        "Content-Length mismatch for `{distribution}`: expected {expected} bytes, but the server advertised {actual} bytes"
+        "Content-Length mismatch for `{distribution}`: expected {}, but the server advertised {}",
+        format_bytes(*expected),
+        format_bytes(*actual),
     )]
     MismatchedContentLength {
         distribution: String,
@@ -192,7 +212,9 @@ pub enum Error {
     },
 
     #[error(
-        "Range response size mismatch for `{distribution}`: expected {expected} bytes from Content-Range, but received {actual} bytes"
+        "Range response size mismatch for `{distribution}`: expected {} from Content-Range, but received {}",
+        format_bytes(*expected),
+        format_bytes(*actual),
     )]
     MismatchedRangeSize {
         distribution: String,
@@ -201,12 +223,12 @@ pub enum Error {
     },
 
     #[error(
-        "Hash-checking is enabled, but no hashes were provided or computed for: `{distribution}`"
+        "Hash-checking is enabled, but no hashes were provided or computed for: {distribution}"
     )]
     MissingHashes { distribution: String },
 
     #[error(
-        "Hash-checking is enabled, but no hashes were computed for: `{distribution}`\n\nExpected:\n{expected}"
+        "Hash-checking is enabled, but no hashes were computed for `{distribution}`\n\nExpected:\n{expected}"
     )]
     MissingActualHashes {
         distribution: String,
@@ -214,17 +236,17 @@ pub enum Error {
     },
 
     #[error(
-        "Hash-checking is enabled, but no hashes were provided for: `{distribution}`\n\nComputed:\n{actual}"
+        "Hash-checking is enabled, but no hashes were provided for `{distribution}`\n\nComputed:\n{actual}"
     )]
     MissingExpectedHashes {
         distribution: String,
         actual: String,
     },
 
-    #[error("Hash-checking is not supported for local directories: `{0}`")]
+    #[error("Hash-checking is not supported for local directories: {0}")]
     HashesNotSupportedSourceTree(String),
 
-    #[error("Hash-checking is not supported for Git repositories: `{0}`")]
+    #[error("Hash-checking is not supported for Git repositories: {0}")]
     HashesNotSupportedGit(String),
 
     #[error(transparent)]
@@ -292,7 +314,9 @@ impl Error {
     /// Return whether this is an expected user-facing failure.
     pub fn is_user_failure(&self) -> bool {
         match self {
-            Self::NoBuild
+            Self::WheelVariantsDisabled(_)
+            | Self::IncompatibleWheelVariant { .. }
+            | Self::NoBuild
             | Self::NoBuildPackage(_)
             | Self::InvalidUrl(_)
             | Self::NonFileUrl(_)
@@ -305,7 +329,6 @@ impl Error {
             | Self::BuiltWheelIncompatibleTargetPlatform { .. }
             | Self::Metadata(_)
             | Self::WheelMetadata(..)
-            | Self::Extract(..)
             | Self::MissingPkgInfo
             | Self::MissingSubdirectory(..)
             | Self::MissingSourceDistGitLfsArtifacts(..)
@@ -318,6 +341,7 @@ impl Error {
             | Self::RequiresPython(..)
             | Self::MismatchedHashes { .. }
             | Self::MismatchedSize { .. }
+            | Self::DownloadTooLarge(_)
             | Self::MismatchedContentLength { .. }
             | Self::MismatchedRangeSize { .. }
             | Self::MissingHashes { .. }
@@ -325,13 +349,15 @@ impl Error {
             | Self::MissingExpectedHashes { .. }
             | Self::HashesNotSupportedSourceTree(_)
             | Self::HashesNotSupportedGit(_) => true,
+            Self::Extract(_, error) => !uv_extract::is_transport_error(error),
             Self::Build(error) => error.is_user_failure(),
             Self::InstallWheelError(error) => error.is_user_failure(),
             Self::Git(error) => error.is_user_failure(),
             Self::Reqwest(error) => error.is_user_failure(),
             Self::Client(error) => error.is_user_failure(),
             Self::ClientBuild(error) => error.is_user_failure(),
-            Self::CacheRead(_)
+            Self::SourceRead(_)
+            | Self::CacheRead(_)
             | Self::CacheWrite(_)
             | Self::CacheLock(_)
             | Self::CacheDecode(_)
@@ -408,7 +434,7 @@ mod tests {
     use std::str::FromStr;
     use uv_distribution_filename::WheelFilename;
     use uv_platform_tags::{Arch, Os, Platform};
-    use uv_python::PythonVariant;
+    use uv_python_types::PythonVariant;
 
     #[test]
     fn built_wheel_error_formats_freethreaded_python() {
@@ -417,13 +443,13 @@ mod tests {
                 "cryptography-47.0.0.dev1-cp315-abi3t-macosx_11_0_arm64.whl",
             )
             .unwrap(),
-            python_platform: Platform::new(
+            python_platform: Box::new(Platform::new(
                 Os::Macos {
                     major: 11,
                     minor: 0,
                 },
                 Arch::Aarch64,
-            ),
+            )),
             python_version: PythonVersion {
                 version: (3, 15),
                 variant: PythonVariant::Freethreaded,
@@ -440,13 +466,13 @@ mod tests {
     fn built_wheel_error_formats_target_python() {
         let err = Error::BuiltWheelIncompatibleTargetPlatform {
             filename: WheelFilename::from_str("py313-0.1.0-py313-none-any.whl").unwrap(),
-            python_platform: Platform::new(
+            python_platform: Box::new(Platform::new(
                 Os::Manylinux {
                     major: 2,
                     minor: 28,
                 },
                 Arch::X86_64,
-            ),
+            )),
             python_version: PythonVersion {
                 version: (3, 12),
                 variant: PythonVariant::Default,

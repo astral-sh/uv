@@ -1,3 +1,4 @@
+mod attestations;
 mod trusted_publishing;
 
 use std::borrow::Cow;
@@ -9,7 +10,6 @@ use std::sync::Arc;
 use std::{fmt, io};
 
 use fs_err::tokio::File;
-use futures::TryStreamExt;
 use glob::{GlobError, PatternError, glob};
 use itertools::Itertools;
 use reqwest::header::{
@@ -17,42 +17,43 @@ use reqwest::header::{
 };
 use reqwest::multipart::{Form, Part};
 use reqwest::{Body, Response, StatusCode};
+use reqwest_middleware::ClientWithMiddleware;
 use reqwest_retry::RetryError;
 use reqwest_retry::policies::ExponentialBackoff;
 use rustc_hash::FxHashMap;
 use serde::Deserialize;
 use tar_codec::{Archive as _, Member, MemberPayload as _, TarArchive};
 use thiserror::Error;
-use tokio::io::{AsyncReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::sync::Semaphore;
 use tokio_util::io::ReaderStream;
 use tracing::{Level, debug, enabled, trace, warn};
-use url::Url;
 
-use uv_auth::{Credentials, Realm};
+use uv_auth::{Credentials, CredentialsPrompt, CredentialsPromptError, Realm};
 use uv_cache::{Cache, Refresh};
 use uv_client::{
     BaseClient, ClientBuildError, DEFAULT_MAX_REDIRECTS, MetadataFormat, OwnedArchive,
     ProblemDetails, RegistryClientBuilder, RequestBuilder, RetryParsingError, RetryState,
+    is_media_type,
 };
-use uv_configuration::{KeyringProviderType, TrustedPublishing};
+use uv_configuration::{Attestations, KeyringProviderType, TrustedPublishing};
 use uv_distribution_filename::{DistFilename, SourceDistExtension, SourceDistFilename};
 use uv_distribution_types::{IndexCapabilities, IndexUrl};
 use uv_extract::hash::Hasher;
+use uv_extract::stream::tar_decode_policy;
 use uv_fs::{ProgressReader, Simplified};
 use uv_metadata::read_archive_metadata;
-use uv_preview::PreviewFeature;
 use uv_pypi_types::{HashAlgorithm, HashDigest, Metadata23, MetadataError};
-use uv_redacted::{DisplaySafeUrl, DisplaySafeUrlError};
+use uv_redacted::{SafeUrl, SafeUrlError};
 use uv_warnings::warn_user;
 
-pub use crate::trusted_publishing::TrustedPublishingToken;
+use crate::trusted_publishing::TrustedPublishingService;
 use crate::trusted_publishing::pypi::PyPIPublishingService;
-use crate::trusted_publishing::{TrustedPublishingError, TrustedPublishingService};
+pub use crate::trusted_publishing::{TrustedPublishingError, TrustedPublishingToken};
 
 #[derive(Error, Debug)]
 pub enum PublishError {
-    #[error("The publish path is not a valid glob pattern: `{0}`")]
+    #[error("The publish path `{0}` is not a valid glob pattern")]
     Pattern(String, #[source] PatternError),
     /// [`GlobError`] is a wrapped io error.
     #[error(transparent)]
@@ -61,18 +62,16 @@ pub enum PublishError {
     NoFiles,
     #[error(transparent)]
     Fmt(#[from] fmt::Error),
-    #[error("File is neither a wheel nor a source distribution: `{}`", _0.user_display())]
+    #[error("File is neither a wheel nor a source distribution: {}", _0.user_display())]
     InvalidFilename(PathBuf),
-    #[error("Failed to publish: `{}`", _0.user_display())]
+    #[error("Failed to publish: {}", _0.user_display())]
     PublishPrepare(PathBuf, #[source] Box<PublishPrepareError>),
     #[error("Failed to publish `{}` to `{}`", _0.user_display(), _1)]
-    PublishSend(
-        PathBuf,
-        Box<DisplaySafeUrl>,
-        #[source] Box<PublishSendError>,
-    ),
+    PublishSend(PathBuf, Box<SafeUrl>, #[source] Box<PublishSendError>),
     #[error("Failed to obtain token for trusted publishing")]
     TrustedPublishing(#[from] Box<TrustedPublishingError>),
+    #[error("Cannot generate PyPI Publish attestations because trusted publishing is disabled")]
+    AttestationsWithTrustedPublishingDisabled,
     #[error("{0} are not allowed when using trusted publishing")]
     MixedCredentials(String),
     #[error("Failed to query check URL")]
@@ -80,7 +79,7 @@ pub enum PublishError {
     #[error(transparent)]
     ClientBuild(#[from] ClientBuildError),
     #[error(
-        "Local file and index file do not match for {filename}. \
+        "Local file and index file do not match for `{filename}`. \
         Local: {hash_algorithm}={local}, Remote: {hash_algorithm}={remote}"
     )]
     HashMismatch {
@@ -89,10 +88,12 @@ pub enum PublishError {
         local: String,
         remote: String,
     },
-    #[error("Hash is missing in index for {0}")]
+    #[error("Hash is missing in index for `{0}`")]
     MissingHash(Box<DistFilename>),
     #[error(transparent)]
     RetryParsing(#[from] RetryParsingError),
+    #[error(transparent)]
+    CredentialsPrompt(#[from] CredentialsPromptError),
 }
 
 /// Failure to get the metadata for a specific file.
@@ -106,22 +107,70 @@ pub enum PublishPrepareError {
     Metadata(#[from] uv_metadata::Error),
     #[error("Failed to read metadata")]
     Metadata23(#[from] MetadataError),
-    #[error("Only files ending in `.tar.gz` are valid source distributions: `{0}`")]
+    #[error("Only files ending in `.tar.gz` are valid source distributions: {0}")]
     InvalidExtension(SourceDistFilename),
-    #[error("No PKG-INFO file found")]
+    #[error("No `PKG-INFO` file found")]
     MissingPkgInfo,
-    #[error("Multiple PKG-INFO files found: `{0}`")]
-    MultiplePkgInfo(String),
+    #[error("Multiple `PKG-INFO` files found: {}", .0.iter().map(|path| format!("`{path}`")).join(", "))]
+    MultiplePkgInfo(Vec<String>),
     #[error("Failed to decode source distribution")]
     Decode(#[source] tar_codec::DecodeError),
-    #[error("Failed to read: `{0}`")]
+    #[error("Failed to read: {0}")]
     Read(String, #[source] tar_codec::DecodeError),
-    #[error(transparent)]
-    TokioTar(io::Error),
-    #[error("Failed to read: `{0}`")]
-    TokioTarRead(String, #[source] io::Error),
-    #[error("Invalid PEP 740 attestation (not JSON): `{0}`")]
+    #[error("Invalid PEP 740 attestation (not JSON): {0}")]
     InvalidAttestation(PathBuf, #[source] serde_json::Error),
+    #[error("Failed to sign the PyPI Publish attestation")]
+    Signing(#[from] attestations::AttestationError),
+}
+
+impl PublishPrepareError {
+    /// Whether preparation failed because the distribution or its attestation is invalid.
+    pub fn is_validation_failure(&self) -> bool {
+        match self {
+            Self::Metadata23(_)
+            | Self::InvalidExtension(_)
+            | Self::MissingPkgInfo
+            | Self::MultiplePkgInfo(_)
+            | Self::InvalidAttestation(..) => true,
+            Self::Metadata(uv_metadata::Error::Io(err)) => is_archive_validation_failure(err),
+            Self::Metadata(err) => is_archive_validation_failure(err),
+            Self::Decode(err) | Self::Read(_, err) => is_archive_validation_failure(err),
+            Self::Io(err) => err.kind() == io::ErrorKind::InvalidData,
+            Self::InvalidHeaderValue(_) | Self::Signing(_) => false,
+        }
+    }
+}
+
+/// Archive decoders can wrap both malformed input and failures reading from disk.
+fn is_archive_validation_failure(mut error: &(dyn std::error::Error + 'static)) -> bool {
+    loop {
+        if let Some(err) = error.downcast_ref::<io::Error>() {
+            // `Take::seek` returns a bare `InvalidInput` for out-of-bounds offsets.
+            // A seek error from `fs_err::File` carries the underlying filesystem error.
+            if err.kind() == io::ErrorKind::InvalidInput {
+                return err.raw_os_error().is_none() && err.get_ref().is_none();
+            }
+            // The tar and DEFLATE decoders also use `Other` for malformed data.
+            if err.raw_os_error().is_some()
+                || !matches!(
+                    err.kind(),
+                    io::ErrorKind::InvalidData
+                        | io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::Other
+                )
+            {
+                return false;
+            }
+            if let Some(inner) = err.get_ref() {
+                error = inner;
+                continue;
+            }
+        }
+        let Some(source) = error.source() else {
+            return true;
+        };
+        error = source;
+    }
 }
 
 /// Failure in or after (HTTP) transport for a specific file.
@@ -155,7 +204,7 @@ pub enum PublishSendError {
     #[error("Request was redirected, but location header is not a UTF-8 string")]
     RedirectLocationInvalidStr(#[source] ToStrError),
     #[error("Request was redirected, but location header is not a URL")]
-    RedirectInvalidLocation(#[source] DisplaySafeUrlError),
+    RedirectInvalidLocation(#[source] SafeUrlError),
 }
 
 pub trait Reporter: Send + Sync + 'static {
@@ -260,6 +309,7 @@ impl PreparedDistribution {
     async fn read_metadata(
         &self,
         reporter: Arc<impl Reporter>,
+        signing_client: Option<&ClientWithMiddleware>,
     ) -> Result<(FormMetadata, Option<String>, u64), PublishError> {
         let size = fs_err::tokio::metadata(&self.file)
             .await
@@ -273,16 +323,39 @@ impl PreparedDistribution {
         reporter.on_validation_start(&self.filename, size)?;
 
         let metadata: Result<_, PublishPrepareError> = async {
+            let [sha256, blake2b] = hash_file(
+                &self.file,
+                &self.filename,
+                [
+                    Hasher::from(HashAlgorithm::Sha256),
+                    Hasher::from(HashAlgorithm::Blake2b256),
+                ],
+                reporter,
+            )
+            .await?;
+            let metadata = metadata(&self.file, &self.filename).await?;
             let form_metadata =
-                FormMetadata::read_from_file(&self.file, &self.filename, reporter).await?;
+                FormMetadata::from_metadata(metadata, &self.filename, &sha256, &blake2b);
             let mut attestations = Vec::with_capacity(self.attestations.len());
             for attestation_path in &self.attestations {
                 let contents = fs_err::tokio::read_to_string(attestation_path).await?;
-                // Only validate that attestations are JSON; their interior structure is not checked.
                 let attestation =
                     serde_json::from_str::<serde_json::Value>(&contents).map_err(|err| {
                         PublishPrepareError::InvalidAttestation(attestation_path.clone(), err)
                     })?;
+                attestations.push(attestation);
+            }
+            // Warehouse accepts only one attestation per predicate type. We use the filename
+            // to avoid duplicates and expect the index to validate the supplied attestation.
+            if let Some(client) = signing_client
+                && !self.attestations.iter().any(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.ends_with(".publish.attestation"))
+                })
+            {
+                let attestation =
+                    attestations::generate_attestation(client, &self.raw_filename, &sha256).await?;
                 attestations.push(attestation);
             }
             // PEP 740 specifies the `attestations` field as a JSON array of attestation objects.
@@ -315,11 +388,13 @@ struct CheckUrlClient<'a> {
 /// perform cleanup.
 #[must_use = "publishing sessions must be finalized after use"]
 pub struct PublishSession<'a> {
-    publish_url: DisplaySafeUrl,
+    publish_url: SafeUrl,
     credentials: PublishingCredentials,
+    credentials_prompt: Option<CredentialsPrompt>,
     upload_client: &'a BaseClient,
     oidc_client: &'a BaseClient,
     retry_policy: ExponentialBackoff,
+    signing_client: Option<ClientWithMiddleware>,
     check_url_client: Option<CheckUrlClient<'a>>,
     download_concurrency: Semaphore,
 }
@@ -402,7 +477,8 @@ impl PublishSendError {
     ///       instead. See https://test.pypi.org/help/#apitoken and https://test.pypi.org/help/#trusted-publishers
     /// ```
     fn extract_error_message(body: String, content_type: Option<&str>) -> String {
-        if content_type == Some("application/json") {
+        if content_type.is_some_and(|content_type| is_media_type(content_type, "application/json"))
+        {
             #[derive(Deserialize)]
             struct ErrorBody {
                 code: String,
@@ -422,7 +498,7 @@ impl PublishSendError {
 /// Given a list of paths (which may contain globs), unroll them into
 /// a flat, unique list of files. Files are returned in a stable
 /// but unspecified order.
-fn unroll_paths(paths: Vec<String>) -> Result<Vec<PathBuf>, PublishError> {
+fn unroll_paths(paths: impl IntoIterator<Item = String>) -> Result<Vec<PathBuf>, PublishError> {
     let mut files = BTreeSet::default();
     for path in paths {
         for file in glob(&path).map_err(|err| PublishError::Pattern(path.clone(), err))? {
@@ -472,7 +548,7 @@ fn group_files(files: Vec<PathBuf>, no_attestations: bool) -> Vec<PreparedDistri
                 .push(file);
         } else {
             let Some(dist_filename) = DistFilename::try_from_normalized_filename(&filename) else {
-                debug!("Not a distribution filename: `{filename}`");
+                debug!("Not a distribution filename: {filename}");
                 // I've never seen these in upper case
                 #[expect(clippy::case_sensitive_file_extension_comparisons)]
                 if filename.ends_with(".whl")
@@ -484,7 +560,7 @@ fn group_files(files: Vec<PathBuf>, no_attestations: bool) -> Vec<PreparedDistri
                 {
                     warn_user!(
                         "Skipping file that looks like a distribution, \
-                        but is not a valid distribution filename: `{}`",
+                        but is not a valid distribution filename: {}",
                         file.user_display()
                     );
                 }
@@ -533,7 +609,7 @@ pub async fn check_trusted_publishing(
     password: Option<&str>,
     keyring_provider: KeyringProviderType,
     trusted_publishing: TrustedPublishing,
-    registry: &DisplaySafeUrl,
+    registry: &SafeUrl,
     client: &BaseClient,
 ) -> Result<TrustedPublishResult, PublishError> {
     match trusted_publishing {
@@ -599,13 +675,20 @@ pub async fn check_trusted_publishing(
     }
 }
 
+/// Whether the destination is one of PyPI's public upload services.
+fn is_public_pypi(url: &SafeUrl) -> bool {
+    url.scheme() == "https"
+        && url.port().is_none()
+        && matches!(url.host_str(), Some("upload.pypi.org" | "test.pypi.org"))
+}
+
 impl<'a> PublishSession<'a> {
     /// Start a session with resolved credentials and configured HTTP clients.
     ///
     /// The retry policy applies to streaming uploads, whose client must have automatic retries
     /// and redirects disabled. The OIDC client uses its own retry and timeout settings.
     pub fn new(
-        publish_url: DisplaySafeUrl,
+        publish_url: SafeUrl,
         credentials: PublishingCredentials,
         upload_client: &'a BaseClient,
         oidc_client: &'a BaseClient,
@@ -614,13 +697,44 @@ impl<'a> PublishSession<'a> {
         Self {
             publish_url,
             credentials,
+            credentials_prompt: None,
             upload_client,
             oidc_client,
             retry_policy,
+            signing_client: None,
             check_url_client: None,
             // Check URL requests are made one at a time against a single index.
             download_concurrency: Semaphore::new(1),
         }
+    }
+
+    /// Configure an interactive fallback for rejected credentials discovered by the middleware.
+    ///
+    /// Share the upload client's [`CredentialsPrompt`] to reuse entered credentials and avoid
+    /// prompting again if they are rejected. Explicit publishing credentials are never replaced.
+    pub fn with_credentials_prompt(mut self, prompt: CredentialsPrompt) -> Self {
+        self.credentials_prompt = Some(prompt);
+        self
+    }
+
+    /// Configure signing after resolving the upload credentials. Warehouse verifies attestations
+    /// against the Trusted Publisher that minted those credentials. For other indexes, require
+    /// explicit opt-in before sending potentially private distribution details to Sigstore.
+    pub fn configure_attestations(&mut self, mode: Attestations) -> Result<(), PublishError> {
+        let trusted = matches!(
+            self.credentials,
+            PublishingCredentials::TrustedPublishing(_)
+        );
+        let sign = match mode {
+            Attestations::Never => false,
+            Attestations::Automatic => trusted && is_public_pypi(&self.publish_url),
+            Attestations::Always if !trusted => {
+                return Err(PublishError::AttestationsWithTrustedPublishingDisabled);
+            }
+            Attestations::Always => true,
+        };
+        self.signing_client = sign.then(|| self.oidc_client.for_all_hosts());
+        Ok(())
     }
 
     /// Configure the index used to skip existing distributions and detect raced uploads.
@@ -644,7 +758,7 @@ impl<'a> PublishSession<'a> {
     /// This only collects paths. Hashing and content validation happen in [`Self::upload`]
     /// or [`Self::dry_run`], after the caller has checked whether the file can be skipped.
     pub fn prepare(
-        paths: Vec<String>,
+        paths: impl IntoIterator<Item = String>,
         no_attestations: bool,
     ) -> Result<Vec<PreparedDistribution>, PublishError> {
         let mut distributions = group_files(unroll_paths(paths)?, no_attestations);
@@ -665,7 +779,8 @@ impl<'a> PublishSession<'a> {
         prepared: &PreparedDistribution,
         reporter: Arc<impl Reporter>,
     ) -> Result<(), PublishError> {
-        prepared.read_metadata(reporter).await?;
+        // Never write to the public transparency log during a dry run.
+        prepared.read_metadata(reporter, None).await?;
         Ok(())
     }
 
@@ -679,7 +794,9 @@ impl<'a> PublishSession<'a> {
         prepared: PreparedDistribution,
         reporter: Arc<impl Reporter>,
     ) -> Result<UploadOutcome, PublishError> {
-        let (form_metadata, attestations, size) = prepared.read_metadata(reporter.clone()).await?;
+        let (form_metadata, attestations, size) = prepared
+            .read_metadata(reporter.clone(), self.signing_client.as_ref())
+            .await?;
         reporter.on_upload_ready(&prepared.filename, size)?;
 
         let mut n_past_redirections = 0;
@@ -702,6 +819,18 @@ impl<'a> PublishSession<'a> {
                 })?;
 
             let result = request.send().await;
+
+            // Keep credentials entered by the middleware for retries and subsequent files.
+            if let PublishingCredentials::Supplied(credentials) = &mut self.credentials
+                && credentials.is_empty()
+                && let Some(prompted) = self
+                    .credentials_prompt
+                    .as_ref()
+                    .and_then(CredentialsPrompt::credentials)
+            {
+                *credentials = prompted.clone();
+            }
+
             let response = match result {
                 Ok(response) => {
                     // When the user accidentally uses https://test.pypi.org/legacy (no slash) as publish URL, we
@@ -739,7 +868,7 @@ impl<'a> PublishSession<'a> {
                                     PublishSendError::RedirectLocationInvalidStr(err).into(),
                                 )
                             })?;
-                        current_registry = DisplaySafeUrl::parse(location).map_err(|err| {
+                        current_registry = SafeUrl::parse(location).map_err(|err| {
                             PublishError::PublishSend(
                                 prepared.file.clone(),
                                 current_registry.clone().into(),
@@ -783,6 +912,20 @@ impl<'a> PublishSession<'a> {
                     ));
                 }
             };
+
+            if matches!(
+                response.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ) && let PublishingCredentials::Supplied(credentials) = &mut self.credentials
+                && credentials.is_empty()
+                && let Some(prompt) = &self.credentials_prompt
+                && prompt.credentials().is_none()
+                && let Some(prompted) = prompt.prompt().await?
+            {
+                // Reopen the streaming body, reusing the metadata and hashes already computed.
+                *credentials = prompted;
+                continue;
+            }
 
             return match Self::handle_response(&current_registry, response).await {
                 Ok(()) => {
@@ -837,7 +980,8 @@ impl<'a> PublishSession<'a> {
             return Ok(false);
         };
 
-        // Avoid using the PyPI 10min default cache.
+        // PyPI lets us cache the package listing for 10 minutes. Refresh it now so a cached
+        // response from before the upload can't hide a newly uploaded file.
         let cache_refresh = (*cache)
             .clone()
             .with_refresh(Refresh::from_args(None, vec![filename.name().clone()]));
@@ -846,7 +990,7 @@ impl<'a> PublishSession<'a> {
             .cache(cache_refresh)
             .wrap_existing(self.upload_client)?;
 
-        debug!("Checking for {filename} in the registry");
+        debug!("Checking for `{filename}` in the registry");
         let response = match registry_client
             .simple_detail(
                 filename.name(),
@@ -862,7 +1006,7 @@ impl<'a> PublishSession<'a> {
                     uv_client::ErrorKind::RemotePackageNotFound(_) => {
                         // The package doesn't exist, so we can't have uploaded it.
                         warn!(
-                            "Package not found in the registry; skipping upload check for {filename}"
+                            "Package not found in the registry; skipping upload check for `{filename}`"
                         );
                         Ok(false)
                     }
@@ -909,7 +1053,7 @@ impl<'a> PublishSession<'a> {
             })?;
             if &local_hash == remote_hash {
                 debug!(
-                    "Found {filename} in the registry with matching hash {}",
+                    "Found `{filename}` in the registry with matching hash {}",
                     remote_hash.digest()
                 );
                 Ok(true)
@@ -955,7 +1099,7 @@ async fn hash_file<const COUNT: usize>(
     reporter: Arc<impl Reporter>,
 ) -> Result<[HashDigest; COUNT], io::Error> {
     let path = path.as_ref().to_path_buf();
-    debug!("Hashing {}", path.user_display());
+    debug!("Hashing `{}`", path.user_display());
     let filename = filename.clone();
 
     // Read and hash the file in one blocking task, instead of dispatching each read separately.
@@ -988,65 +1132,11 @@ async fn hash_file<const COUNT: usize>(
 
 // Not in `uv-metadata` because we only support tar files here.
 async fn source_dist_pkg_info(file: &Path) -> Result<Vec<u8>, PublishPrepareError> {
-    if uv_preview::is_enabled(PreviewFeature::TarCodec) {
-        source_dist_pkg_info_tar_codec(file).await
-    } else {
-        source_dist_pkg_info_tokio_tar(file).await
-    }
-}
-
-async fn source_dist_pkg_info_tokio_tar(file: &Path) -> Result<Vec<u8>, PublishPrepareError> {
     let reader = BufReader::new(File::open(&file).await?);
     let decoded = async_compression::tokio::bufread::GzipDecoder::new(reader);
-    let mut archive = tokio_tar::Archive::new(decoded);
-    let mut pkg_infos: Vec<(PathBuf, Vec<u8>)> = archive
-        .entries()
-        .map_err(PublishPrepareError::TokioTar)?
-        .map_err(PublishPrepareError::TokioTar)
-        .try_filter_map(async |mut entry| {
-            let path = entry
-                .path()
-                .map_err(PublishPrepareError::TokioTar)?
-                .to_path_buf();
-            let mut components = path.components();
-            let Some(_top_level) = components.next() else {
-                return Ok(None);
-            };
-            let Some(pkg_info) = components.next() else {
-                return Ok(None);
-            };
-            if components.next().is_some() || pkg_info.as_os_str() != "PKG-INFO" {
-                return Ok(None);
-            }
-            let mut buffer = Vec::new();
-            // We have to read while iterating or the entry is empty as we're beyond it in the file.
-            entry.read_to_end(&mut buffer).await.map_err(|err| {
-                PublishPrepareError::TokioTarRead(path.to_string_lossy().to_string(), err)
-            })?;
-            Ok(Some((path, buffer)))
-        })
-        .try_collect()
-        .await?;
-    match pkg_infos.len() {
-        0 => Err(PublishPrepareError::MissingPkgInfo),
-        1 => Ok(pkg_infos.remove(0).1),
-        _ => Err(PublishPrepareError::MultiplePkgInfo(
-            pkg_infos
-                .iter()
-                .map(|(path, _buffer)| path.to_string_lossy())
-                .join(", "),
-        )),
-    }
-}
-
-async fn source_dist_pkg_info_tar_codec(file: &Path) -> Result<Vec<u8>, PublishPrepareError> {
-    let reader = BufReader::new(File::open(&file).await?);
-    let decoded = async_compression::tokio::bufread::GzipDecoder::new(reader);
-    // TODO(ww): Consider allowing vendor pax extensions while parsing here?
-    // We shouldn't encounter those with any normal Python build backend, but users
-    // can supply arbitrary dists so we may have to loosen here until PyPI itself
-    // restricts further.
-    let mut members = TarArchive::new(decoded).members();
+    let mut members = TarArchive::new(decoded)
+        .with_policy(tar_decode_policy())
+        .members();
     let mut pkg_infos = Vec::new();
 
     while let Some(member) = members.next().await.map_err(PublishPrepareError::Decode)? {
@@ -1080,7 +1170,7 @@ async fn source_dist_pkg_info_tar_codec(file: &Path) -> Result<Vec<u8>, PublishP
         0 => Err(PublishPrepareError::MissingPkgInfo),
         1 => Ok(pkg_infos.remove(0).1),
         _ => Err(PublishPrepareError::MultiplePkgInfo(
-            pkg_infos.iter().map(|(path, _buffer)| path).join(", "),
+            pkg_infos.into_iter().map(|(path, _buffer)| path).collect(),
         )),
     }
 }
@@ -1099,7 +1189,10 @@ async fn metadata(file: &Path, filename: &DistFilename) -> Result<Metadata23, Pu
             let file = file.to_path_buf();
             let wheel = wheel.clone();
             return tokio::task::spawn_blocking(move || {
-                let reader = io::BufReader::new(fs_err::File::open(file)?);
+                let file = fs_err::File::open(file)?;
+                let size = file.metadata()?.len();
+                // Reject invalid ZIP offsets before seeking on the underlying file.
+                let reader = io::BufReader::new(file).take(size);
                 let contents = read_archive_metadata(&wheel, reader)?;
                 Ok(Metadata23::parse(&contents)?)
             })
@@ -1114,35 +1207,6 @@ async fn metadata(file: &Path, filename: &DistFilename) -> Result<Metadata23, Pu
 struct FormMetadata(Vec<(&'static str, String)>);
 
 impl FormMetadata {
-    /// Collect the non-file fields for the multipart request from the package METADATA.
-    ///
-    /// Reference implementation: <https://github.com/pypi/warehouse/blob/d2c36d992cf9168e0518201d998b2707a3ef1e72/warehouse/forklift/legacy.py#L1376-L1430>
-    async fn read_from_file(
-        file: &Path,
-        filename: &DistFilename,
-        reporter: Arc<impl Reporter>,
-    ) -> Result<Self, PublishPrepareError> {
-        let [sha256_hash, blake2b_hash] = hash_file(
-            file,
-            filename,
-            [
-                Hasher::from(HashAlgorithm::Sha256),
-                Hasher::from(HashAlgorithm::Blake2b256),
-            ],
-            reporter,
-        )
-        .await?;
-
-        let metadata = metadata(file, filename).await?;
-
-        Ok(Self::from_metadata(
-            metadata,
-            filename,
-            &sha256_hash,
-            &blake2b_hash,
-        ))
-    }
-
     fn from_metadata(
         metadata: Metadata23,
         filename: &DistFilename,
@@ -1272,7 +1336,7 @@ impl PublishSession<'_> {
         prepared: &PreparedDistribution,
         form_metadata: &FormMetadata,
         attestations: Option<&str>,
-        registry: &DisplaySafeUrl,
+        registry: &SafeUrl,
         reporter: Arc<impl Reporter>,
     ) -> Result<(RequestBuilder<'_>, usize), PublishPrepareError> {
         let credentials = self.credentials.as_credentials();
@@ -1316,7 +1380,7 @@ impl PublishSession<'_> {
         let mut request = self
             .upload_client
             .for_host(&url)
-            .post(Url::from(url))
+            .post(url)
             .multipart(form)
             // Ask PyPI for a structured error messages instead of HTML-markup error messages.
             // For other registries, we ask them to return plain text over HTML. See
@@ -1344,7 +1408,7 @@ impl PublishSession<'_> {
 
     /// Log response information and map response to an error variant if not successful.
     async fn handle_response(
-        registry: &DisplaySafeUrl,
+        registry: &SafeUrl,
         response: Response,
     ) -> Result<(), PublishSendError> {
         let status_code = response.status();
@@ -1394,7 +1458,9 @@ impl PublishSession<'_> {
         }
 
         // Try to parse as RFC 9457 Problem Details.
-        if content_type.as_deref() == Some(ProblemDetails::CONTENT_TYPE)
+        if content_type
+            .as_deref()
+            .is_some_and(|content_type| is_media_type(content_type, ProblemDetails::CONTENT_TYPE))
             && let Some(problem) = ProblemDetails::try_from_response_body(upload_error.as_bytes())
             && let Some(description) = problem.description()
         {
@@ -1418,33 +1484,34 @@ impl PublishSession<'_> {
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
+    use std::io;
     use std::path::PathBuf;
     use std::sync::Arc;
 
     use async_compression::tokio::write::GzipEncoder;
     use insta::{allow_duplicates, assert_debug_snapshot, assert_snapshot};
     use itertools::Itertools;
+    use reqwest::StatusCode;
     use tar_codec::{ArchiveBuilder as _, EntryMetadata, TarEncoder};
     use tempfile::NamedTempFile;
     use tokio::io::AsyncWriteExt as _;
-    use uv_auth::Credentials;
+    use uv_auth::{Credentials, CredentialsPrompt, CredentialsPromptError};
     use uv_client::{AuthIntegration, BaseClient, BaseClientBuilder, RedirectPolicy};
     use uv_distribution_filename::DistFilename;
-    use uv_preview::PreviewFeature;
+    use uv_metadata::read_archive_metadata;
     use uv_pypi_types::{HashDigest, Metadata23};
-    use uv_redacted::DisplaySafeUrl;
+    use uv_redacted::SafeUrl;
 
     use crate::{
-        FormMetadata, PublishError, PublishOutcome, PublishPrepareError, PublishSession,
-        PublishingCredentials, Reporter, UploadOutcome, group_files, source_dist_pkg_info,
+        FormMetadata, PublishError, PublishOutcome, PublishPrepareError, PublishSendError,
+        PublishSession, PublishingCredentials, Reporter, UploadOutcome, group_files,
+        source_dist_pkg_info,
     };
     use uv_errors::{ErrorOptions, Hints, write_error_chain_with_options};
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{basic_auth, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     struct DummyReporter;
-
-    const TAR_BACKENDS: &[&[PreviewFeature]] = &[&[], &[PreviewFeature::TarCodec]];
 
     impl Reporter for DummyReporter {
         fn on_progress(&self, _name: &str, _id: usize) {}
@@ -1458,6 +1525,40 @@ mod tests {
         }
         fn on_hash_progress(&self, _id: usize, _inc: u64) {}
         fn on_hash_complete(&self, _id: usize) {}
+    }
+
+    /// A write-only file makes the ZIP reader wrap a filesystem error during metadata discovery.
+    #[test]
+    fn wheel_metadata_read_error() -> Result<(), Box<dyn std::error::Error>> {
+        let file = NamedTempFile::new()?;
+        file.as_file().set_len(64)?;
+        let write_only = fs_err::OpenOptions::new().write(true).open(file.path())?;
+        let filename = "example-1.0-py3-none-any.whl".parse()?;
+        let err = read_archive_metadata(&filename, io::BufReader::new(write_only))
+            .expect_err("reading a write-only file should fail");
+        assert!(!PublishPrepareError::from(err).is_validation_failure());
+        Ok(())
+    }
+
+    /// A corrupt ZIP64 locator can request a seek beyond the filesystem's offset range.
+    #[tokio::test]
+    async fn wheel_invalid_zip64_offset() -> io::Result<()> {
+        // A 20-byte ZIP64 locator followed by a 22-byte end-of-central-directory record.
+        let mut archive = [0u8; 42];
+        archive[..4].copy_from_slice(b"PK\x06\x07");
+        archive[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        archive[16..20].copy_from_slice(&1u32.to_le_bytes());
+        archive[20..24].copy_from_slice(b"PK\x05\x06");
+
+        let file = NamedTempFile::new()?;
+        fs_err::write(file.path(), archive)?;
+        let filename =
+            DistFilename::try_from_normalized_filename("example-1.0-py3-none-any.whl").unwrap();
+        let err = super::metadata(file.path(), &filename)
+            .await
+            .expect_err("the ZIP64 offset is outside the archive");
+        assert!(err.is_validation_failure(), "{err:?}");
+        Ok(())
     }
 
     async fn source_dist(entries: &[(&str, &[u8])]) -> NamedTempFile {
@@ -1492,28 +1593,22 @@ mod tests {
         ])
         .await;
 
-        for features in TAR_BACKENDS {
-            let _preview = uv_preview::test::with_features(features);
-            assert_eq!(
-                source_dist_pkg_info(file.path())
-                    .await
-                    .expect("top-level PKG-INFO should be read"),
-                expected
-            );
-        }
+        assert_eq!(
+            source_dist_pkg_info(file.path())
+                .await
+                .expect("top-level PKG-INFO should be read"),
+            expected
+        );
     }
 
     #[tokio::test]
     async fn source_dist_pkg_info_requires_a_file() {
         let file = source_dist(&[("example-1.0/nested/PKG-INFO", b"ignored")]).await;
 
-        for features in TAR_BACKENDS {
-            let _preview = uv_preview::test::with_features(features);
-            assert_matches!(
-                source_dist_pkg_info(file.path()).await,
-                Err(PublishPrepareError::MissingPkgInfo)
-            );
-        }
+        assert_matches!(
+            source_dist_pkg_info(file.path()).await,
+            Err(PublishPrepareError::MissingPkgInfo)
+        );
     }
 
     #[tokio::test]
@@ -1524,17 +1619,14 @@ mod tests {
         ])
         .await;
 
-        for features in TAR_BACKENDS {
-            let _preview = uv_preview::test::with_features(features);
-            assert_matches!(
-                source_dist_pkg_info(file.path()).await,
-                Err(PublishPrepareError::MultiplePkgInfo(paths))
-                    if paths == "example-1.0/PKG-INFO, other-1.0/PKG-INFO"
-            );
-        }
+        assert_matches!(
+            source_dist_pkg_info(file.path()).await,
+            Err(PublishPrepareError::MultiplePkgInfo(paths))
+                if paths == ["example-1.0/PKG-INFO", "other-1.0/PKG-INFO"]
+        );
     }
 
-    fn test_session(registry: DisplaySafeUrl, client: &BaseClient) -> PublishSession<'_> {
+    fn test_session(registry: SafeUrl, client: &BaseClient) -> PublishSession<'_> {
         PublishSession::new(
             registry,
             PublishingCredentials::Supplied(Credentials::basic(
@@ -1560,8 +1652,8 @@ mod tests {
             .build()
             .expect("failed to build base client");
 
-        let registry = DisplaySafeUrl::parse(&format!("{}/final", mock_server.uri()))
-            .expect("Valid registry URL");
+        let registry =
+            SafeUrl::parse(&format!("{}/final", mock_server.uri())).expect("Valid registry URL");
         let mut session = test_session(registry, &client);
         let prepared = preparation.pop().expect("Distribution should be found");
         let result = session.upload(prepared, Arc::new(DummyReporter)).await;
@@ -1914,12 +2006,11 @@ mod tests {
             .retries(0)
             .build()
             .expect("Failed to build client");
-        let registry =
-            DisplaySafeUrl::parse("https://example.org/upload").expect("Valid registry URL");
+        let registry = SafeUrl::parse("https://example.org/upload").expect("Valid registry URL");
         let session = test_session(registry, &client);
         let prepared = preparation.pop().expect("Distribution should be found");
         let (form_metadata, attestations, _) = prepared
-            .read_metadata(Arc::new(DummyReporter))
+            .read_metadata(Arc::new(DummyReporter), None)
             .await
             .expect("Failed to read upload metadata");
 
@@ -2043,12 +2134,11 @@ mod tests {
             .retries(0)
             .build()
             .expect("Failed to build client");
-        let registry =
-            DisplaySafeUrl::parse("https://example.org/upload").expect("Valid registry URL");
+        let registry = SafeUrl::parse("https://example.org/upload").expect("Valid registry URL");
         let session = test_session(registry, &client);
         let prepared = preparation.pop().expect("Distribution should be found");
         let (form_metadata, attestations, _) = prepared
-            .read_metadata(Arc::new(DummyReporter))
+            .read_metadata(Arc::new(DummyReporter), None)
             .await
             .expect("Failed to read upload metadata");
 
@@ -2194,6 +2284,170 @@ mod tests {
             .finalize(PublishOutcome::DryRun)
             .await
             .expect("Finalization failed");
+    }
+
+    /// Entered credentials must survive cache updates for subsequent files. If they are rejected,
+    /// the upload must terminate without another authentication retry.
+    #[tokio::test]
+    async fn upload_rejected_prompt_credentials() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(basic_auth("reader", "read-password"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(basic_auth("writer", "secret"))
+            .respond_with(ResponseTemplate::new(200))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(basic_auth("writer", "secret"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let registry = SafeUrl::parse(&server.uri()).expect("Valid registry URL");
+        let prompt = CredentialsPrompt::new(|| {
+            Ok(Some(Credentials::basic(
+                Some("writer".to_string()),
+                Some("secret".to_string()),
+            )))
+        });
+        let client_builder = BaseClientBuilder::default()
+            .auth_integration(AuthIntegration::OnlyAuthenticated)
+            .credentials_prompt(prompt.clone())
+            .retries(0);
+        client_builder.store_credentials(
+            &registry,
+            Credentials::basic(
+                Some("reader".to_string()),
+                Some("read-password".to_string()),
+            ),
+        );
+        let client = client_builder.build().expect("Client should build");
+        let mut session = PublishSession::new(
+            registry,
+            PublishingCredentials::Supplied(Credentials::basic(None, None)),
+            &client,
+            &client,
+            client.retry_policy(),
+        )
+        .with_credentials_prompt(prompt);
+        let prepared = PublishSession::prepare(
+            vec!["../../test/links/ok-1.0.0-py3-none-any.whl".to_string()],
+            false,
+        )
+        .expect("Distribution should be found")
+        .pop()
+        .expect("One distribution");
+
+        assert_matches!(
+            session
+                .upload(prepared, Arc::new(DummyReporter))
+                .await
+                .expect("Prompted credentials should authenticate the upload"),
+            UploadOutcome::Uploaded
+        );
+
+        // The next file's index check can reload read credentials into the shared cache.
+        client_builder.store_credentials(
+            &SafeUrl::parse(&server.uri()).expect("Valid registry URL"),
+            Credentials::basic(
+                Some("reader".to_string()),
+                Some("read-password".to_string()),
+            ),
+        );
+        let prepared = PublishSession::prepare(
+            vec!["../../test/links/ok-2.0.0-py3-none-any.whl".to_string()],
+            false,
+        )
+        .expect("Distribution should be found")
+        .pop()
+        .expect("One distribution");
+
+        let err = session
+            .upload(prepared, Arc::new(DummyReporter))
+            .await
+            .expect_err("Prompted credentials should be rejected");
+        assert_matches!(err, PublishError::PublishSend(_, _, err)
+            if matches!(*err, PublishSendError::Status(StatusCode::UNAUTHORIZED, _)));
+        assert_eq!(
+            server
+                .received_requests()
+                .await
+                .expect("Recorded requests")
+                .len(),
+            3
+        );
+        session
+            .finalize(PublishOutcome::Failed)
+            .await
+            .expect("Finalization should succeed");
+    }
+
+    /// Supplying a username explicitly must not allow an interactive replacement on rejection.
+    #[tokio::test]
+    async fn upload_rejected_explicit_username() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(basic_auth("writer", ""))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let registry = SafeUrl::parse(&server.uri()).expect("Valid registry URL");
+        let prompt = CredentialsPrompt::new(|| {
+            Err(CredentialsPromptError::ReadUsername(io::Error::other(
+                "Unexpected prompt",
+            )))
+        });
+        let client = BaseClientBuilder::default()
+            .auth_integration(AuthIntegration::OnlyAuthenticated)
+            .credentials_prompt(prompt.clone())
+            .retries(0)
+            .build()
+            .expect("Client should build");
+        let mut session = PublishSession::new(
+            registry,
+            PublishingCredentials::Supplied(Credentials::basic(Some("writer".to_string()), None)),
+            &client,
+            &client,
+            client.retry_policy(),
+        )
+        .with_credentials_prompt(prompt);
+        let prepared = PublishSession::prepare(
+            vec!["../../test/links/ok-1.0.0-py3-none-any.whl".to_string()],
+            false,
+        )
+        .expect("Distribution should be found")
+        .pop()
+        .expect("One distribution");
+
+        let err = session
+            .upload(prepared, Arc::new(DummyReporter))
+            .await
+            .expect_err("Explicit username should be rejected");
+        assert_matches!(err, PublishError::PublishSend(_, _, err)
+            if matches!(*err, PublishSendError::Status(StatusCode::UNAUTHORIZED, _)));
+        assert_eq!(
+            server
+                .received_requests()
+                .await
+                .expect("Recorded requests")
+                .len(),
+            1
+        );
+        session
+            .finalize(PublishOutcome::Failed)
+            .await
+            .expect("Finalization should succeed");
     }
 
     #[tokio::test]

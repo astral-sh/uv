@@ -3,9 +3,10 @@
 use std::path::{Path, PathBuf};
 
 use super::{DirhashError, DirhashTree};
+use crate::Error;
 use crate::archive_path::SanitizedArchivePath;
 
-const DIRECTORY_DIGEST_LENGTH: usize = 24;
+const ARCHIVE_DIGEST_LENGTH: usize = 24;
 const BASE36_ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 const BASE36_RADIX: u16 = 36;
 
@@ -18,46 +19,61 @@ pub(crate) enum UnzipOutput {
     },
 }
 
-/// A path-safe encoding of the directory hash of an extracted wheel.
-///
-/// The underlying [`DirhashTree`] includes normalized relative paths, file contents, and empty
-/// directories. It intentionally uses the shared dirhash scheme directly, so executable permissions
-/// are not currently part of the archive identity.
+/// A path-safe digest of an extracted wheel's contents and executable bits.
 ///
 /// The digest is formatted as 24 lowercase base-36 characters, providing approximately 124 bits
 /// of output entropy. Its alphabet is safe for case-insensitive filesystems.
 #[derive(Debug, Clone, Eq, PartialEq)]
-pub struct DirectoryDigest(String);
+pub struct ArchiveDigest(String);
 
-impl DirectoryDigest {
+impl ArchiveDigest {
+    /// Combine the portable dirhash with a separate hash of the executable paths.
+    pub fn new(dirhash: blake3::Hash, files: &[HashedFile]) -> Self {
+        let executables = hash_executable_paths(files);
+
+        // Even a wheel with no executables needs a distinct key, since an archive cached
+        // by dirhash alone may contain executable files.
+        let mut hasher = blake3::Hasher::new_derive_key("uv wheel archive v1");
+        hasher.update(dirhash.as_bytes());
+        hasher.update(executables.as_bytes());
+        Self(encode_digest(&hasher.finalize()))
+    }
+
     /// Return the complete path-safe digest string.
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-impl From<blake3::Hash> for DirectoryDigest {
-    fn from(hash: blake3::Hash) -> Self {
-        Self(encode_digest(&hash))
-    }
-}
-
-impl From<DirectoryDigest> for String {
-    fn from(digest: DirectoryDigest) -> Self {
+impl From<ArchiveDigest> for String {
+    fn from(digest: ArchiveDigest) -> Self {
         digest.0
     }
 }
 
-/// The path and size of an extracted file, without a content hash.
+fn is_windows_executable(path: &Path) -> bool {
+    cfg!(windows)
+        && path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+}
+
+/// An extracted file without a content hash.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct UnhashedFile {
     path: PathBuf,
     size: u64,
+    executable: bool,
 }
 
 impl UnhashedFile {
-    pub(crate) fn new(path: PathBuf, size: u64) -> Self {
-        Self { path, size }
+    pub(crate) fn new(path: PathBuf, size: u64, executable: bool) -> Self {
+        let executable = executable || is_windows_executable(&path);
+        Self {
+            path,
+            size,
+            executable,
+        }
     }
 
     /// Return the path of the extracted file within the archive.
@@ -68,6 +84,11 @@ impl UnhashedFile {
     /// Return the size of the extracted file in bytes.
     pub fn size(&self) -> u64 {
         self.size
+    }
+
+    /// Return whether the archive marks this file executable, or it is a Windows executable.
+    pub fn is_executable(&self) -> bool {
+        self.executable
     }
 }
 
@@ -87,12 +108,7 @@ impl HashedFile {
         digest: blake3::Hash,
         executable: bool,
     ) -> Self {
-        let executable = executable
-            || (cfg!(windows)
-                && path
-                    .as_path()
-                    .extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("exe")));
+        let executable = executable || is_windows_executable(path.as_path());
         Self {
             path,
             size,
@@ -128,6 +144,57 @@ impl HashedFile {
     }
 }
 
+/// A successfully extracted file, or an explicit directory that can affect the digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExtractedEntry {
+    Unhashed(UnhashedFile),
+    Hashed(HashedFile),
+    Directory(SanitizedArchivePath),
+}
+
+/// Validate the copied size and CRC for a file entry.
+pub(super) fn validate_file_entry(
+    path: &Path,
+    copied: u64,
+    expected_size: u64,
+    computed_crc32: u32,
+    expected_crc32: u32,
+) -> Result<(), Error> {
+    if copied != expected_size {
+        return Err(Error::BadUncompressedSize {
+            path: path.to_path_buf(),
+            computed: copied,
+            expected: expected_size,
+        });
+    }
+
+    if computed_crc32 != expected_crc32 {
+        return Err(Error::BadCrc32 {
+            path: path.to_path_buf(),
+            computed: computed_crc32,
+            expected: expected_crc32,
+        });
+    }
+
+    Ok(())
+}
+
+/// Set all executable bits on a private file, as pip does for wheel entries.
+/// See <https://github.com/pypa/pip/blob/3898741e29b7279e7bffe044ecfbe20f6a438b1e/src/pip/_internal/utils/unpacking.py#L88-L100>.
+#[cfg(unix)]
+pub(crate) fn make_executable(path: &Path) -> Result<(), Error> {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+
+    let permissions = fs_err::metadata(path).map_err(Error::Io)?.permissions();
+    if permissions.mode() & 0o111 == 0o111 {
+        return Ok(());
+    }
+
+    fs_err::set_permissions(path, Permissions::from_mode(permissions.mode() | 0o111))
+        .map_err(Error::Io)
+}
+
 /// Build the shared directory hash tree from extracted file and directory entries.
 pub(crate) fn directory_tree_from_extracted<'a>(
     files: &[HashedFile],
@@ -149,6 +216,23 @@ pub(crate) fn directory_tree_from_extracted<'a>(
     Ok(tree)
 }
 
+/// Hash the normalized paths of executable files independently of ZIP entry order.
+fn hash_executable_paths(files: &[HashedFile]) -> blake3::Hash {
+    let mut paths = files
+        .iter()
+        .filter(|file| file.is_executable())
+        .map(|file| digest_path(&file.path))
+        .collect::<Vec<_>>();
+    paths.sort_unstable();
+
+    let mut hasher = blake3::Hasher::new();
+    for path in paths {
+        hasher.update(path.as_bytes());
+        hasher.update(&[0xff]); // Cannot occur in a UTF-8 path.
+    }
+    hasher.finalize()
+}
+
 /// Format a sanitized archive path with platform-independent separators.
 fn digest_path(path: &SanitizedArchivePath) -> String {
     let mut normalized = String::new();
@@ -163,7 +247,7 @@ fn digest_path(path: &SanitizedArchivePath) -> String {
 
 fn encode_digest(digest: &blake3::Hash) -> String {
     let mut value = *digest.as_bytes();
-    let mut encoded = [b'0'; DIRECTORY_DIGEST_LENGTH];
+    let mut encoded = [b'0'; ARCHIVE_DIGEST_LENGTH];
 
     for digit in encoded.iter_mut().rev() {
         let mut remainder = 0u16;
@@ -182,32 +266,33 @@ fn encode_digest(digest: &blake3::Hash) -> String {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use crate::Error;
     use crate::archive_path::SanitizedArchivePath;
 
     use super::{
-        DIRECTORY_DIGEST_LENGTH, DirectoryDigest, HashedFile, digest_path,
-        directory_tree_from_extracted,
+        ARCHIVE_DIGEST_LENGTH, ArchiveDigest, HashedFile, UnhashedFile, digest_path,
+        directory_tree_from_extracted, encode_digest, hash_executable_paths,
     };
 
     #[test]
-    fn directory_digest_uses_shared_dirhash_scheme() -> Result<(), Error> {
+    fn archive_digest_without_executables_is_distinct_from_dirhash() -> Result<(), Error> {
         let a = SanitizedArchivePath::from_archive_member("a.txt")?.expect("valid path");
         let c = SanitizedArchivePath::from_archive_member("b/c.txt")?.expect("valid path");
         let directory = SanitizedArchivePath::from_archive_member("b/d")?.expect("valid path");
 
-        let tree = directory_tree_from_extracted(
-            &[
-                HashedFile::new(a, 5, blake3::hash(b"hello"), false),
-                HashedFile::new(c, 7, blake3::hash(b"goodbye"), false),
-            ],
-            [&directory],
-        )
-        .expect("valid directory tree");
-        let digest = DirectoryDigest::from(tree.hash());
+        let files = [
+            HashedFile::new(a, 5, blake3::hash(b"hello"), false),
+            HashedFile::new(c, 7, blake3::hash(b"goodbye"), false),
+        ];
+        let dirhash = directory_tree_from_extracted(&files, [&directory])?.hash();
+        let digest = ArchiveDigest::new(dirhash, &files);
 
-        assert_eq!(digest.as_str(), "xhg9bffqlabg1f3sq4i83jfb");
-        assert_eq!(digest.as_str().len(), DIRECTORY_DIGEST_LENGTH);
+        let encoded_dirhash = encode_digest(&dirhash);
+        assert_eq!(encoded_dirhash, "xhg9bffqlabg1f3sq4i83jfb");
+        assert_ne!(digest.as_str(), encoded_dirhash);
+        assert_eq!(digest.as_str().len(), ARCHIVE_DIGEST_LENGTH);
         assert!(
             digest
                 .as_str()
@@ -218,16 +303,52 @@ mod tests {
     }
 
     #[test]
-    fn extracted_file_executable_status() -> Result<(), Error> {
-        for (name, executable, expected) in [
-            ("tool", true, true),
-            ("data", false, false),
-            ("tool.EXE", false, cfg!(windows)),
-        ] {
-            let path = SanitizedArchivePath::from_archive_member(name)?.expect("valid path");
-            let file = HashedFile::new(path, 1, blake3::hash(b"x"), executable);
-            assert_eq!(file.is_executable(), expected);
-        }
+    fn archive_digest_ignores_entry_order() -> Result<(), Error> {
+        let a = SanitizedArchivePath::from_archive_member("a")?.expect("valid path");
+        let b = SanitizedArchivePath::from_archive_member("bin/b")?.expect("valid path");
+        let mut files = [
+            HashedFile::new(a, 1, blake3::hash(b"x"), true),
+            HashedFile::new(b, 1, blake3::hash(b"y"), true),
+        ];
+        let dirhash = directory_tree_from_extracted(&files, [])?.hash();
+        let digest = ArchiveDigest::new(dirhash, &files);
+        files.reverse();
+        assert_eq!(ArchiveDigest::new(dirhash, &files), digest);
+        Ok(())
+    }
+
+    #[test]
+    fn archive_digest_includes_file_contents() -> Result<(), Error> {
+        let path = SanitizedArchivePath::from_archive_member("bin/tool")?.expect("valid path");
+        let original = [HashedFile::new(path.clone(), 1, blake3::hash(b"x"), true)];
+        let changed = [HashedFile::new(path, 1, blake3::hash(b"y"), true)];
+        let original_tree = directory_tree_from_extracted(&original, [])?;
+        let changed_tree = directory_tree_from_extracted(&changed, [])?;
+
+        assert_eq!(
+            hash_executable_paths(&original),
+            hash_executable_paths(&changed)
+        );
+        assert_ne!(
+            ArchiveDigest::new(original_tree.hash(), &original),
+            ArchiveDigest::new(changed_tree.hash(), &changed)
+        );
+        Ok(())
+    }
+
+    #[test_case("tool", true, true; "executable_mode")]
+    #[test_case("data", false, false; "non_executable_mode")]
+    #[test_case("tool.EXE", false, cfg!(windows); "exe_extension")]
+    fn extracted_file_executable_status(
+        name: &str,
+        executable: bool,
+        expected: bool,
+    ) -> Result<(), Error> {
+        let path = SanitizedArchivePath::from_archive_member(name)?.expect("valid path");
+        let unhashed = UnhashedFile::new(path.to_path_buf(), 1, executable);
+        assert_eq!(unhashed.is_executable(), expected);
+        let file = HashedFile::new(path, 1, blake3::hash(b"x"), executable);
+        assert_eq!(file.is_executable(), expected);
         Ok(())
     }
 

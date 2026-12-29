@@ -15,6 +15,7 @@ use uv_workspace::pyproject::{Sources, ToolUvSources};
 use uv_workspace::{DiscoveryOptions, MemberDiscovery, ProjectWorkspace, WorkspaceCache};
 
 use crate::Metadata;
+use crate::metadata::lowering::ProjectIndexes;
 use crate::metadata::{GitWorkspaceMember, LoweredRequirement, MetadataError};
 
 #[derive(Debug, Clone)]
@@ -112,16 +113,11 @@ impl RequiresDist {
         workspace_cache: &WorkspaceCache,
         credentials_cache: &CredentialsCache,
     ) -> Result<Self, MetadataError> {
-        // Collect any `tool.uv.index` entries.
-        let empty = vec![];
-        let project_indexes = project_workspace
-            .current_project()
-            .pyproject_toml()
-            .tool
-            .as_ref()
-            .and_then(|tool| tool.uv.as_ref())
-            .and_then(|uv| uv.index.as_deref())
-            .unwrap_or(&empty);
+        let indexes = ProjectIndexes::new(
+            project_workspace.current_project().pyproject_toml(),
+            project_workspace.workspace(),
+            locations,
+        );
 
         // Collect any `tool.uv.sources` and `tool.uv.dev_dependencies` from `pyproject.toml`.
         let empty = BTreeMap::default();
@@ -161,10 +157,9 @@ impl RequiresDist {
                         Some(&metadata.name),
                         project_workspace.project_root(),
                         project_sources,
-                        project_indexes,
+                        &indexes,
                         None,
                         Some(&name),
-                        locations,
                         project_workspace.workspace(),
                         git_member,
                         editable,
@@ -206,10 +201,9 @@ impl RequiresDist {
                     Some(&metadata.name),
                     project_workspace.project_root(),
                     project_sources,
-                    project_indexes,
+                    &indexes,
                     extra.as_deref(),
                     None,
-                    locations,
                     project_workspace.workspace(),
                     git_member,
                     editable,
@@ -538,7 +532,7 @@ mod test {
         "#};
 
         assert_snapshot!(format_err(input).await, @"
-        error: Failed to parse: `[PATH]/pyproject.toml`
+        error: Failed to parse: [PATH]/pyproject.toml
           Caused by: TOML parse error at line 8, column 8
           |
         8 | tqdm = true
@@ -561,7 +555,7 @@ mod test {
         "#};
 
         assert_snapshot!(format_err(input).await, @r#"
-        error: Failed to parse: `[PATH]/pyproject.toml`
+        error: Failed to parse: [PATH]/pyproject.toml
           Caused by: TOML parse error at line 8, column 8
           |
         8 | tqdm = { git = "https://github.com/tqdm/tqdm", rev = "baaaaaab", tag = "v1.0.0" }
@@ -584,7 +578,7 @@ mod test {
         "#};
 
         assert_snapshot!(format_err(input).await, @r#"
-        error: Failed to parse: `[PATH]/pyproject.toml`
+        error: Failed to parse: [PATH]/pyproject.toml
           Caused by: TOML parse error at line 8, column 48
           |
         8 | tqdm = { git = "https://github.com/tqdm/tqdm", ref = "baaaaaab" }
@@ -606,7 +600,7 @@ mod test {
         "#};
 
         assert_snapshot!(format_err(input).await, @r#"
-        error: Failed to parse: `[PATH]/pyproject.toml`
+        error: Failed to parse: [PATH]/pyproject.toml
           Caused by: TOML parse error at line 7, column 8
           |
         7 | tqdm = { git = "https://github.com/tqdm/tqdm", extra = "torch", group = "dev" }
@@ -629,7 +623,7 @@ mod test {
         "#};
 
         assert_snapshot!(format_err(input).await, @r#"
-        error: Failed to parse: `[PATH]/pyproject.toml`
+        error: Failed to parse: [PATH]/pyproject.toml
           Caused by: TOML parse error at line 8, column 8
           |
         8 | tqdm = { path = "tqdm", index = "torch" }
@@ -670,7 +664,7 @@ mod test {
         "#};
 
         assert_snapshot!(format_err(input).await, @r#"
-        error: Failed to parse: `[PATH]/pyproject.toml`
+        error: Failed to parse: [PATH]/pyproject.toml
           Caused by: TOML parse error at line 8, column 16
           |
         8 | tqdm = { url = invalid url to tqdm-4.66.0-py3-none-any.whl" }
@@ -693,7 +687,7 @@ mod test {
         "#};
 
         assert_snapshot!(format_err(input).await, @r#"
-        error: Failed to parse: `[PATH]/pyproject.toml`
+        error: Failed to parse: [PATH]/pyproject.toml
           Caused by: TOML parse error at line 8, column 16
           |
         8 | tqdm = { url = "§invalid#+#*Ä" }

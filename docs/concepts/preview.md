@@ -59,10 +59,18 @@ regardless of the source.
 ## Using preview features
 
 Often, preview features can be used without changing any preview settings if the behavior change is
-gated by some sort of user interaction, For example, while `pylock.toml` support is in preview, you
-can use `uv pip install` with a `pylock.toml` file without additional configuration because
-specifying the `pylock.toml` file indicates you want to use the feature. However, a warning will be
-displayed that the feature is in preview. The preview feature can be enabled to silence the warning.
+gated by user interaction. For example, while `pylock.toml` support is in preview, you can use
+`uv pip install` with a `pylock.toml` file without additional configuration because specifying the
+`pylock.toml` file indicates you want to use the feature. However, a warning will be displayed that
+the feature is in preview. The preview feature can be enabled to silence the warning.
+
+## Preview features in the lockfile
+
+If a preview feature changes the structure of your `uv.lock`, you can only install from that
+lockfile while the feature is active. To downgrade the lockfile, disable the feature and run
+`uv sync --refresh`. If uv can't read the locked packages without the feature, it can't retain their
+versions or hashes. In that case, use `uv sync --refresh --upgrade` to resolve all packages from
+scratch.
 
 ## Available preview features
 

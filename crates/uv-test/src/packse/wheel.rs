@@ -18,109 +18,151 @@ use sha2::{Digest, Sha256};
 use tar_codec::{ArchiveBuilder as _, EntryMetadata, TarEncoder};
 use tokio_util::compat::FuturesAsyncWriteCompatExt;
 
+use uv_distribution_filename::VariantLabel;
 use uv_normalize::{ExtraName, PackageName};
 use uv_pep440::{Version, VersionSpecifiers};
 use uv_pep508::Requirement;
 
-/// Generate a wheel (`.whl`) as an in-memory ZIP archive.
-///
-/// Returns `(filename, bytes)`.
-pub fn generate_wheel(
-    name: &PackageName,
-    version: &Version,
-    requires: &[Requirement],
-    extras: &BTreeMap<ExtraName, Vec<Requirement>>,
-    requires_python: Option<&VersionSpecifiers>,
-    tag: &str,
-    entry_points: &[String],
-) -> (String, Vec<u8>) {
-    let mut files = Vec::new();
-    if !entry_points.is_empty() {
-        let normalized = name.as_dist_info_name();
-        let mut entry_points_metadata = String::from("[console_scripts]\n");
-        for entry_point in entry_points {
-            entry_points_metadata.push_str(entry_point);
-            entry_points_metadata.push_str(" = ");
-            entry_points_metadata.push_str(&normalized);
-            entry_points_metadata.push_str(".cli:main\n");
-        }
-        files.push((
-            format!("{normalized}-{version}.dist-info/entry_points.txt"),
-            entry_points_metadata,
-        ));
-        files.push((format!("{normalized}/cli.py"), build_cli_module(name)));
-    }
+pub(super) const DEFAULT_WHEEL_TAG: &str = "py3-none-any";
 
-    generate_wheel_with_files(
-        name,
-        version,
-        requires,
-        extras,
-        requires_python,
-        tag,
-        &files
-            .iter()
-            .map(|(path, contents)| (path.as_str(), contents.as_str()))
-            .collect::<Vec<_>>(),
-    )
+/// Build a wheel in memory. By default, it is a `py3-none-any` wheel with no dependencies.
+#[derive(Clone, Copy)]
+#[must_use]
+pub struct WheelBuilder<'a> {
+    name: &'a PackageName,
+    version: &'a Version,
+    requires: &'a [Requirement],
+    extras: Option<&'a BTreeMap<ExtraName, Vec<Requirement>>>,
+    requires_python: Option<&'a VersionSpecifiers>,
+    tag: &'a str,
+    entry_points: &'a [String],
+    files: &'a [(&'a str, &'a str)],
+    variant: Option<(&'a VariantLabel, &'a str)>,
 }
 
-/// Generate a wheel (`.whl`) with additional files as an in-memory ZIP archive.
-///
-/// Returns `(filename, bytes)`.
-pub fn generate_wheel_with_files(
-    name: &PackageName,
-    version: &Version,
-    requires: &[Requirement],
-    extras: &BTreeMap<ExtraName, Vec<Requirement>>,
-    requires_python: Option<&VersionSpecifiers>,
-    tag: &str,
-    files: &[(&str, &str)],
-) -> (String, Vec<u8>) {
-    let normalized = name.as_dist_info_name();
-    let dist_info = format!("{normalized}-{version}.dist-info");
-
-    let mut zip = ZipFileWriter::new(Vec::new());
-
-    let mut entries = vec![
-        (
-            format!("{normalized}/__init__.py"),
-            format!("__version__ = \"{version}\"\n"),
-        ),
-        (
-            format!("{dist_info}/METADATA"),
-            build_metadata(name, version, requires, extras, requires_python),
-        ),
-        (
-            format!("{dist_info}/WHEEL"),
-            format!(
-                "Wheel-Version: 1.0\n\
-                 Generator: uv-test\n\
-                 Root-Is-Purelib: true\n\
-                 Tag: {tag}\n"
-            ),
-        ),
-    ];
-    entries.extend(
-        files
-            .iter()
-            .map(|(path, contents)| ((*path).to_string(), (*contents).to_string())),
-    );
-    for (path, contents) in &entries {
-        let entry = ZipEntryBuilder::new(path.clone().into(), ZipCompression::Stored);
-        block_on(zip.write_entry_whole(entry, contents.as_bytes()))
-            .expect("failed to write wheel file");
+impl<'a> WheelBuilder<'a> {
+    pub fn new(name: &'a PackageName, version: &'a Version) -> Self {
+        Self {
+            name,
+            version,
+            requires: &[],
+            extras: None,
+            requires_python: None,
+            tag: DEFAULT_WHEEL_TAG,
+            entry_points: &[],
+            files: &[],
+            variant: None,
+        }
     }
 
-    let record = build_record(&dist_info, &entries);
-    let record_entry =
-        ZipEntryBuilder::new(format!("{dist_info}/RECORD").into(), ZipCompression::Stored);
-    block_on(zip.write_entry_whole(record_entry, record.as_bytes()))
-        .expect("failed to write RECORD file");
+    pub fn requires(mut self, requires: &'a [Requirement]) -> Self {
+        self.requires = requires;
+        self
+    }
 
-    let bytes = block_on(zip.close()).expect("failed to finish in-memory wheel");
-    let filename = format!("{normalized}-{version}-{tag}.whl");
-    (filename, bytes)
+    pub fn extras(mut self, extras: &'a BTreeMap<ExtraName, Vec<Requirement>>) -> Self {
+        self.extras = Some(extras);
+        self
+    }
+
+    pub fn requires_python(mut self, requires_python: Option<&'a VersionSpecifiers>) -> Self {
+        self.requires_python = requires_python;
+        self
+    }
+
+    pub fn tag(mut self, tag: &'a str) -> Self {
+        self.tag = tag;
+        self
+    }
+
+    pub fn entry_points(mut self, entry_points: &'a [String]) -> Self {
+        self.entry_points = entry_points;
+        self
+    }
+
+    /// Include additional files as `(path, contents)` pairs.
+    pub fn files(mut self, files: &'a [(&'a str, &'a str)]) -> Self {
+        self.files = files;
+        self
+    }
+
+    /// Include variant metadata and append its label to the wheel filename.
+    pub fn variant(mut self, label: &'a VariantLabel, metadata: &'a str) -> Self {
+        self.variant = Some((label, metadata));
+        self
+    }
+
+    /// Return the wheel's filename and ZIP archive contents.
+    pub fn build(self) -> (String, Vec<u8>) {
+        let normalized = self.name.as_dist_info_name();
+        let version = self.version;
+        let tag = self.tag;
+        let dist_info = format!("{normalized}-{version}.dist-info");
+        let metadata = build_metadata(
+            self.name,
+            version,
+            self.requires,
+            self.extras.unwrap_or(&BTreeMap::new()),
+            self.requires_python,
+        );
+        let mut entries = vec![
+            (
+                format!("{normalized}/__init__.py"),
+                format!("__version__ = \"{version}\"\n"),
+            ),
+            (format!("{dist_info}/METADATA"), metadata),
+            (
+                format!("{dist_info}/WHEEL"),
+                formatdoc! {"
+                    Wheel-Version: 1.0
+                    Generator: uv-test
+                    Root-Is-Purelib: true
+                    Tag: {tag}
+                "},
+            ),
+        ];
+
+        if !self.entry_points.is_empty() {
+            let mut scripts = String::from("[console_scripts]\n");
+            for script in self.entry_points {
+                writeln!(scripts, "{script} = {normalized}.cli:main")
+                    .expect("writing to a string should succeed");
+            }
+            entries.push((format!("{dist_info}/entry_points.txt"), scripts));
+            entries.push((format!("{normalized}/cli.py"), build_cli_module(self.name)));
+        }
+
+        if let Some((_, metadata)) = self.variant {
+            entries.push((format!("{dist_info}/variant.json"), metadata.to_owned()));
+        }
+
+        entries.extend(
+            self.files
+                .iter()
+                .map(|&(path, contents)| (path.to_owned(), contents.to_owned())),
+        );
+
+        let mut zip = ZipFileWriter::new(Vec::new());
+        for (path, contents) in &entries {
+            let entry = ZipEntryBuilder::new(path.clone().into(), ZipCompression::Stored);
+            block_on(zip.write_entry_whole(entry, contents.as_bytes()))
+                .expect("failed to write wheel file");
+        }
+
+        let record = build_record(&dist_info, &entries);
+        let record_entry =
+            ZipEntryBuilder::new(format!("{dist_info}/RECORD").into(), ZipCompression::Stored);
+        block_on(zip.write_entry_whole(record_entry, record.as_bytes()))
+            .expect("failed to write `RECORD` file");
+
+        let bytes = block_on(zip.close()).expect("failed to finish in-memory wheel");
+        let filename = if let Some((label, _)) = self.variant {
+            format!("{normalized}-{version}-{tag}-{label}.whl")
+        } else {
+            format!("{normalized}-{version}-{tag}.whl")
+        };
+        (filename, bytes)
+    }
 }
 
 /// Build the `RECORD` metadata for a generated wheel.
@@ -198,7 +240,10 @@ pub fn generate_sdist(
 
 /// Build the callable module used by generated console scripts.
 fn build_cli_module(name: &PackageName) -> String {
-    format!("def main():\n    print('Hello from {name}!')\n")
+    formatdoc! {"
+        def main():
+            print('Hello from {name}!')
+    "}
 }
 
 /// Build PEP 566 / PEP 643 metadata content.
@@ -342,15 +387,13 @@ mod tests {
         let requires = vec![Requirement::from_str("dep>=1.0").expect("valid requirement")];
         let requires_python =
             VersionSpecifiers::from_str(">=3.12").expect("valid version specifier");
-        let (filename, bytes) = generate_wheel(
+        let (filename, bytes) = WheelBuilder::new(
             &PackageName::from_str("my-package").expect("valid package name"),
             &Version::from_str("1.0.0").expect("valid version"),
-            &requires,
-            &BTreeMap::new(),
-            Some(&requires_python),
-            "py3-none-any",
-            &[],
-        );
+        )
+        .requires(&requires)
+        .requires_python(Some(&requires_python))
+        .build();
         assert_eq!(filename, "my_package-1.0.0-py3-none-any.whl");
 
         let archive = block_on(async_zip::base::read::mem::ZipFileReader::new(bytes))
@@ -482,7 +525,7 @@ mod tests {
         );
         assert!(
             metadata.contains(
-                "Requires-Dist: dep ; (sys_platform == 'darwin' and extra == 'compat') or (sys_platform == 'linux' and extra == 'compat')"
+                "Requires-Dist: dep ; (sys_platform == 'darwin' or sys_platform == 'linux') and extra == 'compat'"
             ),
             "metadata should preserve the original or-marker semantics:\n{metadata}"
         );

@@ -3,27 +3,28 @@ use std::ops::Bound;
 
 use either::Either;
 use itertools::Itertools;
-use smallvec::SmallVec;
 use tracing::{debug, trace};
 
 use uv_configuration::IndexStrategy;
-use uv_distribution_types::{CompatibleDist, IncompatibleDist, IncompatibleSource, IndexUrl};
-use uv_distribution_types::{DistributionMetadata, IncompatibleWheel, Name, PrioritizedDist};
+use uv_distribution_types::{DistributionMetadata, IndexUrl, Name, ResolutionRecorder};
 use uv_normalize::PackageName;
 use uv_pep440::Version;
 use uv_platform_tags::Tags;
 use uv_types::InstalledPackagesProvider;
 
-use crate::preferences::{Entry, PreferenceSource, Preferences};
+use crate::preferences::{PackagePreferences, PreferenceSource};
 use crate::prerelease::{PrereleaseSelection, PrereleaseStrategy};
+use crate::prioritized_distribution::{
+    CompatibleDist, IncompatibleDist, IncompatibleSource, IncompatibleWheel, PrioritizedDist,
+};
 use crate::pubgrub::Range;
 use crate::resolution_mode::ResolutionStrategy;
 use crate::version_map::{VersionMap, VersionMapDistHandle};
 use crate::{Exclusions, Manifest, Options, ResolverEnvironment};
 
 #[derive(Debug, Clone)]
-#[expect(clippy::struct_field_names)]
 pub(crate) struct CandidateSelector {
+    recorder: Option<ResolutionRecorder>,
     resolution_strategy: ResolutionStrategy,
     prerelease_strategy: PrereleaseStrategy,
     index_strategy: IndexStrategy,
@@ -37,6 +38,7 @@ impl CandidateSelector {
         env: &ResolverEnvironment,
     ) -> Self {
         Self {
+            recorder: manifest.recorder.clone(),
             resolution_strategy: ResolutionStrategy::from_mode(
                 options.resolution_mode,
                 manifest,
@@ -81,13 +83,16 @@ impl CandidateSelector {
         package_name: &'a PackageName,
         range: &Range<Version>,
         version_maps: &'a [VersionMap],
-        preferences: &'a Preferences,
+        preferences: Option<&'a PackagePreferences>,
         installed_packages: &'a InstalledPackages,
         exclusions: &'a Exclusions,
         index: Option<&'a IndexUrl>,
         env: &ResolverEnvironment,
         tags: Option<&'a Tags>,
     ) -> Option<Candidate<'a>> {
+        if let Some(recorder) = &self.recorder {
+            recorder.candidate_policy(package_name);
+        }
         let reinstall = exclusions.reinstall(package_name);
         let upgrade = exclusions.upgrade(package_name);
         let prerelease_selection = self.prerelease_strategy.selection(package_name, env);
@@ -167,21 +172,17 @@ impl CandidateSelector {
         compatible
     }
 
-    /// If the package has a preference, an existing version from an existing lockfile or a version
-    /// from a sibling fork, and the preference satisfies the current range, use that.
+    /// Return the first preferred version we can use for this package.
     ///
-    /// We try to find a resolution that, depending on the input, does not diverge from the
-    /// lockfile or matches a sibling fork. We try an exact match for the current markers (fork
-    /// or specific) first, to ensure stability with repeated locking. If that doesn't work, we
-    /// fall back to preferences that don't match in hopes of still resolving different forks into
-    /// the same version; A solution with less different versions is more desirable than one where
-    /// we may have more recent version in some cases, but overall more versions.
+    /// To keep repeated locks stable, [`PackagePreferences::ranked`] tries pins whose markers overlap
+    /// the current fork first. If none work, reusing a pin from another fork can reduce the
+    /// number of distinct versions in the lockfile.
     fn get_preferred<'a, InstalledPackages: InstalledPackagesProvider>(
         &'a self,
         package_name: &'a PackageName,
         range: &Range<Version>,
         version_maps: &'a [VersionMap],
-        preferences: &'a Preferences,
+        preferences: Option<&'a PackagePreferences>,
         installed_packages: &'a InstalledPackages,
         reinstall: bool,
         index: Option<&'a IndexUrl>,
@@ -189,81 +190,11 @@ impl CandidateSelector {
         env: &ResolverEnvironment,
         tags: Option<&'a Tags>,
     ) -> Option<Candidate<'a>> {
-        let preferences = preferences.get(package_name);
+        let preferences = preferences?.ranked(range, index, env, || {
+            self.use_highest_version(package_name, env)
+        });
 
-        // If there are multiple preferences for the same package, we need to sort them by priority.
-        let preferences = match preferences {
-            [] => return None,
-            [entry] => {
-                // Filter out preferences that map to a conflicting index.
-                if index.is_some_and(|index| !entry.index().matches(index)) {
-                    return None;
-                }
-                Either::Left(std::iter::once((entry.pin().version(), entry.source())))
-            }
-            [..] => {
-                type Entries<'a> = SmallVec<[&'a Entry; 3]>;
-
-                let mut preferences = preferences.iter().collect::<Entries>();
-
-                // Filter out preferences that map to a conflicting index.
-                preferences.retain(|entry| index.is_none_or(|index| entry.index().matches(index)));
-
-                // Sort the preferences by priority.
-                let highest = self.use_highest_version(package_name, env);
-                preferences.sort_by_key(|entry| {
-                    let marker = entry.marker();
-
-                    // Prefer preferences that match the current environment.
-                    let matches_env = env.included_by_marker(marker.pep508());
-
-                    // Prefer the latest (or earliest) version.
-                    let version = if highest {
-                        Either::Left(entry.pin().version())
-                    } else {
-                        Either::Right(std::cmp::Reverse(entry.pin().version()))
-                    };
-
-                    std::cmp::Reverse((matches_env, version))
-                });
-
-                Either::Right(
-                    preferences
-                        .into_iter()
-                        .map(|entry| (entry.pin().version(), entry.source())),
-                )
-            }
-        };
-
-        Self::get_preferred_from_iter(
-            preferences,
-            package_name,
-            range,
-            version_maps,
-            installed_packages,
-            reinstall,
-            prerelease_selection,
-            tags,
-        )
-    }
-
-    /// Return the first preference that satisfies the current range and is allowed.
-    fn get_preferred_from_iter<'a, InstalledPackages: InstalledPackagesProvider>(
-        preferences: impl Iterator<Item = (&'a Version, PreferenceSource)>,
-        package_name: &'a PackageName,
-        range: &Range<Version>,
-        version_maps: &'a [VersionMap],
-        installed_packages: &'a InstalledPackages,
-        reinstall: bool,
-        prerelease_selection: PrereleaseSelection,
-        tags: Option<&Tags>,
-    ) -> Option<Candidate<'a>> {
         for (version, source) in preferences {
-            // Respect the version range for this requirement.
-            if !range.contains(version) {
-                continue;
-            }
-
             // Check for a locally installed distribution that matches the preferred version, unless
             // we have to reinstall, in which case we can't reuse an already-installed distribution.
             if !reinstall {
@@ -273,7 +204,7 @@ impl CandidateSelector {
                     [dist] => {
                         if dist.version() == version {
                             debug!(
-                                "Found installed version of {dist} that satisfies preference in {range}"
+                                "Found installed version of `{dist}` that satisfies preference in {range}"
                             );
 
                             // Verify that the installed distribution is compatible with the environment.
@@ -283,7 +214,7 @@ impl CandidateSelector {
                                 };
                                 !wheel_tags.is_compatible(tags)
                             }) {
-                                debug!("Platform tags mismatch for installed {dist}");
+                                debug!("Platform tags mismatch for installed `{dist}`");
                                 continue;
                             }
 
@@ -395,7 +326,7 @@ impl CandidateSelector {
                     };
                     !wheel_tags.is_compatible(tags)
                 }) {
-                    debug!("Platform tags mismatch for installed {dist}");
+                    debug!("Platform tags mismatch for installed `{dist}`");
                     return None;
                 }
 
@@ -774,17 +705,16 @@ where
                     return !is_after(version, end);
                 }
             }
-        } else {
-            loop {
-                let (start, end) = self.current;
-                if is_after(version, end) {
-                    let Some(current) = self.segments.next() else {
-                        return false;
-                    };
-                    self.current = current;
-                } else {
-                    return !is_before(version, start);
-                }
+        }
+        loop {
+            let (start, end) = self.current;
+            if is_after(version, end) {
+                let Some(current) = self.segments.next() else {
+                    return false;
+                };
+                self.current = current;
+            } else {
+                return !is_before(version, start);
             }
         }
     }
@@ -876,9 +806,9 @@ pub(crate) enum CandidateDist<'a> {
     },
 }
 
-impl CandidateDist<'_> {
+impl<'a> CandidateDist<'a> {
     /// For an installable dist, return the prioritized distribution.
-    fn prioritized(&self) -> Option<&PrioritizedDist> {
+    fn prioritized(&self) -> Option<&'a PrioritizedDist> {
         match self {
             Self::Compatible(dist) => dist.prioritized(),
             Self::Incompatible {
@@ -962,6 +892,14 @@ impl<'a> Candidate<'a> {
         }
     }
 
+    /// Reevaluate this version with variant compatibility taken into account.
+    pub(crate) fn with_prioritized_dist(self, prioritized: &'a PrioritizedDist) -> Self {
+        Self {
+            dist: CandidateDist::from(prioritized),
+            ..self
+        }
+    }
+
     /// Return the name of the package.
     pub(crate) fn name(&self) -> &PackageName {
         self.name
@@ -992,7 +930,7 @@ impl<'a> Candidate<'a> {
     }
 
     /// Return the prioritized distribution for the candidate.
-    pub(crate) fn prioritized(&self) -> Option<&PrioritizedDist> {
+    pub(crate) fn prioritized(&self) -> Option<&'a PrioritizedDist> {
         self.dist.prioritized()
     }
 }

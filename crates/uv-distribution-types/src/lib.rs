@@ -47,8 +47,8 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use memchr::memchr3;
-use url::Url;
 
+use uv_cache_key::CanonicalUrl;
 use uv_distribution_filename::{
     DistExtension, SourceDistExtension, SourceDistFilename, WheelFilename,
 };
@@ -61,7 +61,8 @@ use uv_pypi_types::{
     ParsedArchiveUrl, ParsedDirectoryUrl, ParsedGitDirectoryUrl, ParsedGitPathUrl, ParsedPathUrl,
     ParsedUrl, VerbatimParsedUrl,
 };
-use uv_redacted::DisplaySafeUrl;
+use uv_redacted::SafeUrl;
+use uv_redacted::policy::SerializationPolicy;
 
 pub use crate::annotation::*;
 pub use crate::any::*;
@@ -79,22 +80,25 @@ pub use crate::file::*;
 pub use crate::hash::*;
 pub use crate::id::*;
 pub use crate::index::*;
+pub use crate::index_entry::*;
 pub use crate::index_name::*;
 pub use crate::index_url::*;
 pub use crate::installed::*;
-pub use crate::known_platform::*;
 pub use crate::minimum_libc_version::MinimumLibcVersion;
 pub use crate::origin::*;
 pub use crate::pip_index::*;
-pub use crate::prioritized_distribution::*;
+pub use crate::proxy_index::*;
 pub use crate::requested::*;
 pub use crate::requirement::*;
 pub use crate::requires_python::*;
 pub use crate::resolution::*;
+pub use crate::resolution_recorder::*;
 pub use crate::resolved::*;
 pub use crate::specified_requirement::*;
 pub use crate::status_code_strategy::*;
 pub use crate::traits::*;
+pub use crate::variant_json::*;
+pub use crate::variants_json::*;
 
 mod annotation;
 mod any;
@@ -112,23 +116,26 @@ mod file;
 mod hash;
 mod id;
 mod index;
+mod index_entry;
 mod index_name;
 mod index_url;
 mod installed;
 mod installed_modules;
-mod known_platform;
 mod minimum_libc_version;
 mod origin;
 mod pip_index;
-mod prioritized_distribution;
+mod proxy_index;
 mod requested;
 mod requirement;
 mod requires_python;
 mod resolution;
+mod resolution_recorder;
 mod resolved;
 mod specified_requirement;
 mod status_code_strategy;
 mod traits;
+mod variant_json;
+mod variants_json;
 
 #[derive(Debug, Clone)]
 pub enum VersionOrUrlRef<'a, T: Pep508Url = VerbatimUrl> {
@@ -162,7 +169,7 @@ pub enum InstalledVersion<'a> {
     Version(&'a Version),
     /// A URL, used to identify a distribution at an arbitrary location, along with the version
     /// specifier to which it resolved.
-    Url(&'a DisplaySafeUrl, &'a Version),
+    Url(&'a SafeUrl, &'a Version),
 }
 
 impl<'a> InstalledVersion<'a> {
@@ -236,7 +243,7 @@ pub struct RegistryBuiltWheel {
     pub filename: WheelFilename,
     pub file: Box<File>,
     pub index: IndexUrl,
-    /// Whether the recorded size must be validated when the wheel is downloaded.
+    /// Sizes from `pylock.toml` take precedence over `ignore-file-sizes`.
     pub size_is_authoritative: bool,
 }
 
@@ -277,7 +284,7 @@ pub struct DirectUrlBuiltDist {
     /// `https://example.org/packages/flask-3.0.0-py3-none-any.whl`
     pub filename: WheelFilename,
     /// The URL without the subdirectory fragment.
-    pub location: Box<DisplaySafeUrl>,
+    pub location: Box<SafeUrl>,
     /// The URL as it was provided by the user.
     pub url: VerbatimUrl,
     /// The expected size of the archive, if provided by a lockfile.
@@ -323,7 +330,7 @@ pub struct RegistrySourceDist {
     /// skip emitting wheels to the lockfile just because the host generating
     /// the lockfile didn't have any compatible wheels available.
     pub wheels: Vec<RegistryBuiltWheel>,
-    /// Whether the recorded size must be validated when the source distribution is downloaded.
+    /// Sizes from `pylock.toml` take precedence over `ignore-file-sizes`.
     pub size_is_authoritative: bool,
 }
 
@@ -334,7 +341,7 @@ pub struct DirectUrlSourceDist {
     /// like using e.g. `foo @ https://github.com/org/repo/archive/master.zip`
     pub name: PackageName,
     /// The URL without the subdirectory fragment.
-    pub location: Box<DisplaySafeUrl>,
+    pub location: Box<SafeUrl>,
     /// The subdirectory within the archive in which the source distribution is located.
     pub subdirectory: Option<Box<Path>>,
     /// The file extension, e.g. `tar.gz`, `zip`, etc.
@@ -414,7 +421,7 @@ impl Dist {
     pub fn from_http_url(
         name: PackageName,
         url: VerbatimUrl,
-        location: DisplaySafeUrl,
+        location: SafeUrl,
         subdirectory: Option<Box<Path>>,
         ext: DistExtension,
     ) -> Result<Self, Error> {
@@ -532,20 +539,16 @@ impl Dist {
         // Normalize the path.
         let install_path = normalize_absolute_path(&install_path)?;
 
-        // Validate that the path exists.
-        if !install_path.exists() {
-            return Err(Error::NotFound(url.to_url()));
-        }
-
-        // Determine whether the path represents an archive or a directory.
-        Ok(Self::Source(SourceDist::Directory(DirectorySourceDist {
+        let directory = DirectorySourceDist {
             name,
             install_path: install_path.into_boxed_path(),
             editable,
             r#virtual,
             first_party: FirstParty::No,
             url,
-        })))
+        };
+        directory.ensure_exists()?;
+        Ok(Self::Source(SourceDist::Directory(directory)))
     }
 
     /// Create a [`Dist`] for a source tree within a Git repository (i.e., a `git+https://` or `git+ssh://` URL).
@@ -708,13 +711,34 @@ impl<'a> From<&'a BuiltDist> for DistRef<'a> {
 }
 
 impl BuiltDist {
+    /// Return the filename of the selected wheel.
+    pub fn wheel_filename(&self) -> &WheelFilename {
+        match self {
+            Self::Registry(wheels) => &wheels.best_wheel().filename,
+            Self::DirectUrl(wheel) => &wheel.filename,
+            Self::Path(wheel) => &wheel.filename,
+            Self::GitPath(wheel) => &wheel.filename,
+        }
+    }
+
+    /// Return the size from `pylock.toml`, which must match exactly even on cache hits.
+    pub fn required_size(&self) -> Option<u64> {
+        match self {
+            Self::Registry(wheels) if wheels.best_wheel().size_is_authoritative => {
+                wheels.best_wheel().file.size
+            }
+            Self::DirectUrl(wheel) => wheel.size,
+            Self::Registry(_) | Self::Path(_) | Self::GitPath(_) => None,
+        }
+    }
+
     /// Return true if the distribution refers to a local file or directory.
     fn is_local(&self) -> bool {
         matches!(self, Self::Path(_))
     }
 
     /// Returns the [`IndexUrl`], if the distribution is from a registry.
-    pub fn index(&self) -> Option<&IndexUrl> {
+    fn index(&self) -> Option<&IndexUrl> {
         match self {
             Self::Registry(registry) => Some(&registry.best_wheel().index),
             Self::DirectUrl(_) => None,
@@ -843,6 +867,28 @@ impl RegistryBuiltDist {
     }
 }
 
+impl RegistryBuiltWheel {
+    /// The download limit for this wheel, including any explicit size in `pylock.toml`.
+    pub fn download_limit(&self, indexes: &IndexLocations) -> Option<u64> {
+        if self.size_is_authoritative {
+            self.file.size
+        } else {
+            indexes.file_size(&self.index, &self.file)
+        }
+    }
+}
+
+impl RegistrySourceDist {
+    /// The download limit for this source distribution, including any explicit size in `pylock.toml`.
+    pub fn download_limit(&self, indexes: &IndexLocations) -> Option<u64> {
+        if self.size_is_authoritative {
+            self.file.size
+        } else {
+            indexes.file_size(&self.index, &self.file)
+        }
+    }
+}
+
 impl DirectUrlBuiltDist {
     /// Return the [`ParsedUrl`] for the distribution.
     pub fn to_parsed_url(&self) -> ParsedUrl {
@@ -920,6 +966,14 @@ impl GitPathSourceDist {
 }
 
 impl DirectorySourceDist {
+    /// Check that the normalized install path still exists.
+    pub fn ensure_exists(&self) -> Result<(), Error> {
+        if !self.install_path.exists() {
+            return Err(Error::NotFound(self.url.to_url()));
+        }
+        Ok(())
+    }
+
     /// Return the [`ParsedUrl`] for the distribution.
     pub fn to_parsed_url(&self) -> ParsedUrl {
         ParsedUrl::Directory(ParsedDirectoryUrl::from_source(
@@ -1026,28 +1080,6 @@ impl Name for Dist {
         match self {
             Self::Built(dist) => dist.name(),
             Self::Source(dist) => dist.name(),
-        }
-    }
-}
-
-impl Name for CompatibleDist<'_> {
-    fn name(&self) -> &PackageName {
-        match self {
-            Self::InstalledDist(dist) => dist.name(),
-            Self::SourceDist {
-                sdist,
-                prioritized: _,
-            } => sdist.name(),
-            Self::CompatibleWheel {
-                wheel,
-                priority: _,
-                prioritized: _,
-            } => wheel.name(),
-            Self::IncompatibleWheel {
-                sdist,
-                wheel: _,
-                prioritized: _,
-            } => sdist.name(),
         }
     }
 }
@@ -1209,7 +1241,7 @@ impl DistributionMetadata for Dist {
     }
 }
 
-impl RemoteSource for File {
+impl<Url> RemoteSource for File<Url> {
     fn filename(&self) -> Result<Cow<'_, str>, Error> {
         Ok(Cow::Borrowed(&self.filename))
     }
@@ -1219,14 +1251,14 @@ impl RemoteSource for File {
     }
 }
 
-impl RemoteSource for Url {
+impl<P: SerializationPolicy> RemoteSource for SafeUrl<P> {
     fn filename(&self) -> Result<Cow<'_, str>, Error> {
         // Identify the last segment of the URL as the filename.
-        let mut path_segments = self.path_segments().ok_or_else(|| {
-            Error::MissingPathSegments(DisplaySafeUrl::ref_cast(self).to_string())
-        })?;
+        let mut path_segments = self
+            .path_segments()
+            .ok_or_else(|| Error::MissingPathSegments(self.to_string()))?;
 
-        // This is guaranteed by the contract of `Url::path_segments`.
+        // This is guaranteed by the contract of `url::Url::path_segments`.
         let last = path_segments
             .next_back()
             .expect("path segments is non-empty");
@@ -1457,13 +1489,15 @@ impl RemoteSource for Dist {
     }
 }
 
-impl Identifier for DisplaySafeUrl {
+impl Identifier for SafeUrl {
     fn distribution_id(&self) -> DistributionId {
-        DistributionId::Url(uv_cache_key::CanonicalUrl::new(self.clone()))
+        DistributionId::Url(CanonicalUrl::new(self.clone()))
     }
 
     fn resource_id(&self) -> ResourceId {
-        ResourceId::Url(uv_cache_key::RepositoryUrl::new(self.clone()))
+        let mut url = self.clone();
+        url.set_fragment(None);
+        ResourceId::Url(CanonicalUrl::new(url))
     }
 }
 
@@ -1473,7 +1507,7 @@ impl Identifier for File {
             .first()
             .cloned()
             .map(DistributionId::Digest)
-            .unwrap_or_else(|| self.url.distribution_id())
+            .unwrap_or_else(|| self.location.distribution_id())
     }
 
     fn resource_id(&self) -> ResourceId {
@@ -1481,7 +1515,7 @@ impl Identifier for File {
             .first()
             .cloned()
             .map(ResourceId::Digest)
-            .unwrap_or_else(|| self.url.resource_id())
+            .unwrap_or_else(|| self.location.resource_id())
     }
 }
 
@@ -1495,22 +1529,22 @@ impl Identifier for Path {
     }
 }
 
-impl Identifier for FileLocation {
+impl Identifier for CanonicalFileLocation {
     fn distribution_id(&self) -> DistributionId {
         match self {
-            Self::RelativeUrl(base, url) => {
+            Self::RelativeUrl(base, url, _) => {
                 DistributionId::RelativeUrl(base.to_string(), url.to_string())
             }
-            Self::AbsoluteUrl(url) => DistributionId::AbsoluteUrl(url.to_string()),
+            Self::AbsoluteUrl(url, _) => DistributionId::AbsoluteUrl(url.to_string()),
         }
     }
 
     fn resource_id(&self) -> ResourceId {
         match self {
-            Self::RelativeUrl(base, url) => {
+            Self::RelativeUrl(base, url, _) => {
                 ResourceId::RelativeUrl(base.to_string(), url.to_string())
             }
-            Self::AbsoluteUrl(url) => ResourceId::AbsoluteUrl(url.to_string()),
+            Self::AbsoluteUrl(url, _) => ResourceId::AbsoluteUrl(url.to_string()),
         }
     }
 }
@@ -1577,11 +1611,11 @@ impl Identifier for PathBuiltDist {
 
 impl Identifier for GitPathBuiltDist {
     fn distribution_id(&self) -> DistributionId {
-        self.url.distribution_id()
+        DistributionId::GitPath(self.git.as_ref().into(), self.install_path.clone())
     }
 
     fn resource_id(&self) -> ResourceId {
-        self.url.resource_id()
+        ResourceId::Git(self.git.repository().clone())
     }
 }
 
@@ -1607,21 +1641,21 @@ impl Identifier for DirectorySourceDist {
 
 impl Identifier for GitPathSourceDist {
     fn distribution_id(&self) -> DistributionId {
-        self.url.distribution_id()
+        GitPathSourceUrl::from(self).distribution_id()
     }
 
     fn resource_id(&self) -> ResourceId {
-        self.url.resource_id()
+        GitPathSourceUrl::from(self).resource_id()
     }
 }
 
 impl Identifier for GitDirectorySourceDist {
     fn distribution_id(&self) -> DistributionId {
-        self.url.distribution_id()
+        GitDirectorySourceUrl::from(self).distribution_id()
     }
 
     fn resource_id(&self) -> ResourceId {
-        self.url.resource_id()
+        GitDirectorySourceUrl::from(self).resource_id()
     }
 }
 
@@ -1707,21 +1741,21 @@ impl Identifier for DirectSourceUrl<'_> {
 
 impl Identifier for GitDirectorySourceUrl<'_> {
     fn distribution_id(&self) -> DistributionId {
-        self.url.distribution_id()
+        DistributionId::GitDirectory(self.git.into(), self.subdirectory.map(Path::to_path_buf))
     }
 
     fn resource_id(&self) -> ResourceId {
-        self.url.resource_id()
+        ResourceId::Git(self.git.repository().clone())
     }
 }
 
 impl Identifier for GitPathSourceUrl<'_> {
     fn distribution_id(&self) -> DistributionId {
-        self.url.distribution_id()
+        DistributionId::GitPath(self.git.into(), self.path.to_path_buf())
     }
 
     fn resource_id(&self) -> ResourceId {
-        self.url.resource_id()
+        ResourceId::Git(self.git.repository().clone())
     }
 }
 
@@ -1785,8 +1819,11 @@ impl Identifier for BuildableSource<'_> {
 
 #[cfg(test)]
 mod test {
+    use test_case::test_case;
+
     use crate::{BuiltDist, Dist, RemoteSource, SourceDist, UrlString};
-    use uv_redacted::DisplaySafeUrl;
+    use uv_redacted::SafeUrl;
+    use uv_redacted::policy::{Raw, Stripped};
 
     /// Ensure that we don't accidentally grow the `Dist` sizes.
     #[test]
@@ -1800,72 +1837,52 @@ mod test {
         );
     }
 
-    #[test]
-    fn remote_source() {
-        for url in [
-            "https://example.com/foo-0.1.0.tar.gz",
-            "https://example.com/foo%2D0.1.0.tar.gz",
-            "https://example.com/foo-0.1.0.tar.gz#fragment",
-            "https://example.com/foo-0.1.0.tar.gz?query",
-            "https://example.com/foo-0.1.0.tar.gz?query#fragment",
-            "https://example.com/foo-0.1.0.tar.gz#fragment?query",
-            "https://example.com/foo-0.1.0.tar.gz#fragment/3?query",
-            "https://example.com/foo%2D0.1.0.tar.gz#fragment/3?query",
-            "https://example.com/foo-0.1.0.tar.gz?query=1/2#fragment",
-            "https://example.com/foo-0.1.0.tar.gz?query=1/2#fragment/3",
-            "https://example.com/foo%2D0.1.0.tar.gz?query=1/2#fragment/3",
-        ] {
-            let url = DisplaySafeUrl::parse(url).unwrap();
-            assert_eq!(url.filename().unwrap(), "foo-0.1.0.tar.gz", "{url}");
-            let url = UrlString::from(url.clone());
-            assert_eq!(url.filename().unwrap(), "foo-0.1.0.tar.gz", "{url}");
-        }
+    #[test_case("https://example.com/foo-0.1.0.tar.gz"; "plain")]
+    #[test_case("https://example.com/foo%2D0.1.0.tar.gz"; "percent_encoded")]
+    #[test_case("https://example.com/foo-0.1.0.tar.gz#fragment"; "fragment")]
+    #[test_case("https://example.com/foo-0.1.0.tar.gz?query"; "query")]
+    #[test_case("https://example.com/foo-0.1.0.tar.gz?query#fragment"; "query_and_fragment")]
+    #[test_case("https://example.com/foo-0.1.0.tar.gz#fragment?query"; "question_mark_in_fragment")]
+    #[test_case("https://example.com/foo-0.1.0.tar.gz#fragment/3?query"; "slash_in_fragment")]
+    #[test_case("https://example.com/foo%2D0.1.0.tar.gz#fragment/3?query"; "percent_encoded_with_slash_in_fragment")]
+    #[test_case("https://example.com/foo-0.1.0.tar.gz?query=1/2#fragment"; "slash_in_query")]
+    #[test_case("https://example.com/foo-0.1.0.tar.gz?query=1/2#fragment/3"; "slash_in_query_and_fragment")]
+    #[test_case("https://example.com/foo%2D0.1.0.tar.gz?query=1/2#fragment/3"; "percent_encoded_with_slash_in_query_and_fragment")]
+    fn remote_source(url: &str) {
+        let url = SafeUrl::parse(url).unwrap();
+        assert_eq!(url.filename().unwrap(), "foo-0.1.0.tar.gz", "{url}");
+        let url = UrlString::from(url.clone());
+        assert_eq!(url.filename().unwrap(), "foo-0.1.0.tar.gz", "{url}");
+    }
+
+    #[test_case("mailto:ferris@example.com?X-Amz-Signature=sentinel", "mailto:ferris@example.com?X-Amz-Signature=****"; "s3_signature")]
+    #[test_case("ssh://user:secret@example.com?sig=sentinel", "ssh://user:****@example.com?sig=****"; "ssh_credentials_and_signature")]
+    #[test_case("mailto:ferris@example.com?sig=one&X-Amz-Credential=two&X-Amz-Security-Token=three&X-Amz-Signature=four&token=kept#fragment", "mailto:ferris@example.com?sig=****&X-Amz-Credential=****&X-Amz-Security-Token=****&X-Amz-Signature=****&token=kept#fragment"; "multiple_aws_parameters")]
+    #[test_case("mailto:ferris@example.com?x-amz%2dsignature=sentinel&safe=value", "mailto:ferris@example.com?x-amz-signature=****&safe=value"; "encoded_parameter")]
+    #[test_case("mailto:ferris@example.com?token=kept#fragment", "mailto:ferris@example.com?token=kept#fragment"; "safe_parameter")]
+    fn remote_source_redacts_missing_path_segments(input: &str, expected: &str) {
+        let url = SafeUrl::parse(input).unwrap().with_policy(Raw);
+        let error = RemoteSource::filename(&url).unwrap_err();
+        let crate::Error::MissingPathSegments(payload) = &error else {
+            panic!("expected missing path segments");
+        };
+        assert_eq!(payload, expected);
+        assert_eq!(
+            error.to_string(),
+            format!("Could not extract path segments from URL: {expected}")
+        );
+        assert_eq!(
+            format!("{error:?}"),
+            format!("MissingPathSegments({expected:?})")
+        );
+        assert!(std::error::Error::source(&error).is_none());
+        assert_eq!(url.as_str(), input);
     }
 
     #[test]
-    fn remote_source_redacts_missing_path_segments() {
-        for (input, expected) in [
-            (
-                "mailto:ferris@example.com?X-Amz-Signature=sentinel",
-                "mailto:ferris@example.com?X-Amz-Signature=****",
-            ),
-            (
-                "ssh://user:secret@example.com?sig=sentinel",
-                "ssh://user:****@example.com?sig=****",
-            ),
-            (
-                "mailto:ferris@example.com?sig=one&X-Amz-Credential=two&X-Amz-Security-Token=three&X-Amz-Signature=four&token=kept#fragment",
-                "mailto:ferris@example.com?sig=****&X-Amz-Credential=****&X-Amz-Security-Token=****&X-Amz-Signature=****&token=kept#fragment",
-            ),
-            (
-                "mailto:ferris@example.com?x-amz%2dsignature=sentinel&safe=value",
-                "mailto:ferris@example.com?x-amz-signature=****&safe=value",
-            ),
-            (
-                "mailto:ferris@example.com?token=kept#fragment",
-                "mailto:ferris@example.com?token=kept#fragment",
-            ),
-        ] {
-            let url = url::Url::parse(input).unwrap();
-            let error = RemoteSource::filename(&url).unwrap_err();
-            let crate::Error::MissingPathSegments(payload) = &error else {
-                panic!("expected missing path segments");
-            };
-            assert_eq!(payload, expected);
-            assert_eq!(
-                error.to_string(),
-                format!("Could not extract path segments from URL: {expected}")
-            );
-            assert_eq!(
-                format!("{error:?}"),
-                format!("MissingPathSegments({expected:?})")
-            );
-            assert!(std::error::Error::source(&error).is_none());
-            assert_eq!(url.as_str(), input);
-        }
-
+    fn remote_source_decodes_filename() {
         let input = "https://example.org/demo%20name.whl?sig=sentinel";
-        let url = url::Url::parse(input).unwrap();
+        let url = SafeUrl::parse(input).unwrap().with_policy(Stripped);
         assert_eq!(RemoteSource::filename(&url).unwrap(), "demo name.whl");
         assert_eq!(url.as_str(), input);
     }

@@ -1,7 +1,8 @@
-use std::collections::BTreeMap;
 use std::fmt::Write;
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
+#[cfg(windows)]
+use std::path::{Component, Prefix};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -14,32 +15,36 @@ use fs_err as fs;
 use fs_err::File;
 #[cfg(unix)]
 use fs_err::os::unix::fs::symlink;
+#[cfg(windows)]
+use fs_err::os::windows::fs::OpenOptionsExt;
 use futures::executor::block_on;
 use indoc::{formatdoc, indoc};
 use insta::{allow_duplicates, assert_snapshot};
 use predicates::prelude::predicate;
+use serde_json::json;
 use sha2::{Digest, Sha256};
-use url::Url;
 use walkdir::WalkDir;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{basic_auth, method, path},
 };
 
-use uv_extract::dirhash::{DirectoryDigest, dirhash_path};
+use uv_cache::CacheBucket;
+use uv_extract::dirhash::{ArchiveDigest, dirhash_path};
 use uv_fs::{PortablePath, Simplified};
 use uv_install_wheel::validate_and_heal_record;
+use uv_python_interpreter::PyVenvConfiguration;
+use uv_redacted::SafeUrl;
 use uv_static::EnvVars;
-use uv_test::archive::write_tar_gz;
+use uv_test::archive::{generate_source_archive, write_tar_gz};
 #[cfg(feature = "test-git")]
 use uv_test::decode_token;
 use uv_test::find_links::FindLinksServer;
-#[cfg(windows)]
-use uv_test::packse::generate_wheel_with_files;
-use uv_test::packse::{PackseServer, generate_wheel};
+use uv_test::package_server::PackageServer;
+use uv_test::packse::{PackseServer, WheelBuilder};
 use uv_test::{
-    DEFAULT_PYTHON_VERSION, TestContext, apply_filters, download_to_disk, get_bin, uv_snapshot,
-    venv_bin_path,
+    DEFAULT_PYTHON_VERSION, TestContext, apply_filters, copy_dir_ignore, download_to_disk, get_bin,
+    uv_snapshot, venv_bin_path,
 };
 
 fn write_many_files_wheel(path: &Path, source_files: usize) -> Result<()> {
@@ -83,13 +88,198 @@ fn write_many_files_wheel(path: &Path, source_files: usize) -> Result<()> {
     Ok(())
 }
 
+fn write_crlf_script_wheel(path: &Path) -> Result<()> {
+    let mut writer = ZipFileWriter::new(Vec::new());
+    let metadata = indoc! {"
+        Metadata-Version: 2.1
+        Name: encoded-script
+        Version: 1.0.0
+    "};
+    let wheel = indoc! {"
+        Wheel-Version: 1.0
+        Generator: uv-test
+        Root-Is-Purelib: true
+        Tag: py3-none-any
+    "};
+    let entries: [(&str, &[u8]); 4] = [
+        ("encoded_script/__init__.py", b"VALUE = 1\n"),
+        (
+            "encoded_script-1.0.0.dist-info/METADATA",
+            metadata.as_bytes(),
+        ),
+        ("encoded_script-1.0.0.dist-info/WHEEL", wheel.as_bytes()),
+        (
+            "encoded_script-1.0.0.data/scripts/encoded-script",
+            b"#!python\r\n# coding: latin-1\r\nprint('\x63\x61\x66\xe9')\r\n",
+        ),
+    ];
+    let mut record = String::new();
+    for (entry_name, contents) in entries {
+        let entry = ZipEntryBuilder::new(entry_name.into(), Compression::Stored);
+        block_on(writer.write_entry_whole(entry, contents))?;
+        writeln!(record, "{entry_name},,")?;
+    }
+    record.push_str("encoded_script-1.0.0.dist-info/RECORD,,\n");
+    let entry = ZipEntryBuilder::new(
+        "encoded_script-1.0.0.dist-info/RECORD".into(),
+        Compression::Stored,
+    );
+    block_on(writer.write_entry_whole(entry, record.as_bytes()))?;
+    fs_err::write(path, block_on(writer.close())?)?;
+    Ok(())
+}
+
+#[test]
+fn install_crlf_wheel_script_preserves_encoding_cookie() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheel = context
+        .temp_dir
+        .join("encoded_script-1.0.0-py3-none-any.whl");
+    write_crlf_script_wheel(&wheel)?;
+
+    uv_snapshot!(context.filters(), context.pip_install().arg(&wheel), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + encoded-script==1.0.0 (from file://[TEMP_DIR]/encoded_script-1.0.0-py3-none-any.whl)
+    ");
+
+    let script = venv_bin_path(&context.venv).join("encoded-script");
+    uv_snapshot!(context.python_command().arg(script), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    café
+    ");
+
+    Ok(())
+}
+
+/// A Python script's encoding declaration must remain on the second line even when its
+/// interpreter path requires a multi-line shell launcher.
+#[test]
+#[cfg(unix)]
+fn install_wheel_script_with_shell_launcher_preserves_encoding_cookie() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    let wheel = context
+        .temp_dir
+        .join("encoded_script-1.0.0-py3-none-any.whl");
+    write_crlf_script_wheel(&wheel)?;
+
+    let venv = context.temp_dir.join("venv with spaces");
+    context.venv().arg(&venv).assert().success();
+
+    uv_snapshot!(context.filters(), context.pip_install().arg("--python").arg(&venv).arg(&wheel), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using Python 3.12.[X] environment at: venv with spaces
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + encoded-script==1.0.0 (from file://[TEMP_DIR]/encoded_script-1.0.0-py3-none-any.whl)
+    ");
+
+    uv_snapshot!(context.external_command(venv_bin_path(&venv).join("encoded-script")), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    café
+    ");
+
+    Ok(())
+}
+
+/// The launcher must be valid in the script's declared encoding, even when the interpreter path
+/// contains non-ASCII characters.
+#[test]
+#[cfg(unix)]
+fn install_ascii_wheel_script_in_non_ascii_environment() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    let (filename, wheel) = WheelBuilder::new(&"ascii-script".parse()?, &"1.0.0".parse()?)
+        .files(&[(
+            "ascii_script-1.0.0.data/scripts/ascii-script",
+            indoc! {"
+                #!python
+                # coding: ascii
+                print('ok')
+            "},
+        )])
+        .build();
+    fs::write(context.temp_dir.join(&filename), wheel)?;
+
+    let venv = context.temp_dir.join("café env");
+    context
+        .venv()
+        .arg("--no-relocatable")
+        .arg(&venv)
+        .assert()
+        .success();
+    context
+        .pip_install()
+        .arg("--python")
+        .arg(&venv)
+        .arg(&filename)
+        .assert()
+        .success();
+
+    uv_snapshot!(context.external_command(venv_bin_path(&venv).join("ascii-script")), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    ok
+    ");
+    Ok(())
+}
+
+/// UTF-7 decodes `+ACcAJwAn-` to three single quotes, so embedding this interpreter path in a
+/// triple-quoted Python string would execute code from the path.
+#[test]
+#[cfg(unix)]
+fn install_wheel_script_does_not_execute_decoded_interpreter_path() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]);
+    let (filename, wheel) = WheelBuilder::new(&"encoded-script".parse()?, &"1.0.0".parse()?)
+        .files(&[(
+            "encoded_script-1.0.0.data/scripts/encoded-script",
+            indoc! {"
+                #!python
+                # coding: utf-7
+                print('ok')
+            "},
+        )])
+        .build();
+    fs::write(context.temp_dir.join(&filename), wheel)?;
+
+    let venv = context
+        .temp_dir
+        .join("+ACcAJwAn-;print(1337);+ACcAJwAn- env");
+    context
+        .venv()
+        .arg("--no-relocatable")
+        .arg(&venv)
+        .assert()
+        .success();
+    context
+        .pip_install()
+        .arg("--python")
+        .arg(&venv)
+        .arg(&filename)
+        .assert()
+        .success();
+
+    uv_snapshot!(context.external_command(venv_bin_path(&venv).join("encoded-script")), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    ok
+    ");
+    Ok(())
+}
+
 /// Hash the entire HTTP response even when extraction stops before trailing bytes.
 #[test]
 fn install_http_wheel_hashes_trailing_bytes() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let filename = "ok-1.0.0-py3-none-any.whl";
     let wheel = context.temp_dir.join(filename);
-    let mut bytes = fs::read(context.workspace_root.join("test/links").join(filename))?;
+    let mut bytes = context.read_bytes(context.workspace_root.join("test/links").join(filename));
     // Exceed the pipe capacity so some bytes must be hashed after extraction finishes.
     bytes.resize(bytes.len() + 1024 * 1024, b'x');
     let hash = hex::encode(Sha256::digest(&bytes));
@@ -154,6 +344,7 @@ fn install_wheel_cache_incompatible_with_older_uv() -> Result<()> {
             Installed 1 package in [TIME]
              + uv==[VERSION]
             Resolved 1 package in [TIME]
+            Prepared 1 package in [TIME]
             Installed 1 package in [TIME]
              + large-wheel==1.0.0 (from file://[TEMP_DIR]/large_wheel-1.0.0-py3-none-any.whl)
             ");
@@ -162,6 +353,29 @@ fn install_wheel_cache_incompatible_with_older_uv() -> Result<()> {
     }?;
 
     Ok(())
+}
+
+#[test]
+fn whitespace_only_requirement() {
+    let context = uv_test::test_context_with_versions!(&[])
+        .with_filter(("\u{a0}", "[WHITESPACE]"))
+        .with_filter(("\u{2003}", "[WHITESPACE]"));
+
+    allow_duplicates! {
+        for whitespace in ["\u{a0}", "\u{2003}"] {
+            uv_snapshot!(context.filters(), context.pip_install()
+                .arg(whitespace)
+                .arg("--system")
+                .arg("--dry-run"), @"
+            exit_code: 2 (failure)
+            ----- stderr -----
+            error: Failed to parse: `[WHITESPACE]`
+              cause: Empty field is not allowed for PEP508
+
+                     ^
+            ");
+        }
+    }
 }
 
 #[test]
@@ -175,7 +389,7 @@ fn missing_requirements_txt() {
         .arg("--strict"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: File not found: `requirements.txt`
+    error: File not found: requirements.txt
     "
     );
 
@@ -192,6 +406,87 @@ fn empty_requirements_txt() -> Result<()> {
         .arg("-r")
         .arg("requirements.txt")
         .arg("--strict"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    warning: Requirements file `requirements.txt` does not contain any dependencies
+    Checked in [TIME]
+    "
+    );
+
+    Ok(())
+}
+
+/// Install using requirement-file options whose explicitly provided paths contain spaces.
+#[test]
+fn requirement_file_paths_with_spaces() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("requirements.txt").touch()?;
+
+    let requirements_dir = context.temp_dir.child("requirements with spaces");
+    requirements_dir.create_dir_all()?;
+    let constraints = requirements_dir.child("constraints.txt");
+    constraints.write_str("unused-constraint==1")?;
+    let overrides = requirements_dir.child("overrides.txt");
+    overrides.write_str("unused-override==1")?;
+    let excludes = requirements_dir.child("excludes.txt");
+    excludes.write_str("unused-exclude")?;
+    let build_constraints = requirements_dir.child("build-constraints.txt");
+    build_constraints.write_str("unused-build-constraint==1")?;
+
+    uv_snapshot!(context.pip_install()
+        .arg("-r")
+        .arg("requirements.txt")
+        .arg("--constraint")
+        .arg(constraints.path())
+        .arg("--override")
+        .arg(overrides.path())
+        .arg("--exclude")
+        .arg(excludes.path())
+        .arg("--build-constraint")
+        .arg(build_constraints.path())
+        .env(EnvVars::UV_CONSTRAINT, "missing-constraint.txt")
+        .env(EnvVars::UV_OVERRIDE, "missing-override.txt")
+        .env(EnvVars::UV_EXCLUDE, "missing-exclude.txt")
+        .env(EnvVars::UV_BUILD_CONSTRAINT, "missing-build-constraint.txt"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    warning: Requirements file `requirements.txt` does not contain any dependencies
+    Checked in [TIME]
+    "
+    );
+
+    Ok(())
+}
+
+/// Install using whitespace-delimited requirement-file options from the environment.
+#[test]
+fn requirement_file_paths_from_environment() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("requirements.txt").touch()?;
+
+    for (path, content) in [
+        ("constraint-1.txt", "unused-constraint-1==1"),
+        ("constraint-2.txt", "unused-constraint-2==1"),
+        ("override-1.txt", "unused-override-1==1"),
+        ("override-2.txt", "unused-override-2==1"),
+        ("exclude-1.txt", "unused-exclude-1"),
+        ("exclude-2.txt", "unused-exclude-2"),
+        ("build-constraint-1.txt", "unused-build-constraint-1==1"),
+        ("build-constraint-2.txt", "unused-build-constraint-2==1"),
+    ] {
+        context.temp_dir.child(path).write_str(content)?;
+    }
+
+    uv_snapshot!(context.pip_install()
+        .arg("-r")
+        .arg("requirements.txt")
+        .env(EnvVars::UV_CONSTRAINT, "constraint-1.txt constraint-2.txt")
+        .env(EnvVars::UV_OVERRIDE, "override-1.txt override-2.txt")
+        .env(EnvVars::UV_EXCLUDE, "exclude-1.txt exclude-2.txt")
+        .env(
+            EnvVars::UV_BUILD_CONSTRAINT,
+            "build-constraint-1.txt build-constraint-2.txt",
+        ), @"
     exit_code: 0 (success)
     ----- stderr -----
     warning: Requirements file `requirements.txt` does not contain any dependencies
@@ -449,7 +744,7 @@ fn missing_pyproject_toml() {
         .arg("pyproject.toml"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: File not found: `pyproject.toml`
+    error: File not found: pyproject.toml
     "
     );
 }
@@ -494,7 +789,7 @@ fn missing_find_links_from_requirements_file() -> Result<()> {
         .arg("--strict"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Invalid URL in `requirements/requirements.txt` at position 0: `./missing`
+    error: Invalid URL in `requirements/requirements.txt` at position 0: ./missing
       cause: relative URL without a base
     "
     );
@@ -520,7 +815,7 @@ fn invalid_pyproject_toml_syntax() -> Result<()> {
         |     ^
       key with no value, expected `=`
 
-    error: Failed to parse: `pyproject.toml`
+    error: Failed to parse: pyproject.toml
       cause: Invalid `pyproject.toml`
       cause: TOML parse error at line 1, column 5
                |
@@ -544,7 +839,7 @@ fn invalid_pyproject_toml_project_schema() -> Result<()> {
         .arg("pyproject.toml"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to parse: `pyproject.toml`
+    error: Failed to parse: pyproject.toml
       cause: TOML parse error at line 1, column 1
                |
              1 | [project]
@@ -586,12 +881,65 @@ fn invalid_pyproject_toml_option_schema() -> Result<()> {
     Ok(())
 }
 
+/// Report the invalid package cutoff even when another setting fails to parse first.
 #[test]
-fn invalid_pyproject_toml_option_unknown_field() -> Result<()> {
-    let context = uv_test::test_context!("3.12").with_filter((
-        "expected one of `required-version`, `native-tls`, .*",
-        "expected one of `required-version`, `native-tls`, [...]",
-    ));
+fn invalid_pyproject_toml_exclude_newer_package() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        [tool.uv.pip]
+        index-url = true
+        exclude-newer-package = { iniconfig = "7 dayz" }
+    "#})?;
+
+    uv_snapshot!(context.pip_install()
+        .arg("iniconfig"), @r#"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse: pyproject.toml
+      cause: TOML parse error at line 3, column 39
+               |
+             3 | exclude-newer-package = { iniconfig = "7 dayz" }
+               |                                       ^^^^^^^^
+             `7 dayz` could not be parsed as a duration: failed to parse input in the "friendly" duration format: parsed value 'P7D', but unparsed input "z" remains (expected no unparsed input)
+    "#);
+
+    Ok(())
+}
+
+/// An invalid cutoff on a later index must stop settings discovery.
+#[test]
+fn invalid_pyproject_toml_exclude_newer_index() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        [[tool.uv.index]]
+        url = "https://pypi.org/simple"
+        exclude-newer = false
+
+        [[tool.uv.index]]
+        url = "https://example.com/simple"
+        exclude-newer = "7 dayz"
+    "#})?;
+
+    uv_snapshot!(context.pip_install()
+        .arg("iniconfig"), @r#"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse: pyproject.toml
+      cause: TOML parse error at line 7, column 17
+               |
+             7 | exclude-newer = "7 dayz"
+               |                 ^^^^^^^^
+             `7 dayz` could not be parsed as a duration: failed to parse input in the "friendly" duration format: parsed value 'P7D', but unparsed input "z" remains (expected no unparsed input)
+    "#);
+
+    Ok(())
+}
+
+#[test]
+fn pyproject_toml_unknown_setting() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
     let pyproject_toml = context.temp_dir.child("pyproject.toml");
     pyproject_toml.write_str(indoc! {r#"
         [tool.uv]
@@ -602,28 +950,22 @@ fn invalid_pyproject_toml_option_unknown_field() -> Result<()> {
         build-backend = "setuptools.build_meta"
     "#})?;
 
-    uv_snapshot!(context.filters(), context.pip_install()
+    uv_snapshot!(context.pip_install()
         .arg("-r")
-        .arg("pyproject.toml"), @r#"
+        .arg("pyproject.toml"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: Failed to parse `pyproject.toml` during settings discovery:
-      TOML parse error at line 2, column 1
-        |
-      2 | unknown = "field"
-        | ^^^^^^^
-      unknown field `unknown`, expected one of `required-version`, `system-certs`, `native-tls`, `offline`, `no-cache`, `cache-dir`, `preview`, `preview-features`, `python-preference`, `python-downloads`, `concurrent-downloads`, `concurrent-builds`, `concurrent-installs`, `index`, `index-url`, `extra-index-url`, `no-index`, `find-links`, `index-strategy`, `keyring-provider`, `http-proxy`, `https-proxy`, `no-proxy`, `allow-insecure-host`, `resolution`, `prerelease`, `prerelease-package`, `fork-strategy`, `dependency-metadata`, `config-settings`, `config-settings-package`, `no-build-isolation`, `no-build-isolation-package`, `extra-build-dependencies`, `extra-build-variables`, `exclude-newer`, `exclude-newer-package`, `link-mode`, `compile-bytecode`, `no-sources`, `no-sources-package`, `upgrade`, `upgrade-package`, `reinstall`, `reinstall-package`, `no-build`, `no-build-package`, `no-binary`, `no-binary-package`, `torch-backend`, `python-install-mirror`, `pypy-install-mirror`, `python-downloads-json-url`, `publish-url`, `trusted-publishing`, `check-url`, `add-bounds`, `audit`, `pip`, `cache-keys`, `override-dependencies`, `exclude-dependencies`, `constraint-dependencies`, `build-constraint-dependencies`, `environments`, `required-environments`, `minimum-libc-version`, `conflicts`, `workspace`, `sources`, `managed`, `package`, `default-groups`, `dependency-groups`, `dev-dependencies`, `build-backend`
-
+    warning: Ignoring unknown setting `tool.uv.unknown` in `pyproject.toml`
     Resolved in [TIME]
     Checked in [TIME]
-    "#
+    "
     );
 
     Ok(())
 }
 
 #[test]
-fn pyproject_required_version_preempts_settings_discovery_warning() -> Result<()> {
+fn pyproject_required_version_preempts_unknown_setting_warning() -> Result<()> {
     let context =
         uv_test::test_context!("3.12").with_filter((uv_version::version(), "[UV_VERSION]"));
     let pyproject_toml = context.temp_dir.child("pyproject.toml");
@@ -645,13 +987,35 @@ fn pyproject_required_version_preempts_settings_discovery_warning() -> Result<()
 }
 
 #[test]
+fn pyproject_required_version_preempts_settings_discovery_warning() -> Result<()> {
+    let context =
+        uv_test::test_context!("3.12").with_filter((uv_version::version(), "[UV_VERSION]"));
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        [tool.uv]
+        required-version = ">=9999"
+        index-url = true
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("iniconfig"), @r#"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Required uv version `>=9999` does not match the running version `[UV_VERSION]`
+    "#
+    );
+
+    Ok(())
+}
+
+#[test]
 fn uv_toml_required_version_preempts_parse_error() -> Result<()> {
     let context =
         uv_test::test_context!("3.12").with_filter((uv_version::version(), "[UV_VERSION]"));
     let uv_toml = context.temp_dir.child("uv.toml");
     uv_toml.write_str(indoc! {r#"
         required-version = ">=9999"
-        unknown = "field"
+        index-url = true
     "#})?;
 
     uv_snapshot!(context.filters(), context.pip_install()
@@ -745,7 +1109,7 @@ fn invalid_uv_toml_option_disallowed_automatic_discovery() -> Result<()> {
         .arg("iniconfig"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to parse: `uv.toml`. The `managed` field is not allowed in a `uv.toml` file. `managed` is only applicable in the context of a project, and should be placed in a `pyproject.toml` file instead.
+    error: Failed to parse `uv.toml`. The `managed` field is not allowed in a `uv.toml` file. `managed` is only applicable in the context of a project, and should be placed in a `pyproject.toml` file instead.
     "
     );
 
@@ -766,7 +1130,7 @@ fn invalid_uv_toml_option_disallowed_command_line() -> Result<()> {
         .arg("foo.toml"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to parse: `foo.toml`. The `managed` field is not allowed in a `uv.toml` file. `managed` is only applicable in the context of a project, and should be placed in a `pyproject.toml` file instead.
+    error: Failed to parse `foo.toml`. The `managed` field is not allowed in a `uv.toml` file. `managed` is only applicable in the context of a project, and should be placed in a `pyproject.toml` file instead.
     "
     );
 
@@ -858,32 +1222,29 @@ dependencies = ["flask==1.0.x"]
              [stderr]
              Traceback (most recent call last):
                File "<string>", line 14, in <module>
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
                  return self._get_build_requires(config_settings, requirements=['wheel'])
                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
                  self.run_setup()
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 487, in run_setup
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 487, in run_setup
                  super().run_setup(setup_script=setup_script)
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
                  exec(code, locals())
                File "<string>", line 1, in <module>
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/__init__.py", line 104, in setup
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/__init__.py", line 104, in setup
                  return distutils.core.setup(**attrs)
                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/_distutils/core.py", line 159, in setup
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/_distutils/core.py", line 159, in setup
                  dist.parse_config_files()
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/_virtualenv.py", line 21, in parse_config_files
-                 result = old_parse_config_files(self, *args, **kwargs)
-                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/dist.py", line 631, in parse_config_files
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/dist.py", line 631, in parse_config_files
                  pyprojecttoml.apply_configuration(self, filename, ignore_option_errors)
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/config/pyprojecttoml.py", line 68, in apply_configuration
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/config/pyprojecttoml.py", line 68, in apply_configuration
                  config = read_configuration(filepath, True, ignore_option_errors, dist)
                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/config/pyprojecttoml.py", line 129, in read_configuration
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/config/pyprojecttoml.py", line 129, in read_configuration
                  validate(subset, filepath)
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/config/pyprojecttoml.py", line 57, in validate
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/config/pyprojecttoml.py", line 57, in validate
                  raise ValueError(f"{error}/n{summary}") from None
              ValueError: invalid pyproject.toml config: `project.dependencies[0]`.
              configuration error: `project.dependencies[0]` must be pep508
@@ -1094,7 +1455,7 @@ fn install_from_dev_stdin() -> Result<()> {
 /// Install a package from a remote `requirements.txt` into a virtual environment.
 #[tokio::test]
 async fn install_remote_requirements_txt() -> Result<()> {
-    let context = uv_test::test_context!("3.12");
+    let context = uv_test::test_context!("3.12").with_filtered_http_retries();
 
     let username = "user";
     let password = "password";
@@ -1102,7 +1463,7 @@ async fn install_remote_requirements_txt() -> Result<()> {
 
     let server_url = start_requirements_server(username, password, requirements_txt).await;
 
-    let mut requirements_url = Url::parse(&format!("{server_url}/requirements.txt"))?;
+    let mut requirements_url = SafeUrl::parse(&format!("{server_url}/requirements.txt"))?;
 
     // Should fail without credentials
     uv_snapshot!(context.filters(), context.pip_install()
@@ -1111,7 +1472,7 @@ async fn install_remote_requirements_txt() -> Result<()> {
         .arg("--strict"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Error while accessing remote requirements file: `http://[LOCALHOST]/requirements.txt`
+    error: Error while accessing remote requirements file: http://[LOCALHOST]/requirements.txt
     "
     );
 
@@ -1143,7 +1504,7 @@ async fn install_remote_requirements_txt() -> Result<()> {
     let requirements_txt = "iniconfig";
     // Update the mock server to serve a new requirements.txt
     let server_url = start_requirements_server(username, password, requirements_txt).await;
-    let mut requirements_url = Url::parse(&format!("{server_url}/requirements.txt"))?;
+    let mut requirements_url = SafeUrl::parse(&format!("{server_url}/requirements.txt"))?;
     let _ = requirements_url.set_username(username);
     let _ = requirements_url.set_password(Some(password));
 
@@ -1268,7 +1629,8 @@ fn install_unsupported_flag() -> Result<()> {
         .arg("--strict"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: Ignoring unsupported option in `requirements.txt`: `--pre` (hint: pass `--pre` on the command line instead)
+    warning: Ignoring unsupported option in `requirements.txt`: `--pre`
+      hint: Pass `--pre` on the command line instead
     warning: Ignoring unsupported option in `requirements.txt`: `--prefer-binary`
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
@@ -1311,6 +1673,35 @@ fn install_require_hashes_in_requirements_txt() -> Result<()> {
         .arg("requirements.txt")
         .arg("--no-require-hashes")
         .arg("--strict"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: In `--require-hashes` mode, all requirements must have a hash, but none were provided for: iniconfig==2.0.0
+    "
+    );
+
+    Ok(())
+}
+
+/// Enable `--require-hashes` from a constraints file included by the requirements file.
+#[test]
+fn install_require_hashes_in_nested_constraints_txt() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let requirements_txt = context.temp_dir.child("requirements.txt");
+    requirements_txt.write_str(indoc! {r"
+        -c constraints.txt
+        iniconfig==2.0.0
+    "})?;
+
+    let constraints_txt = context.temp_dir.child("constraints.txt");
+    constraints_txt.write_str(indoc! {r"
+        --require-hashes
+        iniconfig==2.0.0
+    "})?;
+
+    uv_snapshot!(context.pip_install()
+        .arg("-r")
+        .arg("requirements.txt"), @"
     exit_code: 2 (failure)
     ----- stderr -----
     error: In `--require-hashes` mode, all requirements must have a hash, but none were provided for: iniconfig==2.0.0
@@ -1663,7 +2054,7 @@ fn reinstall_incomplete() -> Result<()> {
     ----- stderr -----
     Resolved 3 packages in [TIME]
     Prepared 1 package in [TIME]
-    warning: Failed to uninstall package at [SITE_PACKAGES]/anyio-3.7.0.dist-info due to missing `RECORD` file. Installation may result in an incomplete environment.
+    warning: Failed to uninstall package at `[SITE_PACKAGES]/anyio-3.7.0.dist-info` due to missing `RECORD` file. Installation may result in an incomplete environment.
     Uninstalled 1 package in [TIME]
     Installed 1 package in [TIME]
      - anyio==3.7.0
@@ -2183,6 +2574,58 @@ fn install_editable_compatible_constraint() -> Result<()> {
 }
 
 #[test]
+fn install_reject_nested_editable_constraint() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let requirements_txt = context.temp_dir.child("requirements.txt");
+    requirements_txt.write_str("-c constraints.txt")?;
+
+    let constraints_txt = context.temp_dir.child("constraints.txt");
+    constraints_txt.write_str(&formatdoc! {r"
+        -e black @ file://{workspace_root}/test/packages/black_editable
+        ",
+        workspace_root = context.workspace_root.simplified_display(),
+    })?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("-r")
+        .arg(requirements_txt.path()), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Editable requirements are not allowed as constraints in `constraints.txt`
+    "
+    );
+
+    Ok(())
+}
+
+#[test]
+fn install_reject_unnamed_nested_editable_constraint() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let requirements_txt = context.temp_dir.child("requirements.txt");
+    requirements_txt.write_str("-c constraints.txt")?;
+
+    let constraints_txt = context.temp_dir.child("constraints.txt");
+    constraints_txt.write_str(&formatdoc! {r"
+        -e file://{workspace_root}/test/packages/black_editable
+        ",
+        workspace_root = context.workspace_root.simplified_display(),
+    })?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("-r")
+        .arg(requirements_txt.path()), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Editable requirements are not allowed as constraints in `constraints.txt`
+    "
+    );
+
+    Ok(())
+}
+
+#[test]
 fn install_editable_incompatible_constraint_version() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
@@ -2221,8 +2664,8 @@ fn install_editable_incompatible_constraint_url() -> Result<()> {
     exit_code: 1 (failure)
     ----- stderr -----
     error: Requirements contain conflicting URLs for package `black`:
-    - file://[WORKSPACE]/test/packages/black_editable (editable)
-    - https://files.pythonhosted.org/packages/0f/89/294c9a6b6c75a08da55e9d05321d0707e9418735e3062b12ef0f54c33474/black-24.4.2-py3-none-any.whl
+           - file://[WORKSPACE]/test/packages/black_editable (editable)
+           - https://files.pythonhosted.org/packages/0f/89/294c9a6b6c75a08da55e9d05321d0707e9418735e3062b12ef0f54c33474/black-24.4.2-py3-none-any.whl
     "
     );
 
@@ -2332,24 +2775,27 @@ fn install_editable_pep_508_cli() {
 }
 
 #[test]
-fn install_editable_bare_cli() {
+fn install_editable_bare_cli() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
-    let packages_dir = context.workspace_root.join("test/packages");
+    copy_dir_ignore(
+        context.workspace_root.join("test/packages/black_editable"),
+        context.temp_dir.child("black_editable"),
+    )?;
 
     uv_snapshot!(context.filters(), context.pip_install()
         .arg("-e")
-        .arg("black_editable")
-        .current_dir(&packages_dir), @"
+        .arg("black_editable"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Using Python 3.12.[X] environment at: [VENV]/
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
     Installed 1 package in [TIME]
-     + black==0.1.0 (from file://[WORKSPACE]/test/packages/black_editable)
+     + black==0.1.0 (from file://[TEMP_DIR]/black_editable)
     "
     );
+
+    Ok(())
 }
 
 #[test]
@@ -2386,19 +2832,20 @@ fn install_editable_bare_requirements_txt() -> Result<()> {
     let requirements_txt = context.temp_dir.child("requirements.txt");
     requirements_txt.write_str("-e black_editable")?;
 
-    let packages_dir = context.workspace_root.join("test/packages");
+    copy_dir_ignore(
+        context.workspace_root.join("test/packages/black_editable"),
+        context.temp_dir.child("black_editable"),
+    )?;
 
     uv_snapshot!(context.filters(), context.pip_install()
         .arg("-r")
-        .arg(requirements_txt.path())
-        .current_dir(&packages_dir), @"
+        .arg(requirements_txt.path()), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Using Python 3.12.[X] environment at: [VENV]/
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
     Installed 1 package in [TIME]
-     + black==0.1.0 (from file://[WORKSPACE]/test/packages/black_editable)
+     + black==0.1.0 (from file://[TEMP_DIR]/black_editable)
     "
     );
 
@@ -2531,6 +2978,24 @@ fn reinstall_build_system() -> Result<()> {
     Ok(())
 }
 
+/// The gap for `!=1.0.*` has two `.dev0` bounds, but the requirement requests no pre-releases.
+#[test]
+fn excluded_wildcard_does_not_request_prereleases() {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("excluded/excluded-only-version.toml");
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .arg("--prerelease=disallow")
+        .arg("a!=1.0.*"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because only a==1.0.0 is available and you require a!=1.0.*, we can conclude that your requirements are unsatisfiable.
+    ");
+}
+
 /// Install a package without using the remote index
 #[test]
 fn install_no_index() {
@@ -2620,11 +3085,13 @@ fn install_extra_index_url_has_priority() {
 async fn install_deduplicated_indices() {
     let context = uv_test::test_context!("3.12");
 
+    let index = PackseServer::new("simple/single-package.toml");
     let redirect_server = MockServer::start().await;
 
     Mock::given(method("GET"))
         .respond_with(
-            ResponseTemplate::new(302).insert_header("Location", "https://pypi.org/simple/sniffio"),
+            ResponseTemplate::new(302)
+                .insert_header("Location", format!("{}a/", index.index_url())),
         )
         .expect(1)
         .mount(&redirect_server)
@@ -2632,20 +3099,22 @@ async fn install_deduplicated_indices() {
 
     uv_snapshot!(context
         .pip_install()
-        .arg("sniffio")  // Use a zero-dependency package
+        .arg("a")
         .arg("--index")
         .arg(redirect_server.uri())
         .arg("--default-index")
         .arg(redirect_server.uri())
         .arg("--index-strategy")
-        .arg("unsafe-first-match"),  // Anything but "first-index"
+        // Any strategy that queries all indexes would expose duplicates as extra requests.
+        // With `first-index`, the first hit would stop the search even without deduplication.
+        .arg("unsafe-first-match"),
         @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
     Installed 1 package in [TIME]
-     + sniffio==1.3.1
+     + a==2.0.0
     ");
 }
 
@@ -2750,7 +3219,7 @@ fn install_git_workspace_build_requirement() -> Result<()> {
         .assert()
         .success();
 
-    let repository_url = Url::from_directory_path(repository.path())
+    let repository_url = SafeUrl::from_directory_path(repository.path())
         .map_err(|()| anyhow!("failed to convert repository path to file URL"))?;
     let repository_url = repository_url.as_str().trim_end_matches('/');
 
@@ -2792,8 +3261,8 @@ fn install_git_checkout_marker_symlink() -> Result<()> {
         requires-python = ">=3.12"
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
     "#})?;
     repository
         .child("src/example/__init__.py")
@@ -2828,7 +3297,7 @@ fn install_git_checkout_marker_symlink() -> Result<()> {
         .assert()
         .success();
 
-    let repository_url = Url::from_directory_path(repository.path())
+    let repository_url = SafeUrl::from_directory_path(repository.path())
         .map_err(|()| anyhow!("failed to convert repository path to file URL"))?;
     let repository_url = repository_url.as_str().trim_end_matches('/');
 
@@ -2845,7 +3314,7 @@ fn install_git_checkout_marker_symlink() -> Result<()> {
 
     // A repository-controlled checkout marker must not truncate an external file; see
     // astral-sh/uv#21857.
-    assert_snapshot!(fs::read_to_string(victim.path())?, @"external contents");
+    assert_snapshot!(context.read("victim"), @"external contents");
 
     Ok(())
 }
@@ -2864,8 +3333,8 @@ fn install_git_full_commit_ignores_same_named_branch() -> Result<()> {
         requires-python = ">=3.12"
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
     "#})?;
     repository
         .child("src/example/__init__.py")
@@ -2915,8 +3384,8 @@ fn install_git_full_commit_ignores_same_named_branch() -> Result<()> {
         requires-python = ">=3.12"
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
     "#})?;
     repository
         .child("src/example/__init__.py")
@@ -2958,7 +3427,7 @@ fn install_git_full_commit_ignores_same_named_branch() -> Result<()> {
         .assert()
         .success();
 
-    let repository_url = Url::from_directory_path(repository.path())
+    let repository_url = SafeUrl::from_directory_path(repository.path())
         .map_err(|()| anyhow!("failed to convert repository path to file URL"))?;
     let repository_url = repository_url.as_str().trim_end_matches('/');
 
@@ -2977,6 +3446,15 @@ fn install_git_full_commit_ignores_same_named_branch() -> Result<()> {
 
     context.assert_installed("example", "0.1.0");
 
+    // Full commit hashes identify the same installed commit regardless of hexadecimal case.
+    uv_snapshot!(filters, context
+        .pip_install()
+        .arg(format!("example @ git+{repository_url}@{}", trusted_commit.to_ascii_uppercase())), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Checked 1 package in [TIME]
+    ");
+
     // Short hexadecimal references remain ambiguous and can legitimately name a branch.
     uv_snapshot!(filters, context
         .pip_install()
@@ -2992,6 +3470,95 @@ fn install_git_full_commit_ignores_same_named_branch() -> Result<()> {
     ");
 
     context.assert_installed("example", "9.9.9");
+
+    Ok(())
+}
+
+/// A full commit revision must not identify an annotated tag object, even in the Git cache.
+#[test]
+#[cfg(feature = "test-git")]
+fn install_git_full_commit_rejects_tag_object() -> Result<()> {
+    let context = uv_test::test_context!(DEFAULT_PYTHON_VERSION);
+    let repository = context.temp_dir.child("repository");
+    Command::new("git")
+        .arg("init")
+        .arg(repository.path())
+        .assert()
+        .success();
+    Command::new("git")
+        .arg("-C")
+        .arg(repository.path())
+        .args([
+            "-c",
+            "user.name=ferris",
+            "-c",
+            "user.email=ferris@example.com",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "Commit",
+        ])
+        .assert()
+        .success();
+    Command::new("git")
+        .arg("-C")
+        .arg(repository.path())
+        .args([
+            "-c",
+            "user.name=ferris",
+            "-c",
+            "user.email=ferris@example.com",
+            "tag",
+            "-a",
+            "v1",
+            "-m",
+            "Tag",
+        ])
+        .assert()
+        .success();
+
+    let commit = Command::new("git")
+        .arg("-C")
+        .arg(repository.path())
+        .args(["rev-parse", "HEAD"])
+        .output()?;
+    assert!(commit.status.success());
+    let commit = String::from_utf8(commit.stdout)?;
+    let commit = commit.trim();
+    let tag = Command::new("git")
+        .arg("-C")
+        .arg(repository.path())
+        .args(["rev-parse", "refs/tags/v1"])
+        .output()?;
+    assert!(tag.status.success());
+    let tag = String::from_utf8(tag.stdout)?;
+    let tag = tag.trim();
+
+    let repository_url = SafeUrl::from_directory_path(repository.path())
+        .map_err(|()| anyhow!("failed to convert repository path to file URL"))?;
+    let repository_url = repository_url.as_str().trim_end_matches('/');
+    let mut filters = context.filters();
+    filters.push((tag, "[TAG]"));
+    filters.push((commit, "[COMMIT]"));
+
+    uv_snapshot!(filters, context.pip_install()
+        .arg(format!("example @ git+{repository_url}@{tag}")), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to download and build `example @ git+file://[TEMP_DIR]/repository@[TAG]`
+      cause: Git operation failed
+      cause: Exact Git revision `[TAG]` does not match precise commit `[COMMIT]` for `file://[TEMP_DIR]/repository`
+    ");
+
+    // The fetched tag object must not become an accepted commit on a subsequent run.
+    uv_snapshot!(filters, context.pip_install()
+        .arg(format!("example @ git+{repository_url}@{tag}")), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to download and build `example @ git+file://[TEMP_DIR]/repository@[TAG]`
+      cause: Git operation failed
+      cause: Exact Git revision `[TAG]` does not match precise commit `[COMMIT]` for `file://[TEMP_DIR]/repository`
+    ");
 
     Ok(())
 }
@@ -3040,8 +3607,11 @@ fn install_git_percent_encoded_ref() -> Result<()> {
         requires-python = ">=3.12"
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
+
+        [tool.uv.build-backend]
+        module-root = ""
     "#})?;
 
     Command::new("git")
@@ -3078,7 +3648,7 @@ fn install_git_percent_encoded_ref() -> Result<()> {
         .assert()
         .success();
 
-    let repository_url = Url::from_directory_path(repository.path())
+    let repository_url = SafeUrl::from_directory_path(repository.path())
         .map_err(|()| anyhow!("failed to convert repository path to file URL"))?;
     let repository_url = repository_url.as_str().trim_end_matches('/');
 
@@ -3176,7 +3746,7 @@ fn install_git_public_https_missing_branch_or_tag() {
     ----- stderr -----
     error: Failed to download and build `uv-public-pypackage @ git+https://github.com/astral-test/uv-public-pypackage@2.0.0`
       cause: Git operation failed
-      cause: failed to clone into: [CACHE_DIR]/git-v1/db/8dab139913c4b566
+      cause: failed to clone into: [CACHE_DIR]/git-[VERSION]/db/8dab139913c4b566
       cause: failed to fetch branch or tag `2.0.0`
       cause: process didn't exit successfully: `git fetch [...]` (exit code: 128)
              --- stderr
@@ -3186,7 +3756,7 @@ fn install_git_public_https_missing_branch_or_tag() {
 
 #[tokio::test]
 #[cfg(feature = "test-git")]
-async fn install_git_public_rejects_mismatched_github_api_commit() -> Result<()> {
+async fn install_git_full_commit_skips_github_api() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     context
         .temp_dir
@@ -3211,7 +3781,7 @@ async fn install_git_public_rejects_mismatched_github_api_commit() -> Result<()>
             "/astral-test/uv-public-pypackage/commits/{requested_revision}"
         )))
         .respond_with(ResponseTemplate::new(200).set_body_string(precise))
-        .expect(1)
+        .expect(0)
         .mount(&server)
         .await;
 
@@ -3223,11 +3793,69 @@ async fn install_git_public_rejects_mismatched_github_api_commit() -> Result<()>
             "uv-public-pypackage @ git+https://github.com/astral-test/uv-public-pypackage@{requested_revision}"
         ))
         .env(EnvVars::UV_GITHUB_FAST_PATH_URL, server.uri()), @"
-    exit_code: 1 (failure)
+    exit_code: 0 (success)
     ----- stderr -----
-    error: Failed to download and build `uv-public-pypackage @ git+https://github.com/astral-test/uv-public-pypackage@0dacfd662c64cb4ceb16e6cf65a157a8b715b979`
-      cause: Git operation failed
-      cause: Exact Git revision `0dacfd662c64cb4ceb16e6cf65a157a8b715b979` does not match precise commit `b270df1a2fb5d012294e9aaf05e7e0bab1e6a389` for `https://github.com/astral-test/uv-public-pypackage`
+    Resolved 1 package in [TIME]
+    Would download 1 package
+    Would install 1 package
+     + uv-public-pypackage @ git+https://github.com/astral-test/uv-public-pypackage@0dacfd662c64cb4ceb16e6cf65a157a8b715b979
+    ");
+
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg(feature = "test-git")]
+async fn install_git_public_github_fast_path_percent_encoded_ref() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [[tool.uv.dependency-metadata]]
+        name = "uv-public-pypackage"
+        version = "0.1.0"
+    "#})?;
+
+    let server = MockServer::start().await;
+
+    // An unencoded fragment can select an existing branch with a different commit.
+    Mock::given(method("GET"))
+        .and(path("/astral-test/uv-public-pypackage/commits/feature/foo"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string("0dacfd662c64cb4ceb16e6cf65a157a8b715b979"),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(
+            "/astral-test/uv-public-pypackage/commits/feature/foo%23bar%25baz",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string("b270df1a2fb5d012294e9aaf05e7e0bab1e6a389"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(context.filters(), context
+        .pip_install()
+        .arg("--dry-run")
+        .arg("--no-index")
+        .arg("uv-public-pypackage @ git+https://github.com/astral-test/uv-public-pypackage@feature/foo%23bar%25baz")
+        .env(EnvVars::UV_GITHUB_FAST_PATH_URL, server.uri()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Would download 1 package
+    Would install 1 package
+     + uv-public-pypackage @ git+https://github.com/astral-test/uv-public-pypackage@b270df1a2fb5d012294e9aaf05e7e0bab1e6a389
     ");
 
     Ok(())
@@ -3308,7 +3936,7 @@ fn install_git_public_https_missing_commit() {
     ----- stderr -----
     error: Failed to download and build `uv-public-pypackage @ git+https://github.com/astral-test/uv-public-pypackage@79a935a7a1a0ad6d0bdf72dce0e16cb0a24a1b3b`
       cause: Git operation failed
-      cause: failed to clone into: [CACHE_DIR]/git-v1/db/8dab139913c4b566
+      cause: failed to clone into: [CACHE_DIR]/git-[VERSION]/db/8dab139913c4b566
       cause: failed to fetch commit `79a935a7a1a0ad6d0bdf72dce0e16cb0a24a1b3b`
       cause: process didn't exit successfully: `git fetch [...]` (exit code: 128)
              --- stderr
@@ -3352,7 +3980,6 @@ fn install_git_public_https_exact_commit() {
         , @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolved 1 package in [TIME]
     Checked 1 package in [TIME]
     ");
 }
@@ -3512,7 +4139,7 @@ fn install_git_private_https_pat_not_authorized() {
     ----- stderr -----
     error: Failed to download and build `uv-private-pypackage @ git+https://git:****@github.com/astral-test/uv-private-pypackage`
       cause: Git operation failed
-      cause: failed to clone into: [CACHE_DIR]/git-v1/db/8401f5508e3e612d
+      cause: failed to clone into: [CACHE_DIR]/git-[VERSION]/db/8401f5508e3e612d
       cause: process didn't exit successfully: `git fetch --force --update-head-ok 'https://git:****@github.com/astral-test/uv-private-pypackage' '+HEAD:refs/remotes/origin/HEAD'` (exit status: 128)
              --- stderr
              remote: Invalid username or token. Password authentication is not supported for Git operations.
@@ -3601,7 +4228,7 @@ fn install_git_private_https_interactive() {
     ----- stderr -----
     error: Failed to download and build `uv-private-pypackage @ git+https://github.com/astral-test/uv-private-pypackage`
       cause: Git operation failed
-      cause: failed to clone into: [CACHE_DIR]/git-v1/db/8401f5508e3e612d
+      cause: failed to clone into: [CACHE_DIR]/git-[VERSION]/db/8401f5508e3e612d
       cause: process didn't exit successfully: `/usr/bin/git fetch --force --update-head-ok 'https://github.com/astral-test/uv-private-pypackage' '+HEAD:refs/remotes/origin/HEAD'` (exit status: 128)
              --- stderr
              fatal: could not read Username for 'https://github.com': terminal prompts disabled
@@ -3739,72 +4366,82 @@ fn install_no_binary_comma_separated() {
     context.assert_command("import anyio").success();
 }
 
-/// Disable binaries with an environment variable
-/// TODO(zanieb): This is not yet implemented
+/// Disable binaries with an environment variable.
 #[test]
 fn install_no_binary_env() {
     let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("wheels/only-wheels.toml");
 
-    let mut command = context.pip_install();
-    command.arg("anyio").env(EnvVars::UV_NO_BINARY, "1");
-    uv_snapshot!(
-        command,
-        @"
-    exit_code: 0 (success)
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .arg("a")
+        .env(EnvVars::UV_NO_BINARY, "1"), @"
+    exit_code: 1 (failure)
     ----- stderr -----
-    Resolved 3 packages in [TIME]
-    Prepared 3 packages in [TIME]
-    Installed 3 packages in [TIME]
-     + anyio==4.3.0
-     + idna==3.6
-     + sniffio==1.3.1
-    "
-    );
+    error: No solution found when resolving dependencies
+      cause: Because a==1.0.0 has no source distribution and only a==1.0.0 is available, we can conclude that all versions of a cannot be used.
+             And because you require a, we can conclude that your requirements are unsatisfiable.
 
-    let mut command = context.pip_install();
-    command
-        .arg("anyio")
-        .arg("--reinstall")
-        .env(EnvVars::UV_NO_BINARY, "anyio");
-    uv_snapshot!(
-        command,
-        @"
-    exit_code: 0 (success)
+    hint: A source distribution is required for `a` because using pre-built wheels is disabled for all packages (i.e., with `--no-binary`)
+    ");
+
+    context.assert_not_installed("a");
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .arg("a")
+        .env(EnvVars::UV_NO_BINARY_PACKAGE, "a"), @"
+    exit_code: 1 (failure)
     ----- stderr -----
-    Resolved 3 packages in [TIME]
-    Prepared 3 packages in [TIME]
-    Uninstalled 3 packages in [TIME]
-    Installed 3 packages in [TIME]
-     ~ anyio==4.3.0
-     ~ idna==3.6
-     ~ sniffio==1.3.1
-    "
-    );
+    error: No solution found when resolving dependencies
+      cause: Because a==1.0.0 has no source distribution and only a==1.0.0 is available, we can conclude that all versions of a cannot be used.
+             And because you require a, we can conclude that your requirements are unsatisfiable.
 
-    context.assert_command("import anyio").success();
+    hint: A source distribution is required for `a` because using pre-built wheels is disabled for `a` (i.e., with `--no-binary-package a`)
+    ");
 
-    let mut command = context.pip_install();
-    command
-        .arg("anyio")
-        .arg("--reinstall")
-        .arg("idna")
-        .env(EnvVars::UV_NO_BINARY_PACKAGE, "idna");
-    uv_snapshot!(
-        command,
-        @"
-    exit_code: 0 (success)
+    context.assert_not_installed("a");
+}
+
+/// Disable builds with an environment variable.
+#[test]
+fn install_no_build_env() {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("wheels/no-wheels.toml");
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .arg("a")
+        .env(EnvVars::UV_NO_BUILD, "1"), @"
+    exit_code: 1 (failure)
     ----- stderr -----
-    Resolved 3 packages in [TIME]
-    Prepared 3 packages in [TIME]
-    Uninstalled 3 packages in [TIME]
-    Installed 3 packages in [TIME]
-     ~ anyio==4.3.0
-     ~ idna==3.6
-     ~ sniffio==1.3.1
-    "
-    );
+    error: No solution found when resolving dependencies
+      cause: Because a==1.0.0 has no usable wheels and only a==1.0.0 is available, we can conclude that all versions of a cannot be used.
+             And because you require a, we can conclude that your requirements are unsatisfiable.
 
-    context.assert_command("import idna").success();
+    hint: Wheels are required for `a` because building from source is disabled for all packages (i.e., with `--no-build`)
+    ");
+
+    context.assert_not_installed("a");
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--index-url")
+        .arg(server.index_url())
+        .arg("a")
+        .env(EnvVars::UV_NO_BUILD_PACKAGE, "a"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because a==1.0.0 has no usable wheels and only a==1.0.0 is available, we can conclude that all versions of a cannot be used.
+             And because you require a, we can conclude that your requirements are unsatisfiable.
+
+    hint: Wheels are required for `a` because building from source is disabled for `a` (i.e., with `--no-build-package a`)
+    ");
+
+    context.assert_not_installed("a");
 }
 
 /// Overlapping usage of `--no-binary` and `--only-binary`
@@ -3987,6 +4624,46 @@ fn install_build_policy_cache() {
      + idna==3.6
     "
     );
+}
+
+/// A cached wheel uploaded after the cutoff must not replace the source distribution
+/// selected by the resolver.
+#[cfg(feature = "test-universal")]
+#[test]
+fn exclude_newer_does_not_reuse_cached_wheel() -> Result<()> {
+    let server = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.a.versions."1.0.0"]
+        sdist = { upload_time = "2024-03-24T00:00:00Z" }
+        wheel = { upload_time = "2024-03-24T12:00:00Z" }
+    "#})?;
+    let context = uv_test::test_context!("3.12");
+
+    // Cache the published wheel, then clear the environment but keep the cache.
+    context
+        .pip_install()
+        .arg("a")
+        .arg("--index-url")
+        .arg(server.index_url())
+        .arg("--only-binary")
+        .arg(":all:")
+        .assert()
+        .success();
+    context.reset_venv();
+
+    // The cutoff falls between the two uploads, so we must prepare a wheel from the source.
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("a")
+        .arg("--index-url").arg(server.index_url())
+        .arg("--exclude-newer").arg("2024-03-24T06:00:00Z"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + a==1.0.0
+    ");
+
+    Ok(())
 }
 
 /// Respect `--only-binary` flags in `requirements.txt`
@@ -4288,15 +4965,9 @@ fn install_copy_long_paths() -> Result<()> {
             let context = TestContext::new_with_bin("3.10", uv_bin.clone());
             let destination = context.site_packages().join(&file);
             assert!(destination.as_os_str().encode_wide().count() > 260);
-            let (filename, wheel) = generate_wheel_with_files(
-                &"long-paths".parse()?,
-                &"1.0.0".parse()?,
-                &[],
-                &BTreeMap::default(),
-                None,
-                "py3-none-any",
-                &[(&file, "data")],
-            );
+            let (filename, wheel) = WheelBuilder::new(&"long-paths".parse()?, &"1.0.0".parse()?)
+                .files(&[(&file, "data")])
+                .build();
             fs::write(context.temp_dir.join(&filename), wheel)?;
 
             // Both the destination and the temporary-file path can exceed MAX_PATH. Neither
@@ -4313,7 +4984,7 @@ fn install_copy_long_paths() -> Result<()> {
             Installed 1 package in [TIME]
              + long-paths==1.0.0 (from file://[TEMP_DIR]/long_paths-1.0.0-py3-none-any.whl)
             ");
-            assert_eq!(fs::read_to_string(&destination)?, "data");
+            assert_eq!(context.read(&destination), "data");
         }
         Ok::<(), anyhow::Error>(())
     }?;
@@ -4875,7 +5546,10 @@ fn install_constraints_from_pyproject() -> Result<()> {
 fn install_constraints_inline() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let requirementstxt = context.temp_dir.child("requirements.txt");
-    requirementstxt.write_str("anyio==3.7.0\n-c constraints.txt")?;
+    requirementstxt.write_str(indoc! {"
+        anyio==3.7.0
+        -c constraints.txt
+    "})?;
 
     let constraints_txt = context.temp_dir.child("constraints.txt");
     constraints_txt.write_str("idna<3.4")?;
@@ -4922,7 +5596,10 @@ fn install_constraints_remote() {
 fn install_constraints_inline_remote() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let requirementstxt = context.temp_dir.child("requirements.txt");
-    requirementstxt.write_str("typing-extensions>=4.0\n-c https://raw.githubusercontent.com/apache/airflow/constraints-2-6/constraints-3.11.txt")?;
+    requirementstxt.write_str(indoc! {"
+        typing-extensions>=4.0
+        -c https://raw.githubusercontent.com/apache/airflow/constraints-2-6/constraints-3.11.txt
+    "})?;
 
     uv_snapshot!(context.pip_install()
             .arg("-r")
@@ -5001,7 +5678,7 @@ fn install_git_source_respects_offline_mode() {
     ----- stderr -----
     error: Failed to download and build `uv-public-pypackage @ git+https://github.com/astral-test/uv-public-pypackage`
       cause: Git operation failed
-      cause: failed to clone into: [CACHE_DIR]/git-v1/db/8dab139913c4b566
+      cause: failed to clone into: [CACHE_DIR]/git-[VERSION]/db/8dab139913c4b566
       cause: Remote Git fetches are not allowed because network connectivity is disabled (i.e., with `--offline`)
     "
     );
@@ -5300,13 +5977,10 @@ fn prerelease_package_combines_with_uv_toml() -> Result<()> {
     Ok(())
 }
 
-/// Package-specific pre-release policies are intentionally not accepted in `[tool.uv.pip]`.
+/// An unsupported `prerelease-package` entry must not disable `prerelease` in `[tool.uv.pip]`.
 #[test]
-fn prerelease_package_rejected_in_pip_configuration() -> Result<()> {
-    let context = uv_test::test_context!("3.12").with_filter((
-        "unknown field `prerelease-package`, expected one of .*",
-        "unknown field `prerelease-package`, expected one of [...]",
-    ));
+fn prerelease_package_ignored_in_pip_configuration() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
     let server = PackseServer::new("prereleases/package-only-prereleases-in-range.toml");
 
     context
@@ -5315,22 +5989,16 @@ fn prerelease_package_rejected_in_pip_configuration() -> Result<()> {
         .write_str(indoc! {r#"
         [tool.uv.pip]
         prerelease-package = { a = "allow" }
+        prerelease = "disallow"
     "#})?;
 
     uv_snapshot!(context.filters(), context.pip_install()
         .arg("--index-url")
         .arg(server.index_url())
-        .arg("--prerelease=disallow")
         .arg("a>0.1.0"), @r#"
     exit_code: 1 (failure)
     ----- stderr -----
-    warning: Failed to parse `pyproject.toml` during settings discovery:
-      TOML parse error at line 2, column 1
-        |
-      2 | prerelease-package = { a = "allow" }
-        | ^^^^^^^^^^^^^^^^^^
-      unknown field `prerelease-package`, expected one of [...]
-
+    warning: Ignoring unknown setting `tool.uv.pip.prerelease-package` in `pyproject.toml`
     error: No solution found when resolving dependencies
       cause: Because only a<=0.1.0 is available and you require a>0.1.0, we can conclude that your requirements are unsatisfiable.
 
@@ -5405,6 +6073,26 @@ fn prerelease_package_if_necessary_or_explicit_is_deprecated_alias() {
     context.assert_installed("a", "1.0.0a1");
 }
 
+/// Expanding `~=1.0.0a1` introduces a synthetic `<1.1.dev0` bound that the hint should omit.
+#[test]
+fn prerelease_hint_compatible_release() {
+    let context = uv_test::test_context!("3.12");
+
+    uv_snapshot!(context.pip_install()
+        .arg("--no-index")
+        .arg("--find-links")
+        .arg(".")
+        .arg("--prerelease=disallow")
+        .arg("a~=1.0.0a1"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because a was not found in the provided package locations and you require a~=1.0.0a1, we can conclude that your requirements are unsatisfiable.
+
+    hint: `a` was requested with a pre-release marker (e.g., a~=1.0.0a1), but pre-releases weren't enabled (try: `--prerelease=allow`)
+    ");
+}
+
 /// `--prerelease=disallow` should continue to reject explicitly requested transitive
 /// pre-releases.
 #[test]
@@ -5475,33 +6163,25 @@ fn install_constraints_with_markers() -> Result<()> {
     Ok(())
 }
 
-/// Tests that we can install `polars==0.14.0`, which has this odd dependency
-/// requirement in its wheel metadata: `pyarrow>=4.0.*; extra == 'pyarrow'`.
+/// The invalid dependency in `polars==0.14.0` makes the wheel unusable even when
+/// the `pyarrow` extra is not requested.
 ///
-/// The `>=4.0.*` is invalid, but is something we "fix" because it is out
-/// of the control of the end user. However, our fix for this case ends up
-/// stripping the quotes around `pyarrow` and thus produces an irrevocably
-/// invalid dependency requirement.
-///
-/// See: <https://github.com/astral-sh/uv/issues/1477>
+/// See <https://github.com/astral-sh/uv/issues/1477>.
 #[test]
 fn install_pinned_polars_invalid_metadata() {
     let context = uv_test::test_context!("3.12");
 
-    // Install Flask.
-    uv_snapshot!(context.pip_install()
-        .arg("polars==0.14.0"),
-        @"
-    exit_code: 0 (success)
+    uv_snapshot!(context.pip_install().arg("polars==0.14.0"), @"
+    exit_code: 1 (failure)
     ----- stderr -----
-    Resolved 1 package in [TIME]
-    Prepared 1 package in [TIME]
-    Installed 1 package in [TIME]
-     + polars==0.14.0
-    "
-    );
+    error: No solution found when resolving dependencies
+      cause: Because polars==0.14.0 has invalid metadata and you require polars==0.14.0, we can conclude that your requirements are unsatisfiable.
 
-    context.assert_command("import polars").success();
+    hint: Metadata for `polars` (v0.14.0) could not be parsed:
+      Operator >= cannot be used with a wildcard version specifier
+      pyarrow>=4.0.*; extra == 'pyarrow'
+             ^^^^^^^
+    ");
 }
 
 /// Install a source distribution with `--resolution=lowest-direct`, to ensure that the build
@@ -5888,6 +6568,7 @@ fn invalidate_editable_on_change() -> Result<()> {
     // Create an editable package.
     let editable_dir = context.temp_dir.child("editable");
     editable_dir.create_dir_all()?;
+    editable_dir.child("src/example/__init__.py").touch()?;
     let pyproject_toml = editable_dir.child("pyproject.toml");
     pyproject_toml.write_str(
         r#"[project]
@@ -5897,6 +6578,10 @@ dependencies = [
   "anyio==4.0.0"
 ]
 requires-python = ">=3.8"
+
+[build-system]
+requires = ["uv_build>=0.7,<10000"]
+build-backend = "uv_build"
 "#,
     )?;
 
@@ -5934,6 +6619,10 @@ dependencies = [
   "anyio==3.7.1"
 ]
 requires-python = ">=3.8"
+
+[build-system]
+requires = ["uv_build>=0.7,<10000"]
+build-backend = "uv_build"
 "#,
     )?;
 
@@ -6021,6 +6710,7 @@ fn invalidate_path_on_change() -> Result<()> {
     // Create a local package.
     let editable_dir = context.temp_dir.child("editable");
     editable_dir.create_dir_all()?;
+    editable_dir.child("src/example/__init__.py").touch()?;
     let pyproject_toml = editable_dir.child("pyproject.toml");
     pyproject_toml.write_str(
         r#"[project]
@@ -6030,6 +6720,10 @@ dependencies = [
   "anyio==4.0.0"
 ]
 requires-python = ">=3.8"
+
+[build-system]
+requires = ["uv_build>=0.7,<10000"]
+build-backend = "uv_build"
 "#,
     )?;
 
@@ -6067,6 +6761,10 @@ dependencies = [
   "anyio==3.7.1"
 ]
 requires-python = ">=3.8"
+
+[build-system]
+requires = ["uv_build>=0.7,<10000"]
+build-backend = "uv_build"
 "#,
     )?;
 
@@ -6099,6 +6797,7 @@ fn invalidate_path_on_cache_key() -> Result<()> {
     // Create a local package.
     let editable_dir = context.temp_dir.child("editable");
     editable_dir.create_dir_all()?;
+    editable_dir.child("src/example/__init__.py").touch()?;
     let pyproject_toml = editable_dir.child("pyproject.toml");
     pyproject_toml.write_str(
         r#"[project]
@@ -6106,6 +6805,10 @@ fn invalidate_path_on_cache_key() -> Result<()> {
         version = "0.0.0"
         dependencies = ["anyio==4.0.0"]
         requires-python = ">=3.8"
+
+        [build-system]
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
 
         [tool.uv]
         cache-keys = ["constraints.txt", { file = "overrides.txt" }]
@@ -6185,6 +6888,10 @@ fn invalidate_path_on_cache_key() -> Result<()> {
         dependencies = ["anyio==4.0.0"]
         requires-python = ">=3.8"
 
+        [build-system]
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
+
         [tool.uv]
         cache-keys = [{ file = "overrides.txt" }, "constraints.txt"]
 "#,
@@ -6207,6 +6914,10 @@ fn invalidate_path_on_cache_key() -> Result<()> {
         version = "0.0.0"
         dependencies = ["anyio==4.0.0"]
         requires-python = ">=3.8"
+
+        [build-system]
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
 
         [tool.uv]
         cache-keys = [{ file = "**/*.txt" }]
@@ -6273,10 +6984,15 @@ fn invalidate_path_on_worktree_packed_commit() -> Result<()> {
         dependencies = ["anyio==4.0.0"]
         requires-python = ">=3.8"
 
+        [build-system]
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
+
         [tool.uv]
         cache-keys = [{ git = true }]
         "#,
     )?;
+    editable_dir.child("src/example/__init__.py").touch()?;
 
     // Create a linked worktree with the branch reference in the common Git directory's
     // `packed-refs` file.
@@ -6350,12 +7066,17 @@ fn invalidate_path_on_env_var() -> Result<()> {
     requirements_txt.write_str(".")?;
 
     // Create a local package.
+    context.temp_dir.child("src/example/__init__.py").touch()?;
     context.temp_dir.child("pyproject.toml").write_str(
         r#"[project]
         name = "example"
         version = "0.0.0"
         dependencies = ["anyio==4.0.0"]
         requires-python = ">=3.8"
+
+        [build-system]
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
 
         [tool.uv]
         cache-keys = [{ env = "FOO" }]
@@ -6523,6 +7244,29 @@ fn path_changes_with_same_name() -> Result<()> {
     Ok(())
 }
 
+/// In a reversed compatible release comparison, Python 3.12.15 supplies
+/// `~=3.12.15` for the full version and `~=3.12` for the short version.
+#[test]
+fn reversed_compatible_release_markers() {
+    let context = uv_test::test_context!("3.12");
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--python-version=3.12.15")
+        .arg("--no-index")
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links"))
+        .arg("ok==1.0.0 ; '3.9' ~= python_full_version")
+        .arg("ok==1.0.0 ; '3.9' ~= python_version")
+        .arg("ok==2.0.0 ; '3.12.99' ~= python_full_version"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + ok==2.0.0
+    ");
+}
+
 /// Ignore a URL dependency with a non-matching marker.
 #[test]
 fn editable_url_with_marker() -> Result<()> {
@@ -6541,8 +7285,13 @@ dependencies = [
   "anyio @ https://files.pythonhosted.org/packages/2d/b8/7333d87d5f03247215d86a86362fd3e324111788c6cdd8d2e6196a6ba833/anyio-4.2.0.tar.gz ; python_version < '3.11'"
 ]
 requires-python = ">=3.11,<3.13"
+
+[build-system]
+requires = ["uv_build>=0.7,<10000"]
+build-backend = "uv_build"
 "#,
     )?;
+    editable_dir.child("src/example/__init__.py").touch()?;
 
     uv_snapshot!(context.filters(), context.pip_install()
         .arg("--editable")
@@ -6614,8 +7363,8 @@ dependencies = []
 requires-python = ">=3.13"
 
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+requires = ["uv_build>=0.7,<10000"]
+build-backend = "uv_build"
 "#,
     )?;
     child_dir.child("src").child("example").create_dir_all()?;
@@ -7220,7 +7969,7 @@ fn install_package_basic_auth_invalid_utf8() {
         .arg("--index-url")
         .arg("https://user:%FF@example.com/simple")
         .arg("--strict"), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     error: Failed to parse credentials in index URL: https://user:****@example.com/simple
       cause: URL password contains invalid UTF-8
@@ -7304,10 +8053,13 @@ async fn install_package_basic_auth_from_netrc_index_in_requirements() -> Result
     ))?;
 
     let requirements = context.temp_dir.child("requirements.txt");
-    requirements.write_str(&format!(
-        "\nanyio\n--index-url {}/basic-auth/simple\n    ",
-        proxy.uri()
-    ))?;
+    requirements.write_str(&formatdoc! {"
+
+        anyio
+        --index-url {}/basic-auth/simple
+    ",
+        proxy.uri(),
+    })?;
 
     uv_snapshot!(context.filters(), context.pip_install()
         .arg("-r")
@@ -7397,6 +8149,57 @@ async fn install_package_basic_auth_from_keyring() {
     );
 
     context.assert_command("import anyio").success();
+}
+
+/// Keyring passwords can end in whitespace; only the emitted line ending should be removed.
+#[tokio::test]
+async fn install_requirements_basic_auth_from_keyring_trailing_whitespace() {
+    let context = uv_test::test_context!("3.12");
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/requirements.txt"))
+        .and(basic_auth("public", "heron \t"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(""))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+
+    context
+        .pip_install()
+        .arg(
+            context
+                .workspace_root
+                .join("test")
+                .join("packages")
+                .join("keyring_test_plugin"),
+        )
+        .assert()
+        .success();
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--no-index")
+        .arg("--requirement")
+        .arg(format!("http://public@{}/requirements.txt", server.address()))
+        .arg("--keyring-provider")
+        .arg("subprocess")
+        .env(
+            EnvVars::KEYRING_TEST_CREDENTIALS,
+            format!(r#"{{"{}": {{"public": "heron \t"}}}}"#, server.address()),
+        )
+        .env(EnvVars::PATH, venv_bin_path(&context.venv)), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Keyring request for public@http://[LOCALHOST]/requirements.txt
+    Keyring request for public@[LOCALHOST]
+    warning: Requirements file `http://****@[LOCALHOST]/requirements.txt` does not contain any dependencies
+    Checked in [TIME]
+    ");
 }
 
 /// Install a package from an index that requires authentication
@@ -7553,12 +8356,16 @@ fn install_site_packages_mtime_updated() -> Result<()> {
 /// entry (because we want to ignore the entire cache from outside), ignoring all python source
 /// files.
 #[test]
-fn deptry_gitignore() {
+fn deptry_gitignore() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
-    let source_dist_dir = context
-        .workspace_root
-        .join("test/packages/deptry_reproducer");
+    let source_dist_dir = context.temp_dir.child("deptry_reproducer");
+    copy_dir_ignore(
+        context
+            .workspace_root
+            .join("test/packages/deptry_reproducer"),
+        &source_dist_dir,
+    )?;
 
     uv_snapshot!(context.filters(), context.pip_install()
         .arg(format!("deptry_reproducer @ {}", source_dist_dir.join("deptry_reproducer-0.1.0.tar.gz").simplified_display()))
@@ -7571,7 +8378,7 @@ fn deptry_gitignore() {
     Prepared 3 packages in [TIME]
     Installed 3 packages in [TIME]
      + cffi==1.16.0
-     + deptry-reproducer==0.1.0 (from file://[WORKSPACE]/test/packages/deptry_reproducer/deptry_reproducer-0.1.0.tar.gz)
+     + deptry-reproducer==0.1.0 (from file://[TEMP_DIR]/deptry_reproducer/deptry_reproducer-0.1.0.tar.gz)
      + pycparser==2.21
     "
     );
@@ -7580,6 +8387,8 @@ fn deptry_gitignore() {
     context
         .assert_command("import deptry_reproducer.foo")
         .success();
+
+    Ok(())
 }
 
 /// Reinstall an installed package with `--no-index`
@@ -8137,7 +8946,6 @@ fn already_installed_remote_url() {
     uv_snapshot!(context.filters(), context.pip_install().arg("uv-public-pypackage @ git+https://github.com/astral-test/uv-public-pypackage.git@b270df1a2fb5d012294e9aaf05e7e0bab1e6a389"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolved 1 package in [TIME]
     Checked 1 package in [TIME]
     ");
 
@@ -8286,7 +9094,7 @@ fn find_links_local_html() -> Result<()> {
 #[test]
 fn find_links_uppercase_file_url_from_requirements_file() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let links_url = Url::from_directory_path(context.workspace_root.join("test/links"))
+    let links_url = SafeUrl::from_directory_path(context.workspace_root.join("test/links"))
         .map_err(|()| anyhow!("Failed to convert links directory to URL"))?;
     let links_url = links_url.as_str().replacen("file://", "FILE://", 1);
     context
@@ -8319,7 +9127,7 @@ async fn find_links_uppercase_http_url_from_requirements_file() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let server = MockServer::start().await;
     let wheel_filename = "ok-1.0.0-py3-none-any.whl";
-    let wheel_url = Url::from_file_path(
+    let wheel_url = SafeUrl::from_file_path(
         context
             .workspace_root
             .join("test/links")
@@ -8462,7 +9270,7 @@ fn find_links_relative_to_working_directory() -> Result<()> {
         .arg("requirements/requirements.txt"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Invalid URL in `requirements/requirements.txt` at position 11: `./links`
+    error: Invalid URL in `requirements/requirements.txt` at position 11: ./links
       cause: relative URL without a base
     "
     );
@@ -8516,7 +9324,7 @@ async fn find_links_uppercase_html() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let server = MockServer::start().await;
     let wheel_filename = "tqdm-1000.0.0-py3-none-any.whl";
-    let wheel_url = Url::from_file_path(
+    let wheel_url = SafeUrl::from_file_path(
         context
             .workspace_root
             .join("test/links")
@@ -8552,36 +9360,76 @@ async fn find_links_uppercase_html() -> Result<()> {
     Ok(())
 }
 
-/// Treat an incorrect wheel size from the Simple API as advisory.
+/// An index can report zero when it doesn't know the wheel's size.
 #[tokio::test]
-async fn registry_wheel_size_is_advisory() -> Result<()> {
+async fn registry_wheel_zero_size() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let server = MockServer::start().await;
+    let server = PackageServer::new(&"tqdm".parse()?).await;
+    let filename = "tqdm-1000.0.0-py3-none-any.whl";
+    let wheel = context.read_bytes(context.workspace_root.join("test/links").join(filename));
+    server
+        .serve_with(filename, &wheel, None, json!({ "size": 0 }))
+        .await;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("tqdm==1000.0.0")
+        .arg("--index-url")
+        .arg(server.index_url()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + tqdm==1000.0.0
+    ");
+    Ok(())
+}
+
+/// A valid wheel may be smaller than the download limit advertised by the index.
+#[tokio::test]
+async fn registry_wheel_shorter_than_advertised() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackageServer::new(&"tqdm".parse()?).await;
+    let filename = "tqdm-1000.0.0-py3-none-any.whl";
+    let wheel = context.read_bytes(context.workspace_root.join("test/links").join(filename));
+    server
+        .serve_with(filename, &wheel, None, json!({ "size": wheel.len() + 1 }))
+        .await;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("tqdm==1000.0.0")
+        .arg("--index-url")
+        .arg(server.index_url()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + tqdm==1000.0.0
+    ");
+    Ok(())
+}
+
+/// The index supplies the correct hash and separate metadata, but the wheel has the wrong size.
+#[tokio::test]
+async fn registry_wheel_size_mismatch() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackageServer::new(&"tqdm".parse()?).await;
     let wheel_filename = "tqdm-1000.0.0-py3-none-any.whl";
     let wheel_path = context
         .workspace_root
         .join("test/links")
         .join(wheel_filename);
 
-    Mock::given(method("GET"))
-        .and(path("/tqdm/"))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(
-            formatdoc! {r#"
-                {{
-                    "name": "tqdm",
-                    "files": [{{
-                        "filename": "{wheel_filename}",
-                        "url": "/{wheel_filename}",
-                        "hashes": {{}},
-                        "size": 1,
-                        "core-metadata": true,
-                        "upload-time": "2024-03-24T00:00:00Z"
-                    }}]
-                }}
-            "#},
-            "application/vnd.pypi.simple.v1+json",
-        ))
-        .mount(&server)
+    let wheel = context.read_bytes(wheel_path);
+    let hash = hex::encode(Sha256::digest(&wheel));
+    server
+        .serve_with(
+            wheel_filename,
+            &wheel,
+            Some(&hash),
+            json!({ "size": 1, "core-metadata": true }),
+        )
         .await;
     Mock::given(method("GET"))
         .and(path(format!("/{wheel_filename}.metadata")))
@@ -8591,27 +9439,118 @@ async fn registry_wheel_size_is_advisory() -> Result<()> {
             Version: 1000.0.0
         "}))
         .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path(format!("/{wheel_filename}")))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(fs::read(wheel_path)?))
-        .mount(&server)
+        .mount(server.mock_server())
         .await;
 
     uv_snapshot!(context.filters(), context.pip_install()
         .arg("tqdm==1000.0.0")
         .arg("--index-url")
-        .arg(server.uri()), @"
+        .arg(server.index_url()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    error: Failed to download `tqdm==1000.0.0`
+      cause: Size mismatch: expected 1 byte, but downloaded more
+    ");
+    context
+        .cache_bucket(CacheBucket::Archive)
+        .assert(predicate::path::missing());
+
+    Ok(())
+}
+
+/// Ignoring an incorrect sdist size still requires the advertised hash to match.
+#[tokio::test]
+async fn registry_sdist_ignore_file_sizes() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = PackageServer::new(&"tqdm".parse()?).await;
+    let filename = "tqdm-999.0.0.tar.gz";
+    let sdist = context.read_bytes(context.workspace_root.join("test/links").join(filename));
+    server
+        .serve_with(
+            filename,
+            &sdist,
+            Some(&"0".repeat(64)),
+            json!({ "size": 1 }),
+        )
+        .await;
+    context
+        .temp_dir
+        .child("uv.toml")
+        .write_str(&formatdoc! {r#"
+            [[index]]
+            url = "{}"
+            default = true
+            ignore-file-sizes = true
+        "#, server.index_url()})?;
+
+    uv_snapshot!(context.filters(), context.pip_install().arg("tqdm==999.0.0"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to download and build `tqdm==999.0.0`
+      cause: Hash mismatch for `tqdm==999.0.0`
+
+             Expected:
+               sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+             Computed:
+               sha256:89fa05cffa7f457658373b85de302d24d0c205ceda2819a8739e324b75e9430b
+    ");
+    Ok(())
+}
+
+/// A wheel without a RECORD must still track all installed files for uninstallation.
+#[test]
+fn install_without_record() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheel = context.temp_dir.child("foo-0.1.0-py3-none-any.whl");
+    let mut writer = ZipFileWriter::new(Vec::new());
+    for (name, contents) in [
+        ("foo/__init__.py", ""),
+        (
+            "foo-0.1.0.dist-info/METADATA",
+            indoc! {"
+                Metadata-Version: 2.1
+                Name: foo
+                Version: 0.1.0
+            "},
+        ),
+        (
+            "foo-0.1.0.dist-info/WHEEL",
+            indoc! {"
+                Wheel-Version: 1.0
+                Root-Is-Purelib: true
+                Tag: py3-none-any
+            "},
+        ),
+    ] {
+        let entry = ZipEntryBuilder::new(name.into(), Compression::Stored);
+        block_on(writer.write_entry_whole(entry, contents.as_bytes()))?;
+    }
+    wheel.write_binary(&block_on(writer.close())?)?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg(wheel.path())
+        .env(EnvVars::UV_NO_INSTALLER_METADATA, "1"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
     Installed 1 package in [TIME]
-     + tqdm==1000.0.0
-    "
-    );
+     + foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl)
+    ");
 
+    let site_packages = context.site_packages();
+    assert_snapshot!(context.read(site_packages.join("foo-0.1.0.dist-info/RECORD")), @"
+    foo-0.1.0.dist-info/METADATA,,47
+    foo-0.1.0.dist-info/RECORD,,
+    foo-0.1.0.dist-info/WHEEL,,59
+    foo/__init__.py,,0
+    ");
+
+    context.pip_uninstall().arg("foo").assert().success();
+    assert!(!site_packages.join("foo").exists());
+    assert!(!site_packages.join("foo-0.1.0.dist-info").exists());
     Ok(())
 }
 
@@ -8619,32 +9558,21 @@ async fn registry_wheel_size_is_advisory() -> Result<()> {
 /// reading metadata from the wheel archive.
 #[tokio::test]
 async fn reject_wheel_with_multiple_dist_info_directories() -> Result<()> {
-    let context = uv_test::test_context!("3.12");
-    let server = MockServer::start().await;
+    let context = uv_test::test_context!("3.12").with_filtered_http_retries();
+    let server = PackageServer::new(&"validation".parse()?).await;
     let wheel_filename = "validation-3.0.0-py3-none-any.whl";
     let wheel_path = context
         .workspace_root
         .join("test/links")
         .join(wheel_filename);
 
-    Mock::given(method("GET"))
-        .and(path("/validation/"))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(
-            formatdoc! {r#"
-                {{
-                    "name": "validation",
-                    "files": [{{
-                        "filename": "{wheel_filename}",
-                        "url": "/{wheel_filename}",
-                        "hashes": {{}},
-                        "core-metadata": true,
-                        "upload-time": "2024-03-24T00:00:00Z"
-                    }}]
-                }}
-            "#},
-            "application/vnd.pypi.simple.v1+json",
-        ))
-        .mount(&server)
+    server
+        .serve_with(
+            wheel_filename,
+            &context.read_bytes(wheel_path),
+            None,
+            json!({ "core-metadata": true }),
+        )
         .await;
     Mock::given(method("GET"))
         .and(path(format!("/{wheel_filename}.metadata")))
@@ -8654,18 +9582,13 @@ async fn reject_wheel_with_multiple_dist_info_directories() -> Result<()> {
             Version: 3.0.0
         "}))
         .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path(format!("/{wheel_filename}")))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(fs::read(wheel_path)?))
-        .mount(&server)
+        .mount(server.mock_server())
         .await;
 
     uv_snapshot!(context.filters(), context.pip_install()
         .arg("validation==3.0.0")
         .arg("--index-url")
-        .arg(server.uri()), @"
+        .arg(server.index_url()), @"
     exit_code: 1 (failure)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -8677,17 +9600,28 @@ async fn reject_wheel_with_multiple_dist_info_directories() -> Result<()> {
     Ok(())
 }
 
-/// Sync using `--find-links` with a local directory, with wheels disabled.
+/// Install an sdist from a local directory instead of a newer wheel when wheels are disabled.
 #[test]
-fn find_links_no_binary() {
+fn find_links_no_binary() -> Result<()> {
     let context = uv_test::test_context!("3.12");
+    let links = context.temp_dir.child("links");
+    links.create_dir_all()?;
+    let source = generate_source_archive(&"tqdm".parse()?, &"999.0.0".parse()?, "", None)?;
+    links.child("tqdm-999.0.0.tar.gz").write_binary(&source)?;
+    fs_err::copy(
+        context
+            .workspace_root
+            .join("test/links/tqdm-1000.0.0-py3-none-any.whl"),
+        links.child("tqdm-1000.0.0-py3-none-any.whl"),
+    )?;
 
     uv_snapshot!(context.filters(), context.pip_install()
         .arg("tqdm")
         .arg("--no-binary")
         .arg(":all:")
+        .arg("--no-index")
         .arg("--find-links")
-        .arg(context.workspace_root.join("test/links/")), @"
+        .arg(links.path()), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -8696,6 +9630,8 @@ fn find_links_no_binary() {
      + tqdm==999.0.0
     "
     );
+
+    Ok(())
 }
 
 /// Provide valid hashes for all dependencies with `--require-hashes`.
@@ -8741,7 +9677,7 @@ fn require_hashes() -> Result<()> {
 #[test]
 fn require_hashes_build_dependencies() -> Result<()> {
     let server = PackseServer::new("simple/single-package.toml");
-    let context = uv_test::test_context!("3.12");
+    let context = uv_test::test_context!("3.12").with_filtered_http_retries();
 
     // Write to a requirements file.
     let requirements_txt = context.temp_dir.child("requirements.txt");
@@ -8749,6 +9685,22 @@ fn require_hashes_build_dependencies() -> Result<()> {
         a==1.0.0 \
             --hash=sha256:957f99ff1d65ce0d7883d50f4e67ed8d4b42e76d2c2b5e62384ff0ba538647b5
     "})?;
+
+    uv_snapshot!(context.pip_install()
+        .arg("--index-url").arg(server.index_url())
+        .arg("--no-binary").arg("a")
+        .arg("-r").arg("requirements.txt")
+        .arg("--require-hashes")
+        .arg("--require-build-hashes"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    warning: The `--require-build-hashes` option is experimental and may change without warning. Pass `--preview-features build-dependency-hashes` to disable this warning.
+    Resolved 1 package in [TIME]
+    error: Failed to download and build `a==1.0.0`
+      cause: Failed to resolve requirements from `build-system.requires`
+      cause: No solution found when resolving: `hatchling`
+      cause: Hash-checking is required, but no trusted hash was provided for: `hatchling`
+    ");
 
     uv_snapshot!(context.pip_install()
         .arg("--index-url").arg(server.index_url())
@@ -8769,11 +9721,34 @@ fn require_hashes_build_dependencies() -> Result<()> {
     let constraints_txt = context.temp_dir.child("build_constraints.txt");
     constraints_txt.write_str("hatchling[foo]==1.20.0 --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000")?;
 
-    uv_snapshot!(context.pip_install()
+    uv_snapshot!(context.filters(), context.pip_install()
         .arg("--index-url").arg(server.index_url())
         .arg("--no-binary").arg("a")
         .arg("-r").arg("requirements.txt")
         .arg("--require-hashes")
+        .arg("--build-constraint").arg("build_constraints.txt")
+        .arg("--reinstall")
+        .arg("--no-cache"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    error: Failed to download and build `a==1.0.0`
+      cause: Failed to install requirements from `build-system.requires`
+      cause: Failed to download `hatchling==1.20.0`
+      cause: Hash mismatch for `hatchling==1.20.0`
+
+             Expected:
+               sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+             Computed:
+               sha256:872c63aa7e8aca85e8dba07b05c6a9b28d5a149fe00638f1a47e36930197248f
+    ");
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--index-url").arg(server.index_url())
+        .arg("--no-binary").arg("a")
+        .arg("-r").arg("requirements.txt")
+        .arg("--no-require-hashes")
         .arg("--build-constraint").arg("build_constraints.txt")
         .arg("--reinstall")
         .arg("--no-cache"), @"
@@ -8828,7 +9803,7 @@ fn require_hashes_no_deps() -> Result<()> {
 /// Provide the wrong hash with `--require-hashes`.
 #[test]
 fn require_hashes_mismatch() -> Result<()> {
-    let context = uv_test::test_context!("3.12");
+    let context = uv_test::test_context!("3.12").with_filtered_http_retries();
 
     // Write to a requirements file.
     let requirements_txt = context.temp_dir.child("requirements.txt");
@@ -8847,7 +9822,7 @@ fn require_hashes_mismatch() -> Result<()> {
     "})?;
 
     // Raise an error.
-    uv_snapshot!(context.pip_install()
+    uv_snapshot!(context.filters(), context.pip_install()
         .arg("-r")
         .arg("requirements.txt")
         .arg("--require-hashes"), @"
@@ -8887,7 +9862,7 @@ fn require_hashes_missing_dependency() -> Result<()> {
         .arg("--require-hashes"), @"
     exit_code: 1 (failure)
     ----- stderr -----
-    error: In `--require-hashes` mode, all requirements must be pinned upfront with `==`, but found: `markupsafe`
+    error: Hash-checking is required, but no trusted hash was provided for: `markupsafe`
     "
     );
 
@@ -9053,6 +10028,553 @@ fn require_hashes_constraint() -> Result<()> {
     Installed 1 package in [TIME]
      + anyio==4.0.0
     "
+    );
+
+    Ok(())
+}
+
+/// Repeated registry requirements use the last hash list.
+#[test]
+fn require_hashes_repeated_registry_requirements() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let requirements_txt = context.temp_dir.child("requirements.txt");
+    requirements_txt.write_str(indoc! {r"
+        ok==2.0.0 --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000
+        ok==2.0.0 --hash=sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+    "})?;
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("-r")
+        .arg(requirements_txt.path())
+        .args(["--no-index", "--no-deps", "--require-hashes"])
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links")), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + ok==2.0.0
+    ");
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("-r")
+        .arg(requirements_txt.path())
+        .args(["--no-index", "--no-deps", "--verify-hashes", "--reinstall"])
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links")), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Uninstalled 1 package in [TIME]
+    Installed 1 package in [TIME]
+     ~ ok==2.0.0
+    ");
+
+    requirements_txt.write_str(indoc! {r"
+        ok==2.0.0 --hash=sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+        ok==2.0.0 --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000
+    "})?;
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("-r")
+        .arg(requirements_txt.path())
+        .args(["--no-index", "--no-deps", "--require-hashes", "--reinstall"])
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links")), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    error: Failed to download `ok==2.0.0`
+      cause: Hash mismatch for `ok==2.0.0`
+
+             Expected:
+               sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+             Computed:
+               sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+    ");
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("-r")
+        .arg(requirements_txt.path())
+        .args(["--no-index", "--no-deps", "--verify-hashes", "--reinstall"])
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links")), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    error: Failed to download `ok==2.0.0`
+      cause: Hash mismatch for `ok==2.0.0`
+
+             Expected:
+               sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+             Computed:
+               sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+    ");
+    Ok(())
+}
+
+/// Constraints apply to every repeated requirement, in either order.
+#[test]
+fn require_hashes_repeated_requirements_constraint() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let requirements_txt = context.temp_dir.child("requirements.txt");
+    let constraints_txt = context.temp_dir.child("constraints.txt");
+    requirements_txt.write_str(indoc! {r"
+        ok==2.0.0 --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000
+        ok==2.0.0 --hash=sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+    "})?;
+    constraints_txt.write_str(indoc! {r"
+        ok==2.0.0 --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000
+    "})?;
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("-r")
+        .arg(requirements_txt.path())
+        .arg("-c")
+        .arg(constraints_txt.path())
+        .args(["--no-index", "--no-deps", "--require-hashes"])
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links")), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: In `--require-hashes` mode, all requirements must have a hash, but there were no overlapping hashes between the requirements and constraints for: ok==2.0.0
+    ");
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("-r")
+        .arg(requirements_txt.path())
+        .arg("-c")
+        .arg(constraints_txt.path())
+        .args(["--no-index", "--no-deps", "--verify-hashes"])
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links")), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: In `--verify-hashes` mode, all requirements must have a hash, but there were no overlapping hashes between the requirements and constraints for: ok==2.0.0
+    ");
+
+    requirements_txt.write_str(indoc! {r"
+        ok==2.0.0 --hash=sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+        ok==2.0.0 --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000
+    "})?;
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("-r")
+        .arg(requirements_txt.path())
+        .arg("-c")
+        .arg(constraints_txt.path())
+        .args(["--no-index", "--no-deps", "--require-hashes"])
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links")), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: In `--require-hashes` mode, all requirements must have a hash, but there were no overlapping hashes between the requirements and constraints for: ok==2.0.0
+    ");
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("-r")
+        .arg(requirements_txt.path())
+        .arg("-c")
+        .arg(constraints_txt.path())
+        .args(["--no-index", "--no-deps", "--verify-hashes"])
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links")), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: In `--verify-hashes` mode, all requirements must have a hash, but there were no overlapping hashes between the requirements and constraints for: ok==2.0.0
+    ");
+
+    constraints_txt.write_str(indoc! {r"
+        ok==2.0.0 --hash=sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+    "})?;
+    requirements_txt.write_str(indoc! {r"
+        ok==2.0.0 --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000 --hash=sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+        ok==2.0.0 --hash=sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+    "})?;
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("-r")
+        .arg(requirements_txt.path())
+        .arg("-c")
+        .arg(constraints_txt.path())
+        .args(["--no-index", "--no-deps", "--require-hashes"])
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links")), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + ok==2.0.0
+    ");
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("-r")
+        .arg(requirements_txt.path())
+        .arg("-c")
+        .arg(constraints_txt.path())
+        .args(["--no-index", "--no-deps", "--verify-hashes", "--reinstall"])
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links")), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Uninstalled 1 package in [TIME]
+    Installed 1 package in [TIME]
+     ~ ok==2.0.0
+    ");
+
+    requirements_txt.write_str(indoc! {r"
+        ok==2.0.0 --hash=sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+        ok==2.0.0 --hash=sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697 --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000
+    "})?;
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("-r")
+        .arg(requirements_txt.path())
+        .arg("-c")
+        .arg(constraints_txt.path())
+        .args(["--no-index", "--no-deps", "--require-hashes", "--reinstall"])
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links")), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Uninstalled 1 package in [TIME]
+    Installed 1 package in [TIME]
+     ~ ok==2.0.0
+    ");
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("-r")
+        .arg(requirements_txt.path())
+        .arg("-c")
+        .arg(constraints_txt.path())
+        .args(["--no-index", "--no-deps", "--verify-hashes", "--reinstall"])
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links")), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Uninstalled 1 package in [TIME]
+    Installed 1 package in [TIME]
+     ~ ok==2.0.0
+    ");
+    Ok(())
+}
+
+/// Repeating a hashed requirement does not authorize a hashless requirement.
+#[test]
+fn require_hashes_repeated_registry_missing_hash() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let requirements_txt = context.temp_dir.child("requirements.txt");
+    requirements_txt.write_str(indoc! {r"
+        ok==2.0.0
+        ok==2.0.0 --hash=sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+    "})?;
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("-r")
+        .arg(requirements_txt.path())
+        .args(["--no-index", "--no-deps", "--require-hashes"])
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links")), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: In `--require-hashes` mode, all requirements must have a hash, but none were provided for: ok==2.0.0
+    ");
+
+    requirements_txt.write_str(indoc! {r"
+        ok==2.0.0 --hash=sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+        ok==2.0.0
+    "})?;
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("-r")
+        .arg(requirements_txt.path())
+        .args(["--no-index", "--no-deps", "--require-hashes"])
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links")), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: In `--require-hashes` mode, all requirements must have a hash, but none were provided for: ok==2.0.0
+    ");
+    Ok(())
+}
+
+/// A constraint can supply hashes to hashless requirements without widening earlier hashes.
+#[test]
+fn require_hashes_repeated_hashless_requirements_constraint() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let requirements_txt = context.temp_dir.child("requirements.txt");
+    requirements_txt.write_str(indoc! {r"
+        ok==2.0.0
+        ok==2.0.0
+    "})?;
+    let constraints_txt = context.temp_dir.child("constraints.txt");
+    constraints_txt.write_str(indoc! {r"
+        ok==2.0.0 --hash=sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+    "})?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("-r")
+        .arg(requirements_txt.path())
+        .arg("-c")
+        .arg(constraints_txt.path())
+        .args(["--no-index", "--no-deps", "--require-hashes"])
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links")), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + ok==2.0.0
+    ");
+
+    requirements_txt.write_str(indoc! {r"
+        ok==2.0.0 --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000
+        ok==2.0.0
+    "})?;
+    constraints_txt.write_str(indoc! {r"
+        ok==2.0.0 --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000 --hash=sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+    "})?;
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("-r")
+        .arg(requirements_txt.path())
+        .arg("-c")
+        .arg(constraints_txt.path())
+        .args(["--no-index", "--no-deps", "--require-hashes", "--reinstall"])
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links")), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    error: Failed to download `ok==2.0.0`
+      cause: Hash mismatch for `ok==2.0.0`
+
+             Expected:
+               sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+             Computed:
+               sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+    ");
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("-r")
+        .arg(requirements_txt.path())
+        .arg("-c")
+        .arg(constraints_txt.path())
+        .args(["--no-index", "--no-deps", "--verify-hashes", "--reinstall"])
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links")), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    error: Failed to download `ok==2.0.0`
+      cause: Hash mismatch for `ok==2.0.0`
+
+             Expected:
+               sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+             Computed:
+               sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+    ");
+
+    requirements_txt.write_str(indoc! {r"
+        ok==2.0.0
+        ok==2.0.0 --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000
+    "})?;
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("-r")
+        .arg(requirements_txt.path())
+        .arg("-c")
+        .arg(constraints_txt.path())
+        .args(["--no-index", "--no-deps", "--require-hashes", "--reinstall"])
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links")), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    error: Failed to download `ok==2.0.0`
+      cause: Hash mismatch for `ok==2.0.0`
+
+             Expected:
+               sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+             Computed:
+               sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+    ");
+
+    requirements_txt.write_str(indoc! {r"
+        ok==2.0.0 --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000
+        ok==2.0.0 --hash=sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+    "})?;
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("-r")
+        .arg(requirements_txt.path())
+        .arg("-c")
+        .arg(constraints_txt.path())
+        .args(["--no-index", "--no-deps", "--require-hashes", "--reinstall"])
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links")), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Uninstalled 1 package in [TIME]
+    Installed 1 package in [TIME]
+     ~ ok==2.0.0
+    ");
+    Ok(())
+}
+
+/// Repeated file requirements use the last hash list and always apply the constraint.
+#[test]
+fn require_hashes_repeated_file_requirements_constraint() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheel = context
+        .workspace_root
+        .join("test/links/ok-2.0.0-py3-none-any.whl");
+    let url = SafeUrl::from_file_path(&wheel).map_err(|()| anyhow!("invalid wheel path"))?;
+    let requirements_txt = context.temp_dir.child("requirements.txt");
+    let constraints_txt = context.temp_dir.child("constraints.txt");
+    requirements_txt.write_str(&formatdoc! {r"
+        ok @ {url} --hash=sha512:00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+        ok @ {url} --hash=sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+    "})?;
+    constraints_txt.write_str(&formatdoc! {r"
+        ok @ {url} --hash=sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+    "})?;
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("-r")
+        .arg(requirements_txt.path())
+        .arg("-c")
+        .arg(constraints_txt.path())
+        .args(["--no-index", "--no-deps", "--require-hashes"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + ok==2.0.0 (from file://[WORKSPACE]/test/links/ok-2.0.0-py3-none-any.whl)
+    ");
+
+    requirements_txt.write_str(&formatdoc! {r"
+        ok @ {url} --hash=sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+        ok @ {url} --hash=sha512:00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    "})?;
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("-r")
+        .arg(requirements_txt.path())
+        .arg("-c")
+        .arg(constraints_txt.path())
+        .args(["--no-index", "--no-deps", "--require-hashes", "--reinstall"]), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    error: Failed to read `ok @ file://[WORKSPACE]/test/links/ok-2.0.0-py3-none-any.whl`
+      cause: Hash mismatch for `ok @ file://[WORKSPACE]/test/links/ok-2.0.0-py3-none-any.whl`
+
+             Expected:
+               sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+               sha512:00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+
+             Computed:
+               sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+               sha512:475807803935b30d42bc7f2f0cb7663f38019ff5337baa6547e029f343396af53dddbe2dfebdbee73d9c80add99de7b351735ace9923c1f8863f5ad8f037176b
+    ");
+
+    requirements_txt.write_str(&formatdoc! {r"
+        ok @ {url} --hash=sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+        ok @ {url} --hash=sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+    "})?;
+    constraints_txt.write_str(&formatdoc! {r"
+        ok @ {url} --hash=sha512:00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    "})?;
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("-r")
+        .arg(requirements_txt.path())
+        .arg("-c")
+        .arg(constraints_txt.path())
+        .args(["--no-index", "--no-deps", "--require-hashes", "--reinstall"]), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    error: Failed to read `ok @ file://[WORKSPACE]/test/links/ok-2.0.0-py3-none-any.whl`
+      cause: Hash mismatch for `ok @ file://[WORKSPACE]/test/links/ok-2.0.0-py3-none-any.whl`
+
+             Expected:
+               sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+               sha512:00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+
+             Computed:
+               sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+               sha512:475807803935b30d42bc7f2f0cb7663f38019ff5337baa6547e029f343396af53dddbe2dfebdbee73d9c80add99de7b351735ace9923c1f8863f5ad8f037176b
+    ");
+
+    constraints_txt.write_str(&formatdoc! {r"
+        ok @ {url} --hash=sha512:475807803935b30d42bc7f2f0cb7663f38019ff5337baa6547e029f343396af53dddbe2dfebdbee73d9c80add99de7b351735ace9923c1f8863f5ad8f037176b
+    "})?;
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("-r")
+        .arg(requirements_txt.path())
+        .arg("-c")
+        .arg(constraints_txt.path())
+        .args(["--no-index", "--no-deps", "--require-hashes", "--reinstall"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Uninstalled 1 package in [TIME]
+    Installed 1 package in [TIME]
+     ~ ok==2.0.0 (from file://[WORKSPACE]/test/links/ok-2.0.0-py3-none-any.whl)
+    ");
+
+    requirements_txt.write_str(&formatdoc! {r"
+        ok @ {url} --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000
+        ok @ {url}
+    "})?;
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("-r")
+        .arg(requirements_txt.path())
+        .arg("-c")
+        .arg(constraints_txt.path())
+        .args(["--no-index", "--no-deps", "--require-hashes", "--reinstall"]), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    error: Failed to read `ok @ file://[WORKSPACE]/test/links/ok-2.0.0-py3-none-any.whl`
+      cause: Hash mismatch for `ok @ file://[WORKSPACE]/test/links/ok-2.0.0-py3-none-any.whl`
+
+             Expected:
+               sha256:0000000000000000000000000000000000000000000000000000000000000000
+               sha512:475807803935b30d42bc7f2f0cb7663f38019ff5337baa6547e029f343396af53dddbe2dfebdbee73d9c80add99de7b351735ace9923c1f8863f5ad8f037176b
+
+             Computed:
+               sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+               sha512:475807803935b30d42bc7f2f0cb7663f38019ff5337baa6547e029f343396af53dddbe2dfebdbee73d9c80add99de7b351735ace9923c1f8863f5ad8f037176b
+    ");
+    Ok(())
+}
+
+/// An unnamed source excluded by its marker can be skipped without fetching the archive.
+#[tokio::test]
+async fn skip_excluded_unnamed_source() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = MockServer::start().await;
+    let requirements = context.temp_dir.child("requirements.txt");
+    requirements.write_str(&format!(
+        "{}/release.tar.gz#sha256={} ; python_version < '3'\n",
+        server.uri(),
+        "0".repeat(64),
+    ))?;
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("-r")
+        .arg(requirements.path())
+        .arg("--no-index"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved in [TIME]
+    Checked in [TIME]
+    ");
+    assert!(
+        server
+            .received_requests()
+            .await
+            .is_some_and(|requests| requests.is_empty())
     );
 
     Ok(())
@@ -9454,10 +10976,251 @@ fn verify_hashes_missing_version() -> Result<()> {
     Ok(())
 }
 
+/// An index must not satisfy a hashed requirement with another project's wheel. Require the
+/// mismatched wheel's project at another version so that the wheel can reach installation.
+#[tokio::test]
+async fn registry_wheel_name_mismatch() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let requirements_txt = context.temp_dir.child("requirements.txt");
+    requirements_txt.write_str(indoc! {r"
+        validation==1.0.0 --hash=sha256:23ee8bda94d44f5480dccca240b37a4de7c823bc4683d00fd8e5eb85cf056ce6
+        ok==2.0.0 --hash=sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+    "})?;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/simple/validation/"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            indoc! {r#"
+                {
+                    "meta": { "api-version": "1.0" },
+                    "name": "validation",
+                    "files": [{
+                        "filename": "ok-1.0.0-py3-none-any.whl",
+                        "url": "/files/ok-1.0.0-py3-none-any.whl",
+                        "hashes": {}
+                    }]
+                }
+            "#},
+            "application/vnd.pypi.simple.v1+json",
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/simple/ok/"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            indoc! {r#"
+                {
+                    "meta": { "api-version": "1.0" },
+                    "name": "ok",
+                    "files": [{
+                        "filename": "ok-2.0.0-py3-none-any.whl",
+                        "url": "/files/ok-2.0.0-py3-none-any.whl",
+                        "hashes": {}
+                    }]
+                }
+            "#},
+            "application/vnd.pypi.simple.v1+json",
+        ))
+        .mount(&server)
+        .await;
+    let wheel = fs::read(
+        context
+            .workspace_root
+            .join("test/links/ok-1.0.0-py3-none-any.whl"),
+    )?;
+    Mock::given(method("GET"))
+        .and(path("/files/ok-1.0.0-py3-none-any.whl"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(wheel))
+        .mount(&server)
+        .await;
+    let wheel = fs::read(
+        context
+            .workspace_root
+            .join("test/links/ok-2.0.0-py3-none-any.whl"),
+    )?;
+    Mock::given(method("GET"))
+        .and(path("/files/ok-2.0.0-py3-none-any.whl"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(wheel))
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .arg("--no-deps")
+        .arg("-r")
+        .arg("requirements.txt")
+        .arg("--index-url")
+        .arg(format!("{}/simple", server.uri())), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because there is no version of validation==1.0.0 and you require validation==1.0.0, we can conclude that your requirements are unsatisfiable.
+
+    hint: The index at `http://[LOCALHOST]/simple` listed a wheel for `ok` when queried for `validation`; the wheel was ignored
+    ");
+
+    Ok(())
+}
+
+/// Ignore a mismatched wheel when another index has a valid wheel.
+#[tokio::test]
+async fn registry_wheel_name_mismatch_other_index() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/bad/simple/validation/"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            r#"<a href="/files/ok-1.0.0-py3-none-any.whl">ok-1.0.0-py3-none-any.whl</a>"#,
+            "text/html",
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/good/simple/validation/"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            r#"<a href="/files/validation-1.0.0-py3-none-any.whl">validation-1.0.0-py3-none-any.whl</a>"#,
+            "text/html",
+        ))
+        .mount(&server)
+        .await;
+    let wheel = fs::read(
+        context
+            .workspace_root
+            .join("test/links/validation-1.0.0-py3-none-any.whl"),
+    )?;
+    Mock::given(method("GET"))
+        .and(path("/files/validation-1.0.0-py3-none-any.whl"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(wheel))
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .arg("--no-deps")
+        .arg("validation==1.0.0")
+        .arg("--index-url")
+        .arg(format!("{}/good/simple", server.uri()))
+        .arg("--extra-index-url")
+        .arg(format!("{}/bad/simple", server.uri()))
+        .arg("--index-strategy=unsafe-best-match"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + validation==1.0.0
+    ");
+
+    Ok(())
+}
+
+/// The default strategy does not fall through to another index after filtering a mismatched wheel.
+/// The rejection remains available for the diagnostic when the cached response is used offline.
+#[tokio::test]
+async fn registry_wheel_name_mismatch_first_index() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/bad/simple/validation/"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Cache-Control", "public, max-age=3600")
+                .set_body_raw(
+                    r#"<a href="/files/ok-1.0.0-py3-none-any.whl">ok-1.0.0-py3-none-any.whl</a>"#,
+                    "text/html",
+                ),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/good/simple/validation/"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            r#"<a href="/files/validation-1.0.0-py3-none-any.whl">validation-1.0.0-py3-none-any.whl</a>"#,
+            "text/html",
+        ))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .arg("--no-deps")
+        .arg("--dry-run")
+        .arg("validation==1.0.0")
+        .arg("--index-url")
+        .arg(format!("{}/good/simple", server.uri()))
+        .arg("--extra-index-url")
+        .arg(format!("{}/bad/simple", server.uri())), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because there is no version of validation==1.0.0 and you require validation==1.0.0, we can conclude that your requirements are unsatisfiable.
+
+    hint: The index at `http://[LOCALHOST]/bad/simple` listed a wheel for `ok` when queried for `validation`; the wheel was ignored
+    ");
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .arg("--no-deps")
+        .arg("--dry-run")
+        .arg("--offline")
+        .arg("validation==1.0.0")
+        .arg("--index-url")
+        .arg(format!("{}/good/simple", server.uri()))
+        .arg("--extra-index-url")
+        .arg(format!("{}/bad/simple", server.uri())), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because there is no version of validation==1.0.0 and you require validation==1.0.0, we can conclude that your requirements are unsatisfiable.
+
+    hint: The index at `http://[LOCALHOST]/bad/simple` listed a wheel for `ok` when queried for `validation`; the wheel was ignored
+    ");
+
+    Ok(())
+}
+
+/// Ignore a mismatched wheel when `--find-links` has a valid wheel.
+#[tokio::test]
+async fn registry_wheel_name_mismatch_find_links() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/simple/validation/"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            r#"<a href="/files/ok-1.0.0-py3-none-any.whl">ok-1.0.0-py3-none-any.whl</a>"#,
+            "text/html",
+        ))
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--no-deps")
+        .arg("validation==1.0.0")
+        .arg("--index-url")
+        .arg(format!("{}/simple", server.uri()))
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links")), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + validation==1.0.0
+    ");
+
+    Ok(())
+}
+
 /// Provide the wrong hash with `--verify-hashes`.
 #[test]
 fn verify_hashes_mismatch() -> Result<()> {
-    let context = uv_test::test_context!("3.12");
+    let context = uv_test::test_context!("3.12").with_filtered_http_retries();
 
     let requirements_txt = context.temp_dir.child("requirements.txt");
     requirements_txt.write_str(indoc::indoc! {r"
@@ -9467,11 +11230,32 @@ fn verify_hashes_mismatch() -> Result<()> {
     "})?;
 
     // Raise an error.
-    uv_snapshot!(context.pip_install()
+    uv_snapshot!(context.filters(), context.pip_install()
         .arg("--no-deps")
         .arg("-r")
         .arg("requirements.txt")
         .arg("--verify-hashes"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    error: Failed to download `idna==3.6`
+      cause: Hash mismatch for `idna==3.6`
+
+             Expected:
+               sha256:2f6da418d1f1e0fddd844478f41680e794e6051915791a034ff65e5f100525a2
+               sha256:f4324edc670a0f49750a81b895f35c3adb843cca46f0530f79fc1babb23789dc
+
+             Computed:
+               sha256:c05567e9c24a6b9faaa835c4821bad0590fbb9d5779e7caa6e1cc4978e7eb24f
+    "
+    );
+
+    // Disabling required hashes must still reject mismatched hashes when provided.
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--no-deps")
+        .arg("-r")
+        .arg("requirements.txt")
+        .arg("--no-require-hashes"), @"
     exit_code: 1 (failure)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -9548,24 +11332,8 @@ fn verify_hashes_public_pin_local_version() -> Result<()> {
     let name = "hash-probe".parse()?;
     let public_version = "1.0.0".parse()?;
     let local_version = "1.0.0+local".parse()?;
-    let (_, public_wheel) = generate_wheel(
-        &name,
-        &public_version,
-        &[],
-        &BTreeMap::default(),
-        None,
-        "py3-none-any",
-        &[],
-    );
-    let (local_wheel_filename, local_wheel) = generate_wheel(
-        &name,
-        &local_version,
-        &[],
-        &BTreeMap::default(),
-        None,
-        "py3-none-any",
-        &[],
-    );
+    let (_, public_wheel) = WheelBuilder::new(&name, &public_version).build();
+    let (local_wheel_filename, local_wheel) = WheelBuilder::new(&name, &local_version).build();
     let public_hash = hex::encode(Sha256::digest(&public_wheel));
     let local_hash = hex::encode(Sha256::digest(&local_wheel));
     let context = context
@@ -9652,7 +11420,7 @@ fn verify_hashes_match() -> Result<()> {
     Ok(())
 }
 
-/// Omit a transitive dependency in `--verify-hashes`. This is allowed.
+/// Allow unhashed transitive dependencies with `--no-require-hashes`.
 #[test]
 fn verify_hashes_omit_dependency() -> Result<()> {
     let context = uv_test::test_context!("3.12");
@@ -9663,11 +11431,34 @@ fn verify_hashes_omit_dependency() -> Result<()> {
         "anyio==4.0.0 --hash=sha256:cfdb2b588b9fc25ede96d8db56ed50848b0b649dca3dd1df0b11f683bb9e0b5f",
     )?;
 
-    // Install without error when `--require-hashes` is omitted.
+    // Verify the supplied hash without requiring hashes for transitive dependencies.
     uv_snapshot!(context.pip_install()
         .arg("-r")
         .arg("requirements.txt")
         .arg("--verify-hashes"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    Prepared 3 packages in [TIME]
+    Installed 3 packages in [TIME]
+     + anyio==4.0.0
+     + idna==3.6
+     + sniffio==1.3.1
+    "
+    );
+
+    let context = uv_test::test_context!("3.12");
+
+    let requirements_txt = context.temp_dir.child("requirements.txt");
+    requirements_txt.write_str(
+        "anyio==4.0.0 --hash=sha256:cfdb2b588b9fc25ede96d8db56ed50848b0b649dca3dd1df0b11f683bb9e0b5f",
+    )?;
+
+    // Verify the supplied hash without requiring hashes for transitive dependencies.
+    uv_snapshot!(context.pip_install()
+        .arg("-r")
+        .arg("requirements.txt")
+        .arg("--no-require-hashes"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 3 packages in [TIME]
@@ -9982,7 +11773,12 @@ fn recursive_extra_transitive_url() -> Result<()> {
         docs = [
             "iniconfig @ https://files.pythonhosted.org/packages/ef/a6/62565a6e1cf69e10f5727360368e451d4b7f58beeac6173dc9db836a5b46/iniconfig-2.0.0-py3-none-any.whl",
         ]
+
+        [build-system]
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
     "#})?;
+    context.temp_dir.child("src/project/__init__.py").touch()?;
 
     uv_snapshot!(context.filters(), context.pip_install()
         .arg(".[all]"), @"
@@ -10073,7 +11869,7 @@ fn create_local_index_with_tqdm(context: &TestContext, root: &Path) -> Result<()
             </a>
           </body>
         </html>
-    "#, Url::from_directory_path(context.workspace_root.join("test/links/")).unwrap().as_str()},
+    "#, SafeUrl::from_directory_path(context.workspace_root.join("test/links/")).unwrap().as_str()},
     )?;
     Ok(())
 }
@@ -10090,7 +11886,7 @@ fn local_index_absolute() -> Result<()> {
         .env_remove(EnvVars::UV_EXCLUDE_NEWER)
         .arg("tqdm")
         .arg("--index-url")
-        .arg(Url::from_directory_path(root).unwrap().as_str()), @"
+        .arg(SafeUrl::from_directory_path(root).unwrap().as_str()), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -10129,6 +11925,69 @@ fn local_index_relative() -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn drive_letter(path: &Path) -> Result<char> {
+    match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => Ok(char::from(drive)),
+            prefix => anyhow::bail!("expected a disk path, found {prefix:?}"),
+        },
+        component => anyhow::bail!("expected a Windows path prefix, found {component:?}"),
+    }
+}
+
+/// A drive-relative wheel requirement uses the working directory on the specified drive.
+#[cfg(windows)]
+#[test]
+fn local_wheel_drive_relative() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let drive = drive_letter(context.temp_dir.path())?;
+    let (filename, wheel) = WheelBuilder::new(&"foo".parse()?, &"1.0.0".parse()?).build();
+    fs::write(context.temp_dir.join(&filename), wheel)?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg(format!("foo @ {drive}:{filename}")), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + foo==1.0.0 (from file://[TEMP_DIR]/foo-1.0.0-py3-none-any.whl)
+    ");
+
+    Ok(())
+}
+
+/// Resolve a drive-relative index against the working directory selected by `--directory`.
+#[cfg(windows)]
+#[test]
+fn local_index_drive_relative() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let drive = drive_letter(context.temp_dir.path())?;
+
+    let root = context.temp_dir.child("simple-html");
+    create_local_index_with_tqdm(&context, root.path())?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .current_dir(root.path())
+        .env_remove(EnvVars::UV_EXCLUDE_NEWER)
+        .arg("tqdm")
+        .arg("--directory")
+        .arg("..")
+        .arg("--index-url")
+        .arg(format!("{drive}:simple-html")), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + tqdm==1000.0.0
+    "
+    );
+
+    Ok(())
+}
+
 /// Resolve against a local directory laid out as a PEP 503-compatible index, provided via a
 /// `requirements.txt` file.
 #[test]
@@ -10142,7 +12001,7 @@ fn local_index_requirements_txt_absolute() -> Result<()> {
     requirements_txt.write_str(&indoc::formatdoc! {r"
         --index-url {}
         tqdm
-    ", Url::from_directory_path(root).unwrap().as_str()})?;
+    ", SafeUrl::from_directory_path(root).unwrap().as_str()})?;
 
     uv_snapshot!(context.filters(), context.pip_install()
         .env_remove(EnvVars::UV_EXCLUDE_NEWER)
@@ -10223,7 +12082,7 @@ fn local_index_fallback() -> Result<()> {
     uv_snapshot!(context.filters(), context.pip_install()
         .arg("iniconfig")
         .arg("--extra-index-url")
-        .arg(Url::from_directory_path(root).unwrap().as_str()), @"
+        .arg(SafeUrl::from_directory_path(root).unwrap().as_str()), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -10322,6 +12181,14 @@ fn install_relocatable() -> Result<()> {
         .assert()
         .success();
 
+    // CPython development builds record a local version in pyvenv.cfg.
+    let pyvenv_cfg = context.venv.child("pyvenv.cfg");
+    pyvenv_cfg.write_str(&PyVenvConfiguration::set(
+        &context.read(&pyvenv_cfg),
+        "version_info",
+        "3.12.0+dev",
+    ))?;
+
     // Install a package with a hello-world console script entrypoint.
     // (we use black_editable because it's convenient, but we don't actually install it as editable)
     context
@@ -10414,7 +12281,9 @@ fn install_incompatible_python_version() {
         .arg("anyio"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: No virtual environment found for Python 3.12; run `uv venv` to create an environment, or pass `--system` to install into a non-virtual environment
+    error: No virtual environment found for Python 3.12
+
+    hint: Run `uv venv` to create an environment, or pass `--system` to install into a non-virtual environment
     "
     );
 }
@@ -10485,7 +12354,9 @@ fn install_incompatible_python_version_interpreter_broken_in_path() -> Result<()
         .env(EnvVars::UV_PYTHON_SEARCH_PATH, path.as_os_str()), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: No virtual environment found for Python 3.12; run `uv venv` to create an environment, or pass `--system` to install into a non-virtual environment
+    error: No virtual environment found for Python 3.12
+
+    hint: Run `uv venv` to create an environment, or pass `--system` to install into a non-virtual environment
     "
     );
 
@@ -10869,8 +12740,10 @@ fn switch_python_version() -> Result<()> {
      + iniconfig==2.0.0
     ");
 
-    requirements_txt
-        .write_str("iniconfig ; python_version == '3.12'\nanyio ; python_version < '3.12'")?;
+    requirements_txt.write_str(indoc! {"
+        iniconfig ; python_version == '3.12'
+        anyio ; python_version < '3.12'
+    "})?;
 
     // Add `anyio`, though it's only installed because of `--python-version`.
     uv_snapshot!(context.pip_install()
@@ -11036,7 +12909,7 @@ fn missing_top_level() {
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
-    warning: Failed to uninstall package at [SITE_PACKAGES]/suds_community.egg-info due to missing `top_level.txt` file. Installation may result in an incomplete environment.
+    warning: Failed to uninstall package at `[SITE_PACKAGES]/suds_community.egg-info` due to missing `top_level.txt` file. Installation may result in an incomplete environment.
     Uninstalled 2 packages in [TIME]
     Installed 1 package in [TIME]
      ~ suds-community==0.8.5
@@ -11074,7 +12947,6 @@ fn sklearn() {
              https://github.com/scikit-learn/sklearn-pypi-package
 
     hint: `sklearn` is often confused for `scikit-learn`. Did you mean to install `scikit-learn` instead?
-
     hint: Build failures usually indicate a problem with the package or the build environment
     "
     );
@@ -11106,14 +12978,14 @@ fn resolve_derivation_chain() -> Result<()> {
              [stderr]
              Traceback (most recent call last):
                File "<string>", line 14, in <module>
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
                  return self._get_build_requires(config_settings, requirements=['wheel'])
                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
                  self.run_setup()
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 487, in run_setup
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 487, in run_setup
                  super().run_setup(setup_script=setup_script)
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
                  exec(code, locals())
                File "<string>", line 5, in <module>
                File "[CACHE_DIR]/[TMP]/src/ez_setup/__init__.py", line 170
@@ -11122,10 +12994,281 @@ fn resolve_derivation_chain() -> Result<()> {
              SyntaxError: Missing parentheses in call to 'print'. Did you mean print(...)?
 
     hint: `wsgiref` (v0.1.2) was included because `project` (v0.1.0) depends on `wsgiref`
-
     hint: Build failures usually indicate a problem with the package or the build environment
     "#
     );
+
+    Ok(())
+}
+
+/// An inactive requirement on `idna` leaves it transitive, even though `anyio` installs it.
+#[test]
+fn requested_metadata() {
+    let index = PackseServer::new("indexes/default.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, index.index_url());
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .args(["anyio==3.0.0", "sniffio", "idna; python_version < '3'"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    Prepared 3 packages in [TIME]
+    Installed 3 packages in [TIME]
+     + anyio==3.0.0
+     + idna==3.6
+     + sniffio==1.3.1
+    ");
+
+    let site_packages = context.site_packages();
+    let anyio = site_packages.join("anyio-3.0.0.dist-info");
+    let sniffio = site_packages.join("sniffio-1.3.1.dist-info");
+    let idna = site_packages.join("idna-3.6.dist-info");
+
+    assert!(anyio.join("REQUESTED").is_file());
+    assert!(sniffio.join("REQUESTED").is_file());
+    assert!(idna.join("INSTALLER").is_file());
+    assert!(!idna.join("REQUESTED").exists());
+    assert!(!context.read(idna.join("RECORD")).contains("/REQUESTED,"));
+}
+
+/// A direct requirement can already be installed as a transitive dependency.
+#[test]
+fn requested_metadata_already_installed() -> Result<()> {
+    let index = PackseServer::new("indexes/default.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, index.index_url());
+
+    context.pip_install().arg("anyio==3.0.0").assert().success();
+
+    let idna = context.site_packages().join("idna-3.6.dist-info");
+    let marker = idna.join("REQUESTED");
+    let record = idna.join("RECORD");
+    assert!(!marker.exists());
+
+    // Updating RECORD should preserve absolute paths and leave hardlinked copies alone.
+    let original = "/usr/bin/idna,,\nidna-3.6.dist-info/RECORD,,\n";
+    fs::write(&record, original)?;
+    let linked = context.temp_dir.child("RECORD");
+    fs::hard_link(&record, &linked)?;
+
+    // We still evaluate environment markers when we skip resolution.
+    context
+        .pip_install()
+        .args(["--no-index", "anyio", "idna; python_version < '3'"])
+        .assert()
+        .success();
+    assert!(!marker.exists());
+
+    context
+        .pip_install()
+        .arg("idna")
+        .env(EnvVars::UV_NO_INSTALLER_METADATA, "1")
+        .assert()
+        .success();
+    assert!(!marker.exists());
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .args(["--no-index", "--check", "idna"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Would update installer metadata
+    ");
+
+    assert!(!marker.exists());
+    assert_eq!(context.read(&record), original);
+
+    uv_snapshot!(context.filters(), context.pip_install().args(["--no-index", "idna"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Checked 1 package in [TIME]
+    ");
+
+    assert!(marker.is_file());
+    assert_eq!(context.read(&linked), original);
+    assert_snapshot!(context.read(&record), @"
+    /usr/bin/idna,,
+    idna-3.6.dist-info/RECORD,,
+    idna-3.6.dist-info/REQUESTED,sha256=47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU,0
+    ");
+
+    Ok(())
+}
+
+/// Installing `a` and `c` promotes `c` and preserves the earlier request for `b`.
+#[test]
+fn requested_metadata_with_new_package() -> Result<()> {
+    let index = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.a.versions."1.0.0"]
+        requires = ["b"]
+
+        [packages.b.versions."1.0.0"]
+        requires = ["c"]
+
+        [packages.c.versions."1.0.0"]
+    "#})?;
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, index.index_url());
+
+    context.pip_install().arg("b").assert().success();
+
+    let site_packages = context.site_packages();
+    let b = site_packages.join("b-1.0.0.dist-info/REQUESTED");
+    let c = site_packages.join("c-1.0.0.dist-info/REQUESTED");
+
+    assert!(b.is_file());
+    assert!(!c.exists());
+
+    uv_snapshot!(context.filters(), context.pip_install().args(["a", "c"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + a==1.0.0
+    ");
+
+    assert!(b.is_file());
+    assert!(c.is_file());
+
+    Ok(())
+}
+
+/// `pip sync` can promote a dependency that `pip install --exact` later demotes.
+#[test]
+fn exact_requested_metadata() -> Result<()> {
+    let index = PackseServer::new("indexes/default.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, index.index_url());
+
+    context.pip_install().arg("cffi").assert().success();
+
+    let pycparser = context.site_packages().join("pycparser-2.21.dist-info");
+    let marker = pycparser.join("REQUESTED");
+    let record = pycparser.join("RECORD");
+    let original = context.read(&record);
+    assert!(!marker.exists());
+
+    let requirements_txt = context.temp_dir.child("requirements.txt");
+    requirements_txt.write_str("cffi\npycparser\n")?;
+
+    context
+        .pip_sync()
+        .arg("requirements.txt")
+        .env(EnvVars::UV_NO_INSTALLER_METADATA, "1")
+        .assert()
+        .success();
+    assert!(!marker.exists());
+
+    uv_snapshot!(context.filters(), context.pip_sync().args(["--check", "requirements.txt"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Would update installer metadata
+    ");
+
+    assert!(!marker.exists());
+    assert_eq!(context.read(&record), original);
+
+    uv_snapshot!(context.filters(), context.pip_sync().arg("requirements.txt"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Checked 2 packages in [TIME]
+    ");
+
+    let promoted = context.read(&record);
+    let entry = "pycparser-2.21.dist-info/REQUESTED,";
+    assert!(marker.is_file());
+    assert_eq!(promoted.matches(entry).count(), 1);
+
+    // `cffi` still requires `pycparser`, so only its metadata should change.
+    uv_snapshot!(context.filters(), context.pip_install().args(["--exact", "--dry-run", "cffi"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Would update installer metadata
+    ");
+
+    assert!(marker.is_file());
+    assert_eq!(context.read(&record), promoted);
+
+    uv_snapshot!(context.filters(), context.pip_install().args(["--exact", "cffi"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Checked 2 packages in [TIME]
+    ");
+
+    assert!(!marker.exists());
+    assert_eq!(context.read(&record), original);
+
+    Ok(())
+}
+
+/// Validate `pycparser`'s `RECORD` before installing `cffi`.
+#[test]
+fn exact_requested_metadata_invalid_record() -> Result<()> {
+    let index = PackseServer::new("indexes/default.toml");
+    let context =
+        uv_test::test_context!("3.12").with_env(EnvVars::UV_DEFAULT_INDEX, index.index_url());
+
+    context.pip_install().arg("pycparser").assert().success();
+
+    let site_packages = context.site_packages();
+    let pycparser = site_packages.join("pycparser-2.21.dist-info");
+    let record = pycparser.join("RECORD");
+    let malformed = "pycparser.py,,invalid\n";
+    fs::write(&record, malformed)?;
+
+    uv_snapshot!(context.filters(), context.pip_install().args(["--exact", "cffi"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    error: Failed to update `REQUESTED` for pycparser==2.21
+      cause: `RECORD` file is invalid
+      cause: CSV deserialize error: record 0 (line: 1, byte: 0): field 2: invalid digit found in string
+    ");
+
+    assert!(!site_packages.join("cffi-1.15.1.dist-info").exists());
+    assert!(pycparser.join("REQUESTED").is_file());
+    assert_eq!(context.read(&record), malformed);
+
+    Ok(())
+}
+
+/// If Windows prevents removal of `REQUESTED`, uninstall must still find it in `RECORD`.
+#[cfg(windows)]
+#[test]
+fn locked_requested_marker() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    context
+        .pip_install()
+        .args(["anyio==4.3.0", "idna==3.6"])
+        .assert()
+        .success();
+
+    let idna = context.site_packages().join("idna-3.6.dist-info");
+    let record = context.read(idna.join("RECORD"));
+    let marker = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1) // FILE_SHARE_READ, without FILE_SHARE_DELETE.
+        .open(idna.join("REQUESTED"))?;
+
+    uv_snapshot!(context.filters(), context.pip_install().args(["--exact", "anyio==4.3.0"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    error: Failed to update `REQUESTED` for idna==3.6
+      cause: failed to remove file `[SITE_PACKAGES]/idna-3.6.dist-info/REQUESTED`: The process cannot access the file because it is being used by another process. (os error 32)
+    ");
+
+    drop(marker);
+    assert_eq!(context.read(idna.join("RECORD")), record);
+
+    context.pip_uninstall().arg("idna").assert().success();
+    assert!(!idna.exists());
 
     Ok(())
 }
@@ -11151,12 +13294,11 @@ fn respect_no_installer_metadata_env_var() {
 
     context.assert_command("import urllib3").success();
 
-    // Assert INSTALLER file was _not_ created.
-    let installer_file = context
-        .site_packages()
-        .join("urllib3-2.2.3.dist-info")
-        .join("INSTALLER");
-    assert!(!installer_file.exists());
+    let dist_info = context.site_packages().join("urllib3-2.2.1.dist-info");
+    assert!(dist_info.is_dir());
+
+    assert!(!dist_info.join("INSTALLER").exists());
+    assert!(!dist_info.join("REQUESTED").exists());
 }
 
 /// Check that we error if a source dist lies about its built wheel version.
@@ -11215,6 +13357,7 @@ fn build_tag() {
 
     uv_snapshot!(context.filters(), context.pip_install()
         .arg("build-tag")
+        .arg("--no-index")
         .arg("--find-links")
         .arg(context.workspace_root.join("test/links/")), @"
     exit_code: 0 (success)
@@ -11277,11 +13420,11 @@ fn missing_subdirectory_git() -> Result<()> {
 
 #[test]
 fn missing_subdirectory_url() -> Result<()> {
-    let context = uv_test::test_context!("3.12");
+    let context = uv_test::test_context!("3.12").with_filtered_http_retries();
     let requirements_txt = context.temp_dir.child("requirements.txt");
     requirements_txt.touch()?;
 
-    uv_snapshot!(context.pip_install()
+    uv_snapshot!(context.filters(), context.pip_install()
         .arg("source-distribution @ https://files.pythonhosted.org/packages/1f/e5/5b016c945d745f8b108e759d428341488a6aee8f51f07c6c4e33498bb91f/source_distribution-0.0.3.tar.gz#subdirectory=missing"), @"
     exit_code: 1 (failure)
     ----- stderr -----
@@ -11297,11 +13440,11 @@ fn missing_subdirectory_url() -> Result<()> {
 // (Could be replaced with a checked-in hand-crafted corrupt wheel?)
 #[test]
 fn bad_crc32() -> Result<()> {
-    let context = uv_test::test_context!("3.11");
+    let context = uv_test::test_context!("3.11").with_filtered_http_retries();
     let requirements_txt = context.temp_dir.child("requirements.txt");
     requirements_txt.touch()?;
 
-    uv_snapshot!(context.pip_install()
+    uv_snapshot!(context.filters(), context.pip_install()
         .arg("--python-platform").arg("linux")
         .arg("osqp @ https://files.pythonhosted.org/packages/00/04/5959347582ab970e9b922f27585d34f7c794ed01125dac26fb4e7dd80205/osqp-1.0.2-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"), @"
     exit_code: 1 (failure)
@@ -11464,7 +13607,7 @@ fn static_metadata_source_tree() -> Result<()> {
 /// Regression test for: <https://github.com/astral-sh/uv/issues/18778>
 #[test]
 fn direct_url_hash_source_tree_dependency() -> Result<()> {
-    let context = uv_test::test_context!("3.12");
+    let context = uv_test::test_context!("3.12").with_filtered_http_retries();
 
     context.temp_dir.child("pyproject.toml").write_str(indoc! {r#"
         [project]
@@ -11635,19 +13778,43 @@ fn static_metadata_already_installed() -> Result<()> {
 }
 
 /// `circular-one` depends on `circular-two` as a build dependency, but `circular-two` depends on
-/// `circular-one` was a runtime dependency.
+/// `circular-one` as a runtime dependency.
 #[test]
-fn cyclic_build_dependency() {
-    let context = uv_test::test_context!("3.13").with_exclude_newer("2025-01-02T00:00:00Z");
+fn cyclic_build_dependency() -> Result<()> {
+    let context = uv_test::test_context!("3.13");
+    let packages = context.temp_dir.child("packages");
+    packages.create_dir_all()?;
+
+    let version = "0.2.0".parse()?;
+    let (filename, wheel) = WheelBuilder::new(&"circular-one".parse()?, &version).build();
+    fs::write(packages.join(filename), wheel)?;
+    let (filename, wheel) = WheelBuilder::new(&"circular-two".parse()?, &version)
+        .requires(&["circular-one".parse()?])
+        .build();
+    fs::write(packages.join(filename), wheel)?;
+
+    let pyproject = indoc! {r#"
+        [project]
+        name = "circular-one"
+        version = "0.2.0"
+
+        [build-system]
+        requires = ["circular-two"]
+        build-backend = "circular_two"
+    "#};
+    write_tar_gz(
+        File::create(packages.join("circular_one-0.2.0.tar.gz"))?,
+        &[("circular_one-0.2.0/pyproject.toml", pyproject)],
+    )?;
+    let links = FindLinksServer::new(packages.path());
 
     // Installing with `--no-binary circular-one` should fail, since we'll end up in a recursive
     // build.
     uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--no-index")
+        .arg("--find-links")
+        .arg(links.url())
         .arg("circular-one")
-        .arg("--extra-index-url")
-        .arg("https://test.pypi.org/simple")
-        .arg("--index-strategy")
-        .arg("unsafe-best-match")
         .arg("--no-binary")
         .arg("circular-one"), @"
     exit_code: 1 (failure)
@@ -11661,11 +13828,10 @@ fn cyclic_build_dependency() {
 
     // Installing without `--no-binary circular-one` should succeed, since we can use the wheel.
     uv_snapshot!(context.filters(), context.pip_install()
-        .arg("circular-one")
-        .arg("--extra-index-url")
-        .arg("https://test.pypi.org/simple")
-        .arg("--index-strategy")
-        .arg("unsafe-best-match"), @"
+        .arg("--no-index")
+        .arg("--find-links")
+        .arg(links.url())
+        .arg("circular-one"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -11674,6 +13840,8 @@ fn cyclic_build_dependency() {
      + circular-one==0.2.0
     "
     );
+
+    Ok(())
 }
 
 #[test]
@@ -11705,7 +13873,7 @@ fn direct_url_json_git_preserves_repository_url() -> Result<()> {
     });
     direct_url.assert(predicates::path::is_file());
 
-    let direct_url_content = fs_err::read_to_string(direct_url.path())?;
+    let direct_url_content = context.read(direct_url.path());
     insta::assert_snapshot!(direct_url_content, @r#"{"url":"https://github.com/astral-test/uv-public-pypackage.git","vcs_info":{"vcs":"git","commit_id":"b270df1a2fb5d012294e9aaf05e7e0bab1e6a389"}}"#);
 
     Ok(())
@@ -11740,7 +13908,7 @@ fn direct_url_json_git_tag() -> Result<()> {
     });
     direct_url.assert(predicates::path::is_file());
 
-    let direct_url_content = fs_err::read_to_string(direct_url.path())?;
+    let direct_url_content = context.read(direct_url.path());
     insta::assert_snapshot!(direct_url_content, @r#"{"url":"https://github.com/astral-test/uv-public-pypackage","vcs_info":{"vcs":"git","commit_id":"0dacfd662c64cb4ceb16e6cf65a157a8b715b979","requested_revision":"0.0.1"}}"#);
 
     Ok(())
@@ -11774,8 +13942,61 @@ fn direct_url_json_direct_url() -> Result<()> {
     });
     direct_url.assert(predicates::path::is_file());
 
-    let direct_url_content = fs_err::read_to_string(direct_url.path())?;
+    let direct_url_content = context.read(direct_url.path());
     insta::assert_snapshot!(direct_url_content, @r#"{"url":"https://files.pythonhosted.org/packages/1f/e5/5b016c945d745f8b108e759d428341488a6aee8f51f07c6c4e33498bb91f/source_distribution-0.0.3.tar.gz","archive_info":{}}"#);
+
+    Ok(())
+}
+
+#[test]
+fn direct_url_json_query() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let requirements_txt = context.temp_dir.child("requirements.txt");
+    requirements_txt.write_str(
+        "six @ https://username:password@files.pythonhosted.org/packages/b7/ce/149a00dd41f10bc29e5921b496af8b574d8413afcd5e30dfa0ed46c2cc5e/six-1.17.0-py2.py3-none-any.whl?st=2026-09-15T16:34:14Z&sig=abc%2Bdef%3D",
+    )?;
+
+    uv_snapshot!(context.pip_install()
+        .arg("-r")
+        .arg("requirements.txt")
+        .arg("--strict"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + six==1.17.0 (from https://username:****@files.pythonhosted.org/packages/b7/ce/149a00dd41f10bc29e5921b496af8b574d8413afcd5e30dfa0ed46c2cc5e/six-1.17.0-py2.py3-none-any.whl?st=2026-09-15T16%3A34%3A14Z&sig=****)
+    ");
+
+    let direct_url = context.venv.child(if cfg!(windows) {
+        "Lib\\site-packages\\six-1.17.0.dist-info\\direct_url.json"
+    } else {
+        "lib/python3.12/site-packages/six-1.17.0.dist-info/direct_url.json"
+    });
+    direct_url.assert(predicates::path::is_file());
+
+    let direct_url_content = context.read(direct_url.path());
+    insta::assert_snapshot!(direct_url_content, @r#"{"url":"https://files.pythonhosted.org/packages/b7/ce/149a00dd41f10bc29e5921b496af8b574d8413afcd5e30dfa0ed46c2cc5e/six-1.17.0-py2.py3-none-any.whl?st=2026-09-15T16:34:14Z&sig=abc%2Bdef%3D","archive_info":{}}"#);
+
+    uv_snapshot!(context.pip_install()
+        .arg("-r")
+        .arg("requirements.txt")
+        .arg("--dry-run")
+        .arg("--strict"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Checked 1 package in [TIME]
+    Would make no changes
+    ");
+
+    uv_snapshot!(context.pip_install()
+        .arg("-r")
+        .arg("requirements.txt")
+        .arg("--strict"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Checked 1 package in [TIME]
+    ");
 
     Ok(())
 }
@@ -12318,7 +14539,7 @@ fn invalid_group() -> Result<()> {
         .arg("--group").arg("./:foo"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: invalid value './:foo' for '--group <GROUP>': The `--group` path is required to end in 'pyproject.toml' for compatibility with pip; got: ./
+    error: invalid value './:foo' for '--group <GROUP>': The `--group` path is required to end in `pyproject.toml` for compatibility with pip; got: ./
 
     For more information, try '--help'.
     ");
@@ -12328,7 +14549,7 @@ fn invalid_group() -> Result<()> {
         .arg("--group").arg("subdir/:foo"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: invalid value 'subdir/:foo' for '--group <GROUP>': The `--group` path is required to end in 'pyproject.toml' for compatibility with pip; got: subdir/
+    error: invalid value 'subdir/:foo' for '--group <GROUP>': The `--group` path is required to end in `pyproject.toml` for compatibility with pip; got: subdir/
 
     For more information, try '--help'.
     ");
@@ -12567,8 +14788,8 @@ fn no_sources_workspace_discovery() -> Result<()> {
         dependencies = ["anyio"]
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
 
         [tool.uv.sources]
         anyio = { workspace = true }
@@ -12592,8 +14813,8 @@ fn no_sources_workspace_discovery() -> Result<()> {
         version = "2.0.0"
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
         "#
     })?;
     anyio
@@ -12716,8 +14937,8 @@ fn pip_install_no_sources_package() -> Result<()> {
         dependencies = ["anyio", "iniconfig"]
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
 
         [tool.uv.sources]
         anyio = { git = "https://github.com/agronholm/anyio", tag = "3.7.0" }
@@ -12813,9 +15034,10 @@ fn install_git_submodule_relative_url() -> Result<()> {
         .output()?;
 
     // Create a simple file in helpers
-    helpers_dir
-        .child("helper.py")
-        .write_str("def help():\n    return 'I am a helper'")?;
+    helpers_dir.child("helper.py").write_str(indoc! {"
+        def help():
+            return 'I am a helper'
+    "})?;
 
     // Create a nested dependency of the helper repository. This lives outside the parent
     // repository so the helper must resolve it through its own relative submodule URL.
@@ -12827,9 +15049,10 @@ fn install_git_submodule_relative_url() -> Result<()> {
         .current_dir(grandchild_dir.path())
         .output()?;
 
-    grandchild_dir
-        .child("grandchild.py")
-        .write_str("def help():\n    return 'I am a nested helper'")?;
+    grandchild_dir.child("grandchild.py").write_str(indoc! {"
+        def help():
+            return 'I am a nested helper'
+    "})?;
 
     Command::new("git")
         .args(["add", "."])
@@ -13096,8 +15319,8 @@ fn change_layout_custom_directory() -> Result<()> {
         dependencies = ["iniconfig"]
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
 
         [tool.uv]
         cache-keys = [{ dir = "build" }]
@@ -13305,7 +15528,7 @@ fn pep_751_install_invalid_artifact_urls() -> Result<()> {
         .arg("pylock.toml"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Invalid artifact URL: `data:application/octet-stream,ignored`
+    error: Invalid artifact URL: data:application/octet-stream,ignored
     "
     );
 
@@ -13330,7 +15553,7 @@ fn pep_751_install_invalid_artifact_urls() -> Result<()> {
         .arg("pylock.toml"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Invalid artifact URL: `data:application/octet-stream,ignored`
+    error: Invalid artifact URL: data:application/octet-stream,ignored
     "
     );
 
@@ -13389,8 +15612,8 @@ fn pep_751_install_directory() -> Result<()> {
         dependencies = ["anyio"]
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
         "#,
     )?;
     context
@@ -14091,7 +16314,7 @@ fn pep_751_hash_mismatch() -> Result<()> {
     "
     );
 
-    pylock_toml.write_str(&fs::read_to_string(&pylock_toml)?.replace(
+    pylock_toml.write_str(&context.read("pylock.toml").replace(
         "c5185871a79d2e3b22d2d1b94ac2824226a63c6b741c88f7ae975f18b6778374",
         "b6a85871a79d2e3b22d2d1b94ac2824226a63c6b741c88f7ae975f18b6778374",
     ))?;
@@ -14201,7 +16424,7 @@ fn pep_751_rejects_mismatched_wheel_identity() -> Result<()> {
         .arg("pylock.toml"), @r#"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: The wheel filename "invalid.whl" is invalid: Must have a version
+    error: The wheel filename `invalid.whl` is invalid: Must have a version
     "#);
 
     Ok(())
@@ -14308,6 +16531,251 @@ fn pep_751_multiple_sources() -> Result<()> {
     error: Package `typing-extensions` includes both a registry (`packages.wheels`) and an archive source (`packages.archive`)
     "
     );
+
+    Ok(())
+}
+
+#[test]
+fn pep_751_default_groups() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    context.temp_dir.child("pylock.toml").write_str(
+        r#"
+        lock-version = "1.0"
+        created-by = "uv"
+        default-groups = ["default"]
+
+        [[packages]]
+        name = "iniconfig"
+        version = "2.0.0"
+        marker = "'default' in dependency_groups"
+        wheels = [{ url = "https://example.com/iniconfig-2.0.0-py3-none-any.whl", hashes = { sha256 = "0000000000000000000000000000000000000000000000000000000000000000" } }]
+
+        [[packages]]
+        name = "typing-extensions"
+        version = "4.10.0"
+        marker = "'test' in dependency_groups"
+        wheels = [{ url = "https://example.com/typing_extensions-4.10.0-py3-none-any.whl", hashes = { sha256 = "1111111111111111111111111111111111111111111111111111111111111111" } }]
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--preview")
+        .arg("--offline")
+        .arg("--dry-run")
+        .arg("-r")
+        .arg("pylock.toml"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Would download 1 package
+    Would install 1 package
+     + iniconfig==2.0.0
+    ");
+
+    Ok(())
+}
+
+#[test]
+fn pep_751_default_groups_empty_public_groups() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    context.temp_dir.child("pylock.toml").write_str(
+        r#"
+        lock-version = "1.0"
+        created-by = "uv"
+        dependency-groups = []
+        default-groups = ["default"]
+
+        [[packages]]
+        name = "iniconfig"
+        version = "2.0.0"
+        marker = "'default' in dependency_groups"
+        wheels = [{ url = "https://example.com/iniconfig-2.0.0-py3-none-any.whl", hashes = { sha256 = "0000000000000000000000000000000000000000000000000000000000000000" } }]
+
+        [[packages]]
+        name = "typing-extensions"
+        version = "4.10.0"
+        marker = "'test' in dependency_groups"
+        wheels = [{ url = "https://example.com/typing_extensions-4.10.0-py3-none-any.whl", hashes = { sha256 = "1111111111111111111111111111111111111111111111111111111111111111" } }]
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--preview")
+        .arg("--offline")
+        .arg("--dry-run")
+        .arg("-r")
+        .arg("pylock.toml"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Would download 1 package
+    Would install 1 package
+     + iniconfig==2.0.0
+    ");
+
+    Ok(())
+}
+
+#[test]
+fn pep_751_default_groups_unrelated_public_groups() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    context.temp_dir.child("pylock.toml").write_str(
+        r#"
+        lock-version = "1.0"
+        created-by = "uv"
+        dependency-groups = ["test"]
+        default-groups = ["default"]
+
+        [[packages]]
+        name = "iniconfig"
+        version = "2.0.0"
+        marker = "'default' in dependency_groups"
+        wheels = [{ url = "https://example.com/iniconfig-2.0.0-py3-none-any.whl", hashes = { sha256 = "0000000000000000000000000000000000000000000000000000000000000000" } }]
+
+        [[packages]]
+        name = "typing-extensions"
+        version = "4.10.0"
+        marker = "'test' in dependency_groups"
+        wheels = [{ url = "https://example.com/typing_extensions-4.10.0-py3-none-any.whl", hashes = { sha256 = "1111111111111111111111111111111111111111111111111111111111111111" } }]
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--preview")
+        .arg("--offline")
+        .arg("--dry-run")
+        .arg("-r")
+        .arg("pylock.toml"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Would download 1 package
+    Would install 1 package
+     + iniconfig==2.0.0
+    ");
+
+    Ok(())
+}
+
+#[test]
+fn pep_751_default_groups_overlapping_public_groups() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    context.temp_dir.child("pylock.toml").write_str(
+        r#"
+        lock-version = "1.0"
+        created-by = "uv"
+        dependency-groups = ["default", "test"]
+        default-groups = ["default"]
+
+        [[packages]]
+        name = "iniconfig"
+        version = "2.0.0"
+        marker = "'default' in dependency_groups"
+        wheels = [{ url = "https://example.com/iniconfig-2.0.0-py3-none-any.whl", hashes = { sha256 = "0000000000000000000000000000000000000000000000000000000000000000" } }]
+
+        [[packages]]
+        name = "typing-extensions"
+        version = "4.10.0"
+        marker = "'test' in dependency_groups"
+        wheels = [{ url = "https://example.com/typing_extensions-4.10.0-py3-none-any.whl", hashes = { sha256 = "1111111111111111111111111111111111111111111111111111111111111111" } }]
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--preview")
+        .arg("--offline")
+        .arg("--dry-run")
+        .arg("-r")
+        .arg("pylock.toml"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Would download 1 package
+    Would install 1 package
+     + iniconfig==2.0.0
+    ");
+
+    Ok(())
+}
+
+#[test]
+fn pep_751_default_groups_explicit_group() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    context.temp_dir.child("pylock.toml").write_str(
+        r#"
+        lock-version = "1.0"
+        created-by = "uv"
+        dependency-groups = ["test"]
+        default-groups = ["default"]
+
+        [[packages]]
+        name = "iniconfig"
+        version = "2.0.0"
+        marker = "'default' in dependency_groups"
+        wheels = [{ url = "https://example.com/iniconfig-2.0.0-py3-none-any.whl", hashes = { sha256 = "0000000000000000000000000000000000000000000000000000000000000000" } }]
+
+        [[packages]]
+        name = "typing-extensions"
+        version = "4.10.0"
+        marker = "'test' in dependency_groups"
+        wheels = [{ url = "https://example.com/typing_extensions-4.10.0-py3-none-any.whl", hashes = { sha256 = "1111111111111111111111111111111111111111111111111111111111111111" } }]
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--preview")
+        .arg("--offline")
+        .arg("--dry-run")
+        .arg("-r")
+        .arg("pylock.toml")
+        .arg("--group")
+        .arg("test"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Would download 1 package
+    Would install 1 package
+     + typing-extensions==4.10.0
+    ");
+
+    Ok(())
+}
+
+#[test]
+fn pep_751_default_groups_absent() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    context.temp_dir.child("pylock.toml").write_str(
+        r#"
+        lock-version = "1.0"
+        created-by = "uv"
+        dependency-groups = ["default", "test"]
+
+        [[packages]]
+        name = "iniconfig"
+        version = "2.0.0"
+        marker = "'default' in dependency_groups"
+        wheels = [{ url = "https://example.com/iniconfig-2.0.0-py3-none-any.whl", hashes = { sha256 = "0000000000000000000000000000000000000000000000000000000000000000" } }]
+
+        [[packages]]
+        name = "typing-extensions"
+        version = "4.10.0"
+        marker = "'test' in dependency_groups"
+        wheels = [{ url = "https://example.com/typing_extensions-4.10.0-py3-none-any.whl", hashes = { sha256 = "1111111111111111111111111111111111111111111111111111111111111111" } }]
+        "#,
+    )?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--preview")
+        .arg("--offline")
+        .arg("--dry-run")
+        .arg("-r")
+        .arg("pylock.toml"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Checked in [TIME]
+    Would make no changes
+    ");
 
     Ok(())
 }
@@ -14487,7 +16955,7 @@ requires_python = "==3.13.*"
         .arg("pylock.toml:test"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: invalid value 'pylock.toml:test' for '--group <GROUP>': The `--group` path is required to end in 'pyproject.toml' for compatibility with pip; got: pylock.toml
+    error: invalid value 'pylock.toml:test' for '--group <GROUP>': The `--group` path is required to end in `pyproject.toml` for compatibility with pip; got: pylock.toml
 
     For more information, try '--help'.
     "
@@ -14542,6 +17010,28 @@ fn pep_751_lock_version() -> Result<()> {
     Checked in [TIME]
     "#
     );
+
+    Ok(())
+}
+
+#[test]
+fn pep_751_incompatible_environment() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context.temp_dir.child("pylock.toml").write_str(indoc! {r#"
+        lock-version = "1.0"
+        created-by = "uv"
+        environments = ["python_version < '3.12'"]
+        packages = []
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--preview")
+        .arg("-r")
+        .arg("pylock.toml"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: The target environment is not supported by the lockfile
+    ");
 
     Ok(())
 }
@@ -14658,6 +17148,7 @@ async fn bogus_redirect() -> Result<()> {
         .await;
 
     uv_snapshot!(
+        context.filters(),
         context
             .pip_install()
             .arg("--default-index")
@@ -14666,7 +17157,10 @@ async fn bogus_redirect() -> Result<()> {
         @"
     exit_code: 1 (failure)
     ----- stderr -----
-    error: The index returned metadata for the wrong package: expected distribution for sniffio, got distribution for anyio
+    error: No solution found when resolving dependencies
+      cause: Because there are no versions of sniffio and you require sniffio, we can conclude that your requirements are unsatisfiable.
+
+    hint: The index at `http://[LOCALHOST]/` listed a wheel for `anyio` when queried for `sniffio`; the wheel was ignored
     "
     );
 
@@ -14689,8 +17183,8 @@ fn reserved_script_name() -> Result<()> {
         "activate.bash" = "project:activate"
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
     "#,
     )?;
 
@@ -14723,13 +17217,13 @@ fn reserved_script_name() -> Result<()> {
         "python" = "project:python"
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
     "#,
     )?;
 
     uv_snapshot!(context.filters(), context.pip_install().arg("."), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
@@ -14760,11 +17254,19 @@ fn install_in_prefix_symlinked_wheel_data_directory() -> Result<()> {
     for (name, contents) in [
         (
             "foo-0.1.0.dist-info/METADATA",
-            "Metadata-Version: 2.1\nName: foo\nVersion: 0.1.0\n",
+            indoc! {"
+                Metadata-Version: 2.1
+                Name: foo
+                Version: 0.1.0
+            "},
         ),
         (
             "foo-0.1.0.dist-info/WHEEL",
-            "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+            indoc! {"
+                Wheel-Version: 1.0
+                Root-Is-Purelib: true
+                Tag: py3-none-any
+            "},
         ),
         ("foo-0.1.0.dist-info/RECORD", record.as_str()),
         (data_path, "foo manual\n"),
@@ -14835,11 +17337,19 @@ fn reject_reserved_wheel_data_script_name() -> Result<()> {
                 ("foo/__init__.py", ""),
                 (
                     "foo-0.1.0.dist-info/METADATA",
-                    "Metadata-Version: 2.1\nName: foo\nVersion: 0.1.0\n",
+                    indoc! {"
+                        Metadata-Version: 2.1
+                        Name: foo
+                        Version: 0.1.0
+                    "},
                 ),
                 (
                     "foo-0.1.0.dist-info/WHEEL",
-                    "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+                    indoc! {"
+                        Wheel-Version: 1.0
+                        Root-Is-Purelib: true
+                        Tag: py3-none-any
+                    "},
                 ),
                 ("foo-0.1.0.dist-info/RECORD", record.as_str()),
                 ("foo-0.1.0.data/data/harmless.txt", "this must not be moved"),
@@ -14851,7 +17361,7 @@ fn reject_reserved_wheel_data_script_name() -> Result<()> {
             fs_err::write(&wheel, block_on(writer.close())?)?;
 
             uv_snapshot!(context.filters(), context.pip_install().arg(&wheel), @"
-        exit_code: 2 (failure)
+        exit_code: 1 (failure)
         ----- stderr -----
         Resolved 1 package in [TIME]
         Prepared 1 package in [TIME]
@@ -14873,72 +17383,47 @@ fn reject_reserved_wheel_data_script_name() -> Result<()> {
     Ok(())
 }
 
-fn repacked_wheel_with_entrypoint(
+/// Supply raw entry points so the installer can see names rejected by build backends.
+fn wheel_with_entrypoint(
     context: &TestContext,
     section: &str,
     entrypoint_name: &str,
 ) -> Result<PathBuf> {
-    context.init().arg("--lib").arg("foo").assert().success();
-    context.build().arg("--wheel").arg("foo").assert().success();
+    let entry_points = formatdoc! {"
+        [{section}]
+        {entrypoint_name} = foo:main
+    "};
+    wheel_with_entrypoints(context, &entry_points)
+}
 
-    let built_wheel = context.temp_dir.join("foo/dist/foo-0.1.0-py3-none-any.whl");
-    let unpacked = context.temp_dir.join("foo-unpacked");
-    uv_extract::unzip(File::open(&built_wheel)?, &unpacked)?;
-
-    fs::write(
-        unpacked.join("foo-0.1.0.dist-info/entry_points.txt"),
-        formatdoc! {"
-            [{section}]
-            {entrypoint_name} = foo:main
-            ",
-        },
-    )?;
-
-    let repacked_wheel = context.temp_dir.join("foo-0.1.0-py3-none-any.whl");
-    let mut writer = ZipFileWriter::new(Vec::new());
-    for entry in WalkDir::new(&unpacked) {
-        let entry = entry?;
-        let path = entry.path();
-        let name = path.strip_prefix(&unpacked)?;
-        if name.as_os_str().is_empty() {
-            continue;
-        }
-        // Zip entries must use forward slashes, even on Windows.
-        let mut name = PortablePath::from(name).to_string();
-        if path.is_dir() {
-            name.push('/');
-            let entry = ZipEntryBuilder::new(name.into(), Compression::Stored);
-            block_on(writer.write_entry_whole(entry, &[]))?;
-        } else {
-            let entry = ZipEntryBuilder::new(name.into(), Compression::Stored);
-            block_on(writer.write_entry_whole(entry, &fs_err::read(path)?))?;
-        }
-    }
-    fs_err::write(&repacked_wheel, block_on(writer.close())?)?;
-
-    Ok(repacked_wheel)
+fn wheel_with_entrypoints(context: &TestContext, entry_points: &str) -> Result<PathBuf> {
+    let (filename, wheel) = WheelBuilder::new(&"foo".parse()?, &"0.1.0".parse()?)
+        .requires_python(Some(&">=3.12".parse()?))
+        .files(&[("foo-0.1.0.dist-info/entry_points.txt", entry_points)])
+        .build();
+    let path = context.temp_dir.join(filename);
+    fs::write(&path, wheel)?;
+    Ok(path)
 }
 
 #[test]
 fn reject_wheel_entrypoint_paths() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
-    // Build a normal wheel, then rewrite its entry-point metadata to exercise the installer
-    // directly, rather than relying on backend-side validation.
     let escaped_entrypoint = context.temp_dir.child("escaped-entrypoint");
-    let repacked_wheel = repacked_wheel_with_entrypoint(
+    let wheel = wheel_with_entrypoint(
         &context,
         "console_scripts",
         &escaped_entrypoint.path().portable_display().to_string(),
     )?;
 
-    uv_snapshot!(context.filters(), context.pip_install().arg(&repacked_wheel), @"
-    exit_code: 2 (failure)
+    uv_snapshot!(context.filters(), context.pip_install().arg(&wheel), @"
+    exit_code: 1 (failure)
     ----- stderr -----
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
     error: Failed to install: foo-0.1.0-py3-none-any.whl (foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl))
-      cause: The wheel is invalid: Script path must resolve to a file within the scripts directory: `[TEMP_DIR]/escaped-entrypoint`
+      cause: The wheel is invalid: Invalid entry point name in [console_scripts]: \"[TEMP_DIR]/escaped-entrypoint\"
     "
     );
 
@@ -14950,16 +17435,15 @@ fn reject_wheel_entrypoint_paths() -> Result<()> {
 #[test]
 fn reject_normalized_reserved_wheel_entrypoint_name() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let repacked_wheel =
-        repacked_wheel_with_entrypoint(&context, "console_scripts", "nested/../python")?;
+    let wheel = wheel_with_entrypoint(&context, "console_scripts", "nested/../python")?;
 
-    uv_snapshot!(context.filters(), context.pip_install().arg(&repacked_wheel), @"
-    exit_code: 2 (failure)
+    uv_snapshot!(context.filters(), context.pip_install().arg(&wheel), @"
+    exit_code: 1 (failure)
     ----- stderr -----
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
     error: Failed to install: foo-0.1.0-py3-none-any.whl (foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl))
-      cause: Scripts must not use the reserved name `python`, got: `nested/../python`
+      cause: The wheel is invalid: Invalid entry point name in [console_scripts]: \"nested/../python\"
     "
     );
 
@@ -14969,10 +17453,10 @@ fn reject_normalized_reserved_wheel_entrypoint_name() -> Result<()> {
 #[test]
 fn reject_case_variant_reserved_wheel_entrypoint_name() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let repacked_wheel = repacked_wheel_with_entrypoint(&context, "console_scripts", "Python")?;
+    let wheel = wheel_with_entrypoint(&context, "console_scripts", "Python")?;
 
-    uv_snapshot!(context.filters(), context.pip_install().arg(&repacked_wheel), @"
-    exit_code: 2 (failure)
+    uv_snapshot!(context.filters(), context.pip_install().arg(&wheel), @"
+    exit_code: 1 (failure)
     ----- stderr -----
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
@@ -14981,10 +17465,10 @@ fn reject_case_variant_reserved_wheel_entrypoint_name() -> Result<()> {
     ");
 
     let context = uv_test::test_context!("3.12");
-    let repacked_wheel = repacked_wheel_with_entrypoint(&context, "console_scripts", "Python.PY")?;
+    let wheel = wheel_with_entrypoint(&context, "console_scripts", "Python.PY")?;
 
-    uv_snapshot!(context.filters(), context.pip_install().arg(&repacked_wheel), @"
-    exit_code: 2 (failure)
+    uv_snapshot!(context.filters(), context.pip_install().arg(&wheel), @"
+    exit_code: 1 (failure)
     ----- stderr -----
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
@@ -14993,10 +17477,10 @@ fn reject_case_variant_reserved_wheel_entrypoint_name() -> Result<()> {
     ");
 
     let context = uv_test::test_context!("3.12");
-    let repacked_wheel = repacked_wheel_with_entrypoint(&context, "console_scripts", "python.Py")?;
+    let wheel = wheel_with_entrypoint(&context, "console_scripts", "python.Py")?;
 
-    uv_snapshot!(context.filters(), context.pip_install().arg(&repacked_wheel), @"
-    exit_code: 2 (failure)
+    uv_snapshot!(context.filters(), context.pip_install().arg(&wheel), @"
+    exit_code: 1 (failure)
     ----- stderr -----
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
@@ -15008,18 +17492,17 @@ fn reject_case_variant_reserved_wheel_entrypoint_name() -> Result<()> {
 }
 
 #[test]
-fn reject_normalized_reserved_gui_wheel_entrypoint_name() -> Result<()> {
+fn reject_reserved_gui_wheel_entrypoint_name() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let repacked_wheel =
-        repacked_wheel_with_entrypoint(&context, "gui_scripts", "nested/../python")?;
+    let wheel = wheel_with_entrypoint(&context, "gui_scripts", "python")?;
 
-    uv_snapshot!(context.filters(), context.pip_install().arg(&repacked_wheel), @"
-    exit_code: 2 (failure)
+    uv_snapshot!(context.filters(), context.pip_install().arg(&wheel), @"
+    exit_code: 1 (failure)
     ----- stderr -----
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
     error: Failed to install: foo-0.1.0-py3-none-any.whl (foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl))
-      cause: Scripts must not use the reserved name `python`, got: `nested/../python`
+      cause: Scripts must not use the reserved name `python`, got: `python`
     "
     );
 
@@ -15029,11 +17512,10 @@ fn reject_normalized_reserved_gui_wheel_entrypoint_name() -> Result<()> {
 #[test]
 fn reject_free_threaded_python_wheel_entrypoint_name() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let repacked_wheel =
-        repacked_wheel_with_entrypoint(&context, "console_scripts", "python3.13t")?;
+    let wheel = wheel_with_entrypoint(&context, "console_scripts", "python3.13t")?;
 
-    uv_snapshot!(context.filters(), context.pip_install().arg(&repacked_wheel), @"
-    exit_code: 2 (failure)
+    uv_snapshot!(context.filters(), context.pip_install().arg(&wheel), @"
+    exit_code: 1 (failure)
     ----- stderr -----
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
@@ -15048,11 +17530,10 @@ fn reject_free_threaded_python_wheel_entrypoint_name() -> Result<()> {
 #[test]
 fn reject_windowed_free_threaded_python_wheel_entrypoint_name() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let repacked_wheel =
-        repacked_wheel_with_entrypoint(&context, "console_scripts", "pythonw3.13t")?;
+    let wheel = wheel_with_entrypoint(&context, "console_scripts", "pythonw3.13t")?;
 
-    uv_snapshot!(context.filters(), context.pip_install().arg(&repacked_wheel), @"
-    exit_code: 2 (failure)
+    uv_snapshot!(context.filters(), context.pip_install().arg(&wheel), @"
+    exit_code: 1 (failure)
     ----- stderr -----
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
@@ -15067,10 +17548,10 @@ fn reject_windowed_free_threaded_python_wheel_entrypoint_name() -> Result<()> {
 #[test]
 fn reject_windows_rewritten_python_wheel_entrypoint_name() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let repacked_wheel = repacked_wheel_with_entrypoint(&context, "console_scripts", "python.py")?;
+    let wheel = wheel_with_entrypoint(&context, "console_scripts", "python.py")?;
 
-    uv_snapshot!(context.filters(), context.pip_install().arg(&repacked_wheel), @"
-    exit_code: 2 (failure)
+    uv_snapshot!(context.filters(), context.pip_install().arg(&wheel), @"
+    exit_code: 1 (failure)
     ----- stderr -----
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
@@ -15085,11 +17566,10 @@ fn reject_windows_rewritten_python_wheel_entrypoint_name() -> Result<()> {
 #[test]
 fn reject_windows_rewritten_free_threaded_python_wheel_entrypoint_name() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let repacked_wheel =
-        repacked_wheel_with_entrypoint(&context, "console_scripts", "pythonw3.13t.py")?;
+    let wheel = wheel_with_entrypoint(&context, "console_scripts", "pythonw3.13t.py")?;
 
-    uv_snapshot!(context.filters(), context.pip_install().arg(&repacked_wheel), @"
-    exit_code: 2 (failure)
+    uv_snapshot!(context.filters(), context.pip_install().arg(&wheel), @"
+    exit_code: 1 (failure)
     ----- stderr -----
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
@@ -15104,10 +17584,10 @@ fn reject_windows_rewritten_free_threaded_python_wheel_entrypoint_name() -> Resu
 #[test]
 fn reject_pypy_major_wheel_entrypoint_name() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let repacked_wheel = repacked_wheel_with_entrypoint(&context, "console_scripts", "pypy3")?;
+    let wheel = wheel_with_entrypoint(&context, "console_scripts", "pypy3")?;
 
-    uv_snapshot!(context.filters(), context.pip_install().arg(&repacked_wheel), @"
-    exit_code: 2 (failure)
+    uv_snapshot!(context.filters(), context.pip_install().arg(&wheel), @"
+    exit_code: 1 (failure)
     ----- stderr -----
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
@@ -15122,10 +17602,10 @@ fn reject_pypy_major_wheel_entrypoint_name() -> Result<()> {
 #[test]
 fn reject_windows_rewritten_pypy_wheel_entrypoint_name() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let repacked_wheel = repacked_wheel_with_entrypoint(&context, "console_scripts", "pypy.py")?;
+    let wheel = wheel_with_entrypoint(&context, "console_scripts", "pypy.py")?;
 
-    uv_snapshot!(context.filters(), context.pip_install().arg(&repacked_wheel), @"
-    exit_code: 2 (failure)
+    uv_snapshot!(context.filters(), context.pip_install().arg(&wheel), @"
+    exit_code: 1 (failure)
     ----- stderr -----
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
@@ -15138,12 +17618,14 @@ fn reject_windows_rewritten_pypy_wheel_entrypoint_name() -> Result<()> {
 }
 
 #[test]
-fn warn_normalized_activation_wheel_entrypoint_name() -> Result<()> {
+fn warn_activation_wheel_entrypoint_name() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let repacked_wheel =
-        repacked_wheel_with_entrypoint(&context, "console_scripts", "nested/../activate.bash")?;
+    let wheel = wheel_with_entrypoints(
+        &context,
+        "[console_scripts]\nactivate.bash = foo:main\nTool_2 = foo:main\n",
+    )?;
 
-    uv_snapshot!(context.filters(), context.pip_install().arg(&repacked_wheel), @"
+    uv_snapshot!(context.filters(), context.pip_install().arg(&wheel), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -15154,60 +17636,81 @@ fn warn_normalized_activation_wheel_entrypoint_name() -> Result<()> {
     "
     );
 
-    Ok(())
-}
-
-#[test]
-fn accept_normalized_gui_wheel_entrypoint_paths() -> Result<()> {
-    let context = uv_test::test_context!("3.12");
-    let repacked_wheel =
-        repacked_wheel_with_entrypoint(&context, "gui_scripts", "nested/../normalized-gui")?;
-
-    uv_snapshot!(context.filters(), context.pip_install().arg(&repacked_wheel), @"
-    exit_code: 0 (success)
-    ----- stderr -----
-    Resolved 1 package in [TIME]
-    Prepared 1 package in [TIME]
-    Installed 1 package in [TIME]
-     + foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl)
-    "
-    );
-
-    let script_name = if cfg!(windows) {
-        "normalized-gui.exe"
-    } else {
-        "normalized-gui"
-    };
-    let normalized_script = venv_bin_path(&context.venv).join(script_name);
-    assert!(normalized_script.exists());
+    let wrapper =
+        venv_bin_path(&context.venv).join(format!("Tool_2{}", std::env::consts::EXE_SUFFIX));
+    assert!(wrapper.is_file());
 
     Ok(())
 }
 
 #[test]
-fn accept_normalized_wheel_entrypoint_paths() -> Result<()> {
+fn reject_normalized_gui_wheel_entrypoint_paths() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let repacked_wheel =
-        repacked_wheel_with_entrypoint(&context, "console_scripts", "nested/../normalized-script")?;
+    let wheel = wheel_with_entrypoint(&context, "gui_scripts", "nested/../normalized-gui")?;
 
-    uv_snapshot!(context.filters(), context.pip_install().arg(&repacked_wheel), @"
-    exit_code: 0 (success)
+    uv_snapshot!(context.filters(), context.pip_install().arg(&wheel), @"
+    exit_code: 1 (failure)
     ----- stderr -----
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
-    Installed 1 package in [TIME]
-     + foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl)
+    error: Failed to install: foo-0.1.0-py3-none-any.whl (foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl))
+      cause: The wheel is invalid: Invalid entry point name in [gui_scripts]: \"nested/../normalized-gui\"
     "
     );
 
-    let script_name = if cfg!(windows) {
-        "normalized-script.exe"
-    } else {
-        "normalized-script"
-    };
-    let normalized_script = venv_bin_path(&context.venv).join(script_name);
-    assert!(normalized_script.exists());
+    let wrapper = venv_bin_path(&context.venv)
+        .join(format!("normalized-gui{}", std::env::consts::EXE_SUFFIX));
+    assert!(!wrapper.exists());
 
+    Ok(())
+}
+
+#[test]
+fn reject_normalized_wheel_entrypoint_paths() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheel = wheel_with_entrypoint(&context, "console_scripts", "nested/../normalized-script")?;
+
+    uv_snapshot!(context.filters(), context.pip_install().arg(&wheel), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    error: Failed to install: foo-0.1.0-py3-none-any.whl (foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl))
+      cause: The wheel is invalid: Invalid entry point name in [console_scripts]: \"nested/../normalized-script\"
+    "
+    );
+
+    let wrapper = venv_bin_path(&context.venv)
+        .join(format!("normalized-script{}", std::env::consts::EXE_SUFFIX));
+    assert!(!wrapper.exists());
+
+    Ok(())
+}
+
+/// An invalid GUI name must fail before package files or console wrappers are installed.
+#[test]
+fn reject_invalid_gui_wheel_entrypoint_before_install() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let wheel = wheel_with_entrypoints(
+        &context,
+        "[console_scripts]\nvalid = foo:main\n[gui_scripts]\nfoo+bar = foo:main\n",
+    )?;
+
+    uv_snapshot!(context.filters(), context.pip_install().arg(&wheel), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    error: Failed to install: foo-0.1.0-py3-none-any.whl (foo==0.1.0 (from file://[TEMP_DIR]/foo-0.1.0-py3-none-any.whl))
+      cause: The wheel is invalid: Invalid entry point name in [gui_scripts]: \"foo+bar\"
+    "
+    );
+
+    assert!(!context.site_packages().join("foo").exists());
+    assert!(!context.site_packages().join("foo-0.1.0.dist-info").exists());
+    let wrapper =
+        venv_bin_path(&context.venv).join(format!("valid{}", std::env::consts::EXE_SUFFIX));
+    assert!(!wrapper.exists());
     Ok(())
 }
 
@@ -15334,8 +17837,24 @@ fn offline_refresh_conflict_verbose() {
         .env(EnvVars::RUST_BACKTRACE, "1"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    DEBUG Searching for user configuration in: `[UV_USER_CONFIG_DIR]/uv.toml`
+    DEBUG Searching for user configuration in: [UV_USER_CONFIG_DIR]/uv.toml
     DEBUG uv [VERSION] ([COMMIT] DATE)
+    error: the argument `--offline` cannot be used with `--refresh`
+    ");
+}
+
+/// Test that conflicting arguments remain visible with `-qq`.
+#[test]
+fn offline_refresh_conflict_silent() {
+    let context = uv_test::test_context!("3.12");
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("tqdm")
+        .arg("--offline")
+        .arg("--refresh")
+        .arg("-qq"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
     error: the argument `--offline` cannot be used with `--refresh`
     ");
 }
@@ -15415,7 +17934,7 @@ fn strip_shebang_arguments() -> Result<()> {
 
     // Check the installed scripts have their shebangs stripped of arguments.
     let custom_script_path = venv_bin_path(&context.venv).join("custom_script");
-    let script_content = fs::read_to_string(&custom_script_path)?;
+    let script_content = context.read(&custom_script_path);
 
     insta::with_settings!({filters => context.filters()
     }, {
@@ -15429,7 +17948,7 @@ fn strip_shebang_arguments() -> Result<()> {
     });
 
     let custom_gui_script_path = venv_bin_path(&context.venv).join("custom_gui_script");
-    let gui_script_content = fs::read_to_string(&custom_gui_script_path)?;
+    let gui_script_content = context.read(&custom_gui_script_path);
 
     insta::with_settings!({filters => context.filters()
     }, {
@@ -15583,9 +18102,13 @@ fn config_settings_package() -> Result<()> {
     Ok(())
 }
 
+/// The central directory overstates the compressed size of the first `RECORD` entry,
+/// so uv rejects the wheel before it reaches the NUL in the second `RECORD` entry's Unicode Path.
 #[test]
-fn reject_invalid_archive_member_names() {
-    let context = uv_test::test_context!("3.12").with_exclude_newer("2025-10-07T00:00:00Z");
+fn reject_overstated_central_directory_compressed_size() {
+    let context = uv_test::test_context!("3.12")
+        .with_exclude_newer("2025-10-07T00:00:00Z")
+        .with_filtered_http_retries();
 
     uv_snapshot!(context.filters(), context.pip_install()
         .arg("cbwheeldiff2==0.0.1"), @"
@@ -15594,30 +18117,64 @@ fn reject_invalid_archive_member_names() {
     Resolved 1 package in [TIME]
     error: Failed to download `cbwheeldiff2==0.0.1`
       cause: Failed to extract archive: cbwheeldiff2-0.0.1-py2.py3-none-any.whl
-      cause: Archive contains unacceptable filename: cbwheeldiff2-0.0.1.dist-info/RECORD�
+      cause: ZIP file uses conflicting compressed sizes (got 226, expected 296 from the central-directory record) for: cbwheeldiff2-0.0.1.dist-info/RECORD (387)
+    "
+    );
+}
+
+/// Reject a NUL in the central directory's Unicode Path even when the local filename is valid.
+#[test]
+fn reject_invalid_archive_member_names() {
+    let context = uv_test::test_context!("3.12");
+    let filename = "ok-1.0.0-py3-none-any.whl";
+    context
+        .python_command()
+        .arg("-c")
+        .arg(indoc! {r#"
+            import struct
+            import sys
+            import zipfile
+            import zlib
+
+            with zipfile.ZipFile(sys.argv[1]) as source, zipfile.ZipFile(sys.argv[2], "w") as wheel:
+                for entry in source.infolist():
+                    wheel.writestr(entry, source.read(entry))
+
+                # The local headers have been written. The central directory is written on close.
+                record = wheel.getinfo("ok-1.0.0.dist-info/RECORD")
+                name = record.filename.encode()
+                unicode_path = struct.pack("<BI", 1, zlib.crc32(name)) + name + b"\0"
+                record.extra = struct.pack("<HH", 0x7075, len(unicode_path)) + unicode_path
+        "#})
+        .arg(context.workspace_root.join("test/links").join(filename))
+        .arg(context.temp_dir.join(filename))
+        .assert()
+        .success();
+    let server = FindLinksServer::new(context.temp_dir.path());
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("--no-index")
+        .arg("--find-links")
+        .arg(server.url())
+        .arg("ok==1.0.0"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    error: Failed to download `ok==1.0.0`
+      cause: Failed to extract archive: ok-1.0.0-py3-none-any.whl
+      cause: Archive contains unacceptable filename: ok-1.0.0.dist-info/RECORD�
     "
     );
 }
 
 #[test]
 fn reject_invalid_streaming_zip() {
-    let context = uv_test::test_context!("3.12").with_exclude_newer("2025-07-10T00:00:00Z");
+    let context = uv_test::test_context!("3.12")
+        .with_exclude_newer("2025-07-10T00:00:00Z")
+        .with_filtered_http_retries();
 
     uv_snapshot!(context.filters(), context.pip_install()
         .arg("cbwheelstreamtest==0.0.1"), @"
-    exit_code: 1 (failure)
-    ----- stderr -----
-    Resolved 1 package in [TIME]
-    error: Failed to download `cbwheelstreamtest==0.0.1`
-      cause: Failed to extract archive: cbwheelstreamtest-0.0.1-py2.py3-none-any.whl
-      cause: ZIP file contains multiple entries with different contents for: cbwheelstreamtest/__init__.py
-    "
-    );
-
-    uv_snapshot!(context.filters(), context.pip_install()
-        .arg("cbwheelstreamtest==0.0.1")
-        .arg("--preview-features")
-        .arg("content-addressed-cache"), @"
     exit_code: 1 (failure)
     ----- stderr -----
     Resolved 1 package in [TIME]
@@ -15630,7 +18187,9 @@ fn reject_invalid_streaming_zip() {
 
 #[test]
 fn reject_invalid_double_zip() {
-    let context = uv_test::test_context!("3.12").with_exclude_newer("2025-07-10T00:00:00Z");
+    let context = uv_test::test_context!("3.12")
+        .with_exclude_newer("2025-07-10T00:00:00Z")
+        .with_filtered_http_retries();
 
     uv_snapshot!(context.filters(), context.pip_install()
         .arg("cbwheelziptest==0.0.2"), @"
@@ -15646,7 +18205,7 @@ fn reject_invalid_double_zip() {
 
 #[test]
 fn reject_invalid_central_directory_offset() {
-    let context = uv_test::test_context!("3.12");
+    let context = uv_test::test_context!("3.12").with_filtered_http_retries();
 
     uv_snapshot!(context.filters(), context.pip_install()
         .arg("attrs @ https://pub-c6f28d316acd406eae43501e51ad30fa.r2.dev/zip1/attrs-25.3.0-py3-none-any.whl"), @"
@@ -15663,7 +18222,7 @@ fn reject_invalid_central_directory_offset() {
 
 #[test]
 fn reject_invalid_crc32_mismatch() {
-    let context = uv_test::test_context!("3.12");
+    let context = uv_test::test_context!("3.12").with_filtered_http_retries();
 
     uv_snapshot!(context.filters(), context.pip_install()
         .arg("attrs @ https://pub-c6f28d316acd406eae43501e51ad30fa.r2.dev/zip2/attrs-25.3.0-py3-none-any.whl"), @"
@@ -15679,7 +18238,7 @@ fn reject_invalid_crc32_mismatch() {
 
 #[test]
 fn reject_invalid_crc32_non_data_descriptor() {
-    let context = uv_test::test_context!("3.12");
+    let context = uv_test::test_context!("3.12").with_filtered_http_retries();
 
     uv_snapshot!(context.filters(), context.pip_install()
         .arg("attrs @ https://pub-c6f28d316acd406eae43501e51ad30fa.r2.dev/zip3/attrs-25.3.0-py3-none-any.whl"), @"
@@ -15695,7 +18254,7 @@ fn reject_invalid_crc32_non_data_descriptor() {
 
 #[test]
 fn reject_invalid_duplicate_extra_field() {
-    let context = uv_test::test_context!("3.12");
+    let context = uv_test::test_context!("3.12").with_filtered_http_retries();
 
     uv_snapshot!(context.filters(), context.pip_install()
         .arg("attrs @ https://pub-c6f28d316acd406eae43501e51ad30fa.r2.dev/zip4/attrs-25.3.0-py3-none-any.whl"), @"
@@ -15710,7 +18269,7 @@ fn reject_invalid_duplicate_extra_field() {
 
 #[test]
 fn reject_invalid_short_usize() {
-    let context = uv_test::test_context!("3.12");
+    let context = uv_test::test_context!("3.12").with_filtered_http_retries();
 
     uv_snapshot!(context.filters(), context.pip_install()
         .arg("attrs @ https://pub-c6f28d316acd406eae43501e51ad30fa.r2.dev/zip5/attrs-25.3.0-py3-none-any.whl"), @"
@@ -15726,7 +18285,7 @@ fn reject_invalid_short_usize() {
 
 #[test]
 fn reject_invalid_chained_extra_field() {
-    let context = uv_test::test_context!("3.12");
+    let context = uv_test::test_context!("3.12").with_filtered_http_retries();
 
     uv_snapshot!(context.filters(), context.pip_install()
         .arg("attrs @ https://pub-c6f28d316acd406eae43501e51ad30fa.r2.dev/zip6/attrs-25.3.0-py3-none-any.whl"), @"
@@ -15741,7 +18300,7 @@ fn reject_invalid_chained_extra_field() {
 
 #[test]
 fn reject_invalid_short_usize_zip64() {
-    let context = uv_test::test_context!("3.12");
+    let context = uv_test::test_context!("3.12").with_filtered_http_retries();
 
     uv_snapshot!(context.filters(), context.pip_install()
         .arg("attrs @ https://pub-c6f28d316acd406eae43501e51ad30fa.r2.dev/zip7/attrs-25.3.0-py3-none-any.whl"), @"
@@ -15771,8 +18330,8 @@ fn already_installed_url_dependency_no_sources() -> Result<()> {
         dependencies = ["iniconfig"]
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
     "#})?;
     context
         .temp_dir
@@ -15794,8 +18353,8 @@ fn already_installed_url_dependency_no_sources() -> Result<()> {
         dependencies = ["foo"]
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
     "#})?;
     context
         .temp_dir
@@ -15927,7 +18486,6 @@ fn pip_install_build_dependencies_respect_locked_versions() -> Result<()> {
              Expected `a` version 0.1 but got 0.3.0
 
     hint: `child` was included because `parent` (v0.1.0) depends on `child`
-
     hint: Build failures usually indicate a problem with the package or the build environment
     ");
 
@@ -15987,7 +18545,6 @@ fn pip_install_build_dependencies_respect_locked_versions() -> Result<()> {
              Expected `a` version 0.2 but got 0.1.0
 
     hint: `child` was included because `parent` (v0.1.0) depends on `child`
-
     hint: Build failures usually indicate a problem with the package or the build environment
     ");
 
@@ -16069,8 +18626,8 @@ fn overlapping_packages_warning() -> Result<()> {
     Resolved 2 packages in [TIME]
     Prepared 2 packages in [TIME]
     warning: The file `built_by_uv/__init__.py` is provided by more than one package, which causes an install race condition and can result in a broken module. Packages containing the file:
-    * also-built-by-uv (also_built_by_uv-0.1.0-py3-none-any.whl)
-    * built-by-uv (built_by_uv-0.1.0-py3-none-any.whl)
+    - also-built-by-uv (also_built_by_uv-0.1.0-py3-none-any.whl)
+    - built-by-uv (built_by_uv-0.1.0-py3-none-any.whl)
     Installed 2 packages in [TIME]
      + also-built-by-uv==0.1.0 (from file://[TEMP_DIR]/also-built-by-uv)
      + built-by-uv==0.1.0 (from file://[WORKSPACE]/test/packages/built-by-uv)
@@ -16299,8 +18856,8 @@ fn overlapping_nested_files() -> Result<()> {
     Resolved 2 packages in [TIME]
     Prepared 2 packages in [TIME]
     warning: The file `gpu/accelerator/matrix/product.py` is provided by more than one package, which causes an install race condition and can result in a broken module. Packages containing the file:
-    * gpu-a (gpu_a-0.1.0-py3-none-any.whl)
-    * gpu-b (gpu_b-0.1.0-py3-none-any.whl)
+    - gpu-a (gpu_a-0.1.0-py3-none-any.whl)
+    - gpu-b (gpu_b-0.1.0-py3-none-any.whl)
     Installed 2 packages in [TIME]
      + gpu-a==0.1.0 (from file://[TEMP_DIR]/gpu-a)
      + gpu-b==0.1.0 (from file://[TEMP_DIR]/gpu-b)
@@ -16372,8 +18929,8 @@ fn overlapping_file_without_enclosing_directory() -> Result<()> {
     Resolved 2 packages in [TIME]
     Prepared 2 packages in [TIME]
     warning: The file `gpu.abi3.so` is provided by more than one package, which causes an install race condition and can result in a broken module. Packages containing the file:
-    * gpu-a (gpu_a-0.1.0-py3-none-any.whl)
-    * gpu-b (gpu_b-0.1.0-py3-none-any.whl)
+    - gpu-a (gpu_a-0.1.0-py3-none-any.whl)
+    - gpu-b (gpu_b-0.1.0-py3-none-any.whl)
     Installed 2 packages in [TIME]
      + gpu-a==0.1.0 (from file://[TEMP_DIR]/gpu-a)
      + gpu-b==0.1.0 (from file://[TEMP_DIR]/gpu-b)
@@ -16449,7 +19006,7 @@ fn switch_platform() {
     let context = uv_test::test_context!("3.12");
 
     uv_snapshot!(context.pip_install()
-        .arg("cffi")
+        .arg("cffi; platform_machine == 'AMD64'")
         .arg("--python-platform")
         .arg("windows"), @"
     exit_code: 0 (success)
@@ -16514,8 +19071,8 @@ fn pip_install_no_sources_editable_to_registry_switch() -> Result<()> {
         requires-python = ">=3.7"
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
         "#,
     )?;
 
@@ -16572,9 +19129,9 @@ fn install_with_system_interpreter() {
     exit_code: 2 (failure)
     ----- stderr -----
     Using Python 3.12.[LATEST] environment at: managed/cpython-3.12.[LATEST]-[PLATFORM]
-    error: The interpreter at managed/cpython-3.12.[LATEST]-[PLATFORM] is externally managed, and indicates the following:
+    error: The interpreter at `managed/cpython-3.12.[LATEST]-[PLATFORM]` is externally managed, and indicates the following:
 
-      This Python installation is managed by uv and should not be modified.
+             This Python installation is managed by uv and should not be modified.
 
     hint: Virtual environments were not considered due to the `--system` flag
     "
@@ -16594,7 +19151,9 @@ fn install_missing_python_no_target() {
         .arg("anyio"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: No virtual environment found for Python 3.12; run `uv venv` to create an environment, or pass `--system` to install into a non-virtual environment
+    error: No virtual environment found for Python 3.12
+
+    hint: Run `uv venv` to create an environment, or pass `--system` to install into a non-virtual environment
     "
     );
 }
@@ -16615,7 +19174,7 @@ fn install_missing_python_with_target() {
         .arg("--target").arg(target_dir.path()), @"
     exit_code: 0 (success)
     ----- stderr -----
-    Using CPython 3.14.[LATEST]
+    Using CPython 3.15.[LATEST]
     Resolved 3 packages in [TIME]
     Prepared 3 packages in [TIME]
     Installed 3 packages in [TIME]
@@ -16892,15 +19451,15 @@ fn install_editable_uv_build_data() -> Result<()> {
     ");
 
     assert_snapshot!(
-        fs::read_to_string(context.site_packages().join("project-data.txt"))?,
+        context.read(context.site_packages().join("project-data.txt")),
         @"project data"
     );
     assert_snapshot!(
-        fs::read_to_string(context.site_packages().join("project-platform-data.txt"))?,
+        context.read(context.site_packages().join("project-platform-data.txt")),
         @"project platform data"
     );
 
-    let project_script = fs::read_to_string(venv_bin_path(&context.venv).join("project-script"))?;
+    let project_script = context.read(venv_bin_path(&context.venv).join("project-script"));
     let normalized_project_script = if let Some(index) = project_script.find('\n') {
         format!("#![PYTHON]{}", &project_script[index..])
     } else {
@@ -16914,12 +19473,12 @@ fn install_editable_uv_build_data() -> Result<()> {
         "#
     );
 
-    let record = fs::read_to_string(
+    let record = context.read(
         context
             .site_packages()
             .join("project-0.1.0.dist-info")
             .join("RECORD"),
-    )?;
+    );
     assert!(record.lines().any(|line| line.contains("/project-script")));
     assert!(record.lines().any(|line| line.contains("/project.h")));
     assert!(
@@ -16977,7 +19536,7 @@ fn record_uses_forward_slashes() -> Result<()> {
         .join("project-0.1.0.dist-info")
         .join("RECORD");
 
-    let record = fs::read_to_string(&record_path)?;
+    let record = context.read(&record_path);
     let record_lines: Vec<_> = record
         .lines()
         .filter(|line| !line.trim().is_empty())
@@ -17196,7 +19755,7 @@ fn abi_compatibility_on_nondebug_python_with_debug_wheel() {
 
 #[test]
 fn fail_on_bz2_wheel() {
-    let context = uv_test::test_context!("3.14");
+    let context = uv_test::test_context!("3.14").with_filtered_http_retries();
     let vendor = FindLinksServer::vendor();
 
     uv_snapshot!(
@@ -17207,7 +19766,7 @@ fn fail_on_bz2_wheel() {
     exit_code: 1 (failure)
     ----- stderr -----
     error: Failed to download `futzed-bz2 @ http://[LOCALHOST]/futzed_bz2-0.1.0-py3-none-any.whl`
-      cause: Failed to read metadata: `http://[LOCALHOST]/futzed_bz2-0.1.0-py3-none-any.whl`
+      cause: Failed to read metadata: http://[LOCALHOST]/futzed_bz2-0.1.0-py3-none-any.whl
       cause: Archive contains a file with an unsupported compression method; files must be compressed with 'stored', 'DEFLATE', or 'zstd'
     "
     );
@@ -17215,7 +19774,7 @@ fn fail_on_bz2_wheel() {
 
 #[test]
 fn fail_on_lzma_wheel() {
-    let context = uv_test::test_context!("3.14");
+    let context = uv_test::test_context!("3.14").with_filtered_http_retries();
     let vendor = FindLinksServer::vendor();
 
     uv_snapshot!(
@@ -17226,7 +19785,7 @@ fn fail_on_lzma_wheel() {
     exit_code: 1 (failure)
     ----- stderr -----
     error: Failed to download `futzed-lzma @ http://[LOCALHOST]/futzed_lzma-0.1.0-py3-none-any.whl`
-      cause: Failed to read metadata: `http://[LOCALHOST]/futzed_lzma-0.1.0-py3-none-any.whl`
+      cause: Failed to read metadata: http://[LOCALHOST]/futzed_lzma-0.1.0-py3-none-any.whl
       cause: Archive contains a file with an unsupported compression method; files must be compressed with 'stored', 'DEFLATE', or 'zstd'
     "
     );
@@ -17249,9 +19808,9 @@ fn install_cross_device() -> anyhow::Result<()> {
     ----- stderr -----
     Resolved 1 package in [TIME]
     Prepared 1 package in [TIME]
-    warning: Failed to hardlink files; falling back to full copy. This may lead to degraded performance.
+    warning: Failed to hardlink files, falling back to a full copy. This may lead to degraded performance.
              If the cache and target directories are on different filesystems, hardlinking may not be supported.
-             If this is intentional, set `export UV_LINK_MODE=copy` or use `--link-mode=copy` to suppress this warning.
+      hint: If this is intentional, set `UV_LINK_MODE=copy` or use `--link-mode=copy` to suppress this warning
     Installed 1 package in [TIME]
      + iniconfig==2.0.0
     "
@@ -17386,8 +19945,7 @@ fn upgrade_group_not_supported() {
     ");
 }
 
-/// Check that the RECORD in a wheel with that doesn't match its contents gets fixed before
-/// installation.
+/// Check that a wheel's incorrect `RECORD` is repaired before installation.
 #[test]
 fn handle_record_mismatches() -> Result<()> {
     let context = uv_test::test_context!("3.12")
@@ -17409,7 +19967,7 @@ fn handle_record_mismatches() -> Result<()> {
 
     // Snapshot the current (correct) RECORD.
     let record = unpacked.join("foo-0.1.0.dist-info/RECORD");
-    let correct_record = fs_err::read_to_string(&record)?;
+    let correct_record = context.read(&record);
     let correct_record = apply_filters(correct_record, context.filters());
     assert_snapshot!(correct_record, @"
     foo/__init__.py,sha256=jv2QBpHSNajIRNeADSmtqOWL9QcdUddyMK277kbp06o,49
@@ -17447,8 +20005,11 @@ fn handle_record_mismatches() -> Result<()> {
             let entry = ZipEntryBuilder::new(name.into(), Compression::Stored);
             block_on(writer.write_entry_whole(entry, &[]))?;
         } else {
-            let entry = ZipEntryBuilder::new(name.into(), Compression::Stored);
-            block_on(writer.write_entry_whole(entry, &fs_err::read(path)?))?;
+            // Mark only the original RECORD executable so we can check that healing clears it.
+            let mode = if path == record { 0o755 } else { 0o644 };
+            let entry =
+                ZipEntryBuilder::new(name.into(), Compression::Stored).unix_permissions(mode);
+            block_on(writer.write_entry_whole(entry, &context.read_bytes(path)))?;
         }
     }
     fs_err::write(&repacked_wheel, block_on(writer.close())?)?;
@@ -17457,7 +20018,7 @@ fn handle_record_mismatches() -> Result<()> {
     let extracted = context.temp_dir.join("foo-extracted");
     let (hashed_files, unhealed_tree) =
         uv_extract::unzip_and_hash(File::open(&repacked_wheel)?, &extracted)?;
-    let unhealed_digest = DirectoryDigest::from(unhealed_tree.hash());
+    let unhealed_digest = ArchiveDigest::new(unhealed_tree.hash(), &hashed_files);
     assert!(
         validate_and_heal_record(
             &extracted,
@@ -17466,15 +20027,14 @@ fn handle_record_mismatches() -> Result<()> {
         )?
         .is_some()
     );
-    let healed_digest = DirectoryDigest::from(dirhash_path(&extracted)?);
+    // The replacement RECORD is a new file, leaving no executables in this wheel.
+    let healed_digest = ArchiveDigest::new(dirhash_path(&extracted)?, &[]);
     assert_ne!(unhealed_digest, healed_digest);
 
     uv_snapshot!(context.filters(), context.pip_install()
         .arg("--find-links")
         .arg(context.temp_dir.as_ref())
         .arg("--offline")
-        .arg("--preview-features")
-        .arg("content-addressed-cache")
         .args(["--link-mode", "hardlink"])
         .arg("foo"), @"
     exit_code: 0 (success)
@@ -17487,28 +20047,27 @@ fn handle_record_mismatches() -> Result<()> {
     );
 
     context
-        .cache_dir
-        .child("archive-v0")
+        .cache_bucket(CacheBucket::Archive)
         .child(unhealed_digest.as_str())
         .assert(predicate::path::missing());
     context
-        .cache_dir
-        .child("archive-v0")
+        .cache_bucket(CacheBucket::Archive)
         .child(healed_digest.as_str())
         .assert(predicate::path::exists());
 
     // Installation must not mutate the healed RECORD retained in the archive.
     let healed_record = extracted.join("foo-0.1.0.dist-info/RECORD");
     let cached_record = context
-        .cache_dir
-        .join("archive-v0")
+        .cache_bucket(CacheBucket::Archive)
         .join(healed_digest.as_str())
         .join("foo-0.1.0.dist-info/RECORD");
-    assert_eq!(fs_err::read(cached_record)?, fs_err::read(healed_record)?);
+    assert_eq!(
+        context.read_bytes(cached_record),
+        context.read_bytes(healed_record)
+    );
 
     // Read the healed RECORD.
-    let installed_record =
-        fs_err::read_to_string(context.site_packages().join("foo-0.1.0.dist-info/RECORD"))?;
+    let installed_record = context.read(context.site_packages().join("foo-0.1.0.dist-info/RECORD"));
     let snapshot = apply_filters(installed_record, context.filters());
 
     // Ensure that all expected files are present.

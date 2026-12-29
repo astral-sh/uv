@@ -1,15 +1,22 @@
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+use std::process::Stdio;
+use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use assert_cmd::prelude::*;
 use assert_fs::prelude::*;
 #[cfg(unix)]
 use fs_err::{metadata, set_permissions};
 use indoc::indoc;
-use uv_fs::copy_dir_all;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use tokio::time::timeout;
+use uv_cache::{Cache, CacheBucket, WheelCache};
+use uv_pep508::VerbatimUrl;
 use uv_static::EnvVars;
-use uv_test::{uv_snapshot, venv_bin_path};
+use uv_test::packse::PackseServer;
+use uv_test::{copy_dir_ignore, uv_snapshot, venv_bin_path};
 
 #[test]
 fn tool_run_args() {
@@ -298,7 +305,8 @@ fn tool_run_suggest_valid_commands() {
 
 #[test]
 fn tool_run_warn_executable_not_in_from() {
-    // FastAPI 0.111 is only available from this date onwards.
+    // FastAPI 0.111.1 relies on fastapi-cli for the executable. Starting in 0.112.0,
+    // FastAPI provides its own.
     let context = uv_test::test_context!("3.12")
         .with_exclude_newer("2024-05-04T00:00:00Z")
         .with_filtered_exe_suffix()
@@ -310,21 +318,23 @@ fn tool_run_warn_executable_not_in_from() {
         .with_filter(("(?s)fastapi` instead.*", "fastapi` instead."));
 
     uv_snapshot!(context.filters(), context.tool_run()
+        .arg("--exclude-newer-package")
+        .arg("fastapi=2024-07-16T00:00:00Z")
         .arg("--from")
         .arg("fastapi")
         .arg("fastapi"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    Resolved 35 packages in [TIME]
-    Prepared 35 packages in [TIME]
-    Installed 35 packages in [TIME]
+    Resolved 33 packages in [TIME]
+    Prepared 33 packages in [TIME]
+    Installed 33 packages in [TIME]
      + annotated-types==0.6.0
      + anyio==4.3.0
      + certifi==2024.2.2
      + click==8.1.7
      + dnspython==2.6.1
      + email-validator==2.1.1
-     + fastapi==0.111.0
+     + fastapi==0.111.1
      + fastapi-cli==0.0.2
      + h11==0.14.0
      + httpcore==1.0.5
@@ -335,7 +345,6 @@ fn tool_run_warn_executable_not_in_from() {
      + markdown-it-py==3.0.0
      + markupsafe==2.1.5
      + mdurl==0.1.2
-     + orjson==3.10.3
      + pydantic==2.7.1
      + pydantic-core==2.18.2
      + pygments==2.17.2
@@ -348,12 +357,55 @@ fn tool_run_warn_executable_not_in_from() {
      + starlette==0.37.2
      + typer==0.12.3
      + typing-extensions==4.11.0
-     + ujson==5.9.0
      + uvicorn==0.29.0
      + watchfiles==0.21.0
      + websockets==12.0
-    warning: An executable named `fastapi` is not provided by package `fastapi` but is available via the dependency `fastapi-cli`. Consider using `uv tool run --from fastapi-cli fastapi` instead.
+    warning: An executable named `fastapi` is not provided by package `fastapi` but is available via the dependency `fastapi-cli`.
+      hint: Consider using `uv tool run --from fastapi-cli fastapi` instead.
     ");
+}
+
+#[test]
+fn tool_run_warn_multiple_executable_providers() -> Result<()> {
+    let index = PackseServer::from_inline_toml(indoc! {r#"
+        [packages.demo.versions."1.0.0"]
+        requires = ["provider-a", "provider-b"]
+
+        [packages.provider-a.versions."1.0.0"]
+        entry_points = ["shared"]
+
+        [packages.provider-b.versions."1.0.0"]
+        entry_points = ["shared"]
+    "#})?;
+    let context = uv_test::test_context!("3.12")
+        .with_tool_dirs()
+        // Either provider can install its copy of the script last.
+        .with_filter((r"Hello from provider-[ab]!", "Hello from [PROVIDER]!"));
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .arg("--index-url")
+        .arg(index.index_url())
+        .arg("--from")
+        .arg("demo")
+        .arg("shared"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hello from [PROVIDER]!
+
+    ----- stderr -----
+    Resolved 3 packages in [TIME]
+    Prepared 3 packages in [TIME]
+    Installed 3 packages in [TIME]
+     + demo==1.0.0
+     + provider-a==1.0.0
+     + provider-b==1.0.0
+    warning: An executable named `shared` is not provided by package `demo` but is available via the following dependencies:
+             - provider-a
+             - provider-b
+      hint: Consider using `uv tool run --from PKG shared` instead.
+    ");
+
+    Ok(())
 }
 
 #[test]
@@ -629,6 +681,148 @@ fn tool_run_from_install_constraints() {
     ");
 }
 
+/// A migrated `index-url` must match the tool receipt even when the upstream has a name.
+#[test]
+fn tool_run_reuses_migrated_proxy_default() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_tool_dirs()
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .with_env(EnvVars::UV_DEFAULT_INDEX_IS_PROXY, "1")
+        .with_env(EnvVars::UV_CONFIG_FILE, "uv.toml");
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        index-url = "https://mirror.example.com/simple/"
+
+        [[index]]
+        name = "pypi"
+        url = "https://pypi.org/simple/"
+        default = true
+
+        [[proxy-index]]
+        url = "https://mirror.example.com/simple/"
+        proxy-for = "pypi"
+        artifact-base-url = "https://mirror.example.com/files/"
+    "#})?;
+
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .arg("--offline")
+        .arg(wheel)
+        .assert()
+        .success();
+
+    // With no cache or network, the command can only succeed by reusing the installed tool.
+    uv_snapshot!(context.filters(), context.tool_run()
+        .args(["--offline", "--no-cache", "simple_launcher"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hi from the simple launcher!
+    ");
+    Ok(())
+}
+
+/// A local date in a tool receipt must compare equal to the corresponding UTC cutoff.
+#[test]
+fn tool_run_reuses_local_date_receipt() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_tool_dirs()
+        .with_exclude_newer("2024-01-02T00:00:00Z");
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    context
+        .tool_install()
+        .arg("--offline")
+        .arg(wheel)
+        .assert()
+        .success();
+
+    // uv writes absolute timestamps, so supply the equivalent local date in the receipt.
+    let receipt_file = context
+        .temp_dir
+        .child("tools/simple-launcher/uv-receipt.toml");
+    let mut receipt: toml::Value = toml::from_str(&context.read(&receipt_file))?;
+    receipt["tool"]["options"]["exclude-newer"] = "2024-01-01".into();
+    receipt_file.write_str(&toml::to_string(&receipt)?)?;
+
+    uv_snapshot!(context.filters(), context.tool_run()
+        .env("TZ", "UTC")
+        .args(["--offline", "--no-cache", "simple_launcher"]), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    Hi from the simple launcher!
+    ");
+    Ok(())
+}
+
+/// Concurrent runs of the same tool should build and use a single cached environment.
+#[tokio::test]
+async fn tool_run_concurrent_cache_miss() -> Result<()> {
+    let context = uv_test::test_context_with_versions!(&["3.12"]).with_tool_dirs();
+    let wheel = context
+        .workspace_root
+        .join("test/links/simple_launcher-0.1.0-py3-none-any.whl");
+    // Hold the wheel lock so the first process cannot finish installing the environment.
+    let url = VerbatimUrl::from_normalized_path(&wheel)?.into_url();
+    let wheel_lock = Cache::from_path(context.cache_dir.path())
+        .entry(
+            CacheBucket::Wheels,
+            WheelCache::Url(&url).wheel_dir("simple-launcher"),
+            "0.1.0-py3-none-any.lock",
+        )
+        .lock()
+        .await?;
+
+    let mut command = Command::from(context.tool_run());
+    command
+        .args(["--verbose", "--no-index", "--from"])
+        .arg(wheel)
+        .args(["python", "-c", "import sys; print(sys.prefix)"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut start_waiter = async || -> Result<_> {
+        let mut child = command.spawn()?;
+        let mut stderr = BufReader::new(child.stderr.as_mut().expect("stderr is piped")).lines();
+        loop {
+            let line = timeout(Duration::from_secs(30), stderr.next_line())
+                .await??
+                .context("uv exited before waiting for a lock")?;
+            if line.contains("Waiting to acquire exclusive lock")
+                && (line.contains(&CacheBucket::Wheels.to_string())
+                    || line.contains(&CacheBucket::Environments.to_string()))
+            {
+                return Ok(child);
+            }
+        }
+    };
+
+    // The first process waits for the wheel. The second has also missed the environment
+    // cache when it waits for the first process (or for the wheel, if both start installing).
+    let first = start_waiter().await?;
+    let second = start_waiter().await?;
+    drop(wheel_lock);
+    let first = first.wait_with_output().await?.assert().success();
+    let second = second.wait_with_output().await?.assert().success();
+    assert_eq!(
+        str::from_utf8(&first.get_output().stdout)?,
+        str::from_utf8(&second.get_output().stdout)?,
+    );
+
+    let archives = context.cache_files(CacheBucket::Archive)?;
+    assert_eq!(
+        archives
+            .iter()
+            .filter(|path| path.ends_with("pyvenv.cfg"))
+            .count(),
+        1
+    );
+    Ok(())
+}
+
 #[test]
 fn tool_run_cache() {
     let context = uv_test::test_context_with_versions!(&["3.11", "3.12"])
@@ -847,40 +1041,29 @@ fn tool_run_url() {
 #[test]
 #[cfg(feature = "test-git")]
 fn tool_run_git() {
-    let context = uv_test::test_context!("3.12")
-        .with_filtered_counts()
-        .with_tool_dirs();
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
 
     uv_snapshot!(context.filters(), context.tool_run()
-        .arg("git+https://github.com/psf/black@24.2.0")
-        .arg("--version"), @"
+        .arg("git+https://github.com/astral-sh/uv-dynamic-requires-python-test@75a612dc87fc215e999a25a0efc376cbf9831afa#subdirectory=static"), @"
     exit_code: 0 (success)
     ----- stdout -----
-    black, 24.2.0 (compiled: no)
-    Python (CPython) 3.12.[X]
+    3.12
 
     ----- stderr -----
-    Resolved [N] packages in [TIME]
-    Prepared [N] packages in [TIME]
-    Installed [N] packages in [TIME]
-     + black==24.2.0 (from git+https://github.com/psf/black@6fdf8a4af28071ed1d079c01122b34c5d587207a)
-     + click==8.1.7
-     + mypy-extensions==1.0.0
-     + packaging==24.0
-     + pathspec==0.12.1
-     + platformdirs==4.2.0
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + static-requires-python-tool==0.1.0 (from git+https://github.com/astral-sh/uv-dynamic-requires-python-test@75a612dc87fc215e999a25a0efc376cbf9831afa#subdirectory=static)
     ");
 
     uv_snapshot!(context.filters(), context.tool_run()
-        .arg("black @ git+https://github.com/psf/black@24.2.0")
-        .arg("--version"), @"
+        .arg("static-requires-python-tool @ git+https://github.com/astral-sh/uv-dynamic-requires-python-test@75a612dc87fc215e999a25a0efc376cbf9831afa#subdirectory=static"), @"
     exit_code: 0 (success)
     ----- stdout -----
-    black, 24.2.0 (compiled: no)
-    Python (CPython) 3.12.[X]
+    3.12
 
     ----- stderr -----
-    Resolved [N] packages in [TIME]
+    Resolved 1 package in [TIME]
     ");
 
     // Clear the cache.
@@ -888,38 +1071,29 @@ fn tool_run_git() {
 
     uv_snapshot!(context.filters(), context.tool_run()
         .arg("--from")
-        .arg("git+https://github.com/psf/black@24.2.0")
-        .arg("black")
-        .arg("--version"), @"
+        .arg("git+https://github.com/astral-sh/uv-dynamic-requires-python-test@75a612dc87fc215e999a25a0efc376cbf9831afa#subdirectory=static")
+        .arg("static-requires-python-tool"), @"
     exit_code: 0 (success)
     ----- stdout -----
-    black, 24.2.0 (compiled: no)
-    Python (CPython) 3.12.[X]
+    3.12
 
     ----- stderr -----
-    Resolved [N] packages in [TIME]
-    Prepared [N] packages in [TIME]
-    Installed [N] packages in [TIME]
-     + black==24.2.0 (from git+https://github.com/psf/black@6fdf8a4af28071ed1d079c01122b34c5d587207a)
-     + click==8.1.7
-     + mypy-extensions==1.0.0
-     + packaging==24.0
-     + pathspec==0.12.1
-     + platformdirs==4.2.0
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + static-requires-python-tool==0.1.0 (from git+https://github.com/astral-sh/uv-dynamic-requires-python-test@75a612dc87fc215e999a25a0efc376cbf9831afa#subdirectory=static)
     ");
 
     uv_snapshot!(context.filters(), context.tool_run()
         .arg("--from")
-        .arg("black @ git+https://github.com/psf/black@24.2.0")
-        .arg("black")
-        .arg("--version"), @"
+        .arg("static-requires-python-tool @ git+https://github.com/astral-sh/uv-dynamic-requires-python-test@75a612dc87fc215e999a25a0efc376cbf9831afa#subdirectory=static")
+        .arg("static-requires-python-tool"), @"
     exit_code: 0 (success)
     ----- stdout -----
-    black, 24.2.0 (compiled: no)
-    Python (CPython) 3.12.[X]
+    3.12
 
     ----- stderr -----
-    Resolved [N] packages in [TIME]
+    Resolved 1 package in [TIME]
     ");
 }
 
@@ -1063,7 +1237,10 @@ fn tool_run_git_lfs() {
         .with_filter((r"exit_code: -?[1-9]\d*", "exit_code: [ERROR_CODE]"))
         .with_filter((
             "(?s)(----- stderr -----).*?The source distribution `[^`]+` is missing Git LFS artifacts.*",
-            "$1\n[PREFIX]The source distribution `[DISTRIBUTION]` is missing Git LFS artifacts",
+            indoc! {"
+                $1
+                [PREFIX]The source distribution `[DISTRIBUTION]` is missing Git LFS artifacts"
+            },
         ));
 
     uv_snapshot!(context.filters(), context.tool_run()
@@ -1088,12 +1265,12 @@ fn tool_run_git_lfs() {
     Installed [N] packages in [TIME]
      + test-lfs-repo==0.1.0 (from git+https://github.com/astral-sh/test-lfs-repo@e282f5be233e3f1d44934164895a043fc534b8aa)
     Traceback (most recent call last):
-      File "[CACHE_DIR]/archive-v0/[HASH]/bin/test-lfs-repo-assets", line 12, in <module>
+      File "[CACHE_DIR]/archive-[VERSION]/[HASH]/bin/test-lfs-repo-assets", line 12, in <module>
         sys.exit(main_lfs())
                  ~~~~~~~~^^
-      File "[CACHE_DIR]/archive-v0/[HASH]/[PYTHON-LIB]/site-packages/test_lfs_repo/__init__.py", line 5, in main_lfs
+      File "[CACHE_DIR]/archive-[VERSION]/[HASH]/[PYTHON-LIB]/site-packages/test_lfs_repo/__init__.py", line 5, in main_lfs
         from .lfs_module import LFS_TEST
-      File "[CACHE_DIR]/archive-v0/[HASH]/[PYTHON-LIB]/site-packages/test_lfs_repo/lfs_module.py", line 1
+      File "[CACHE_DIR]/archive-[VERSION]/[HASH]/[PYTHON-LIB]/site-packages/test_lfs_repo/lfs_module.py", line 1
         version https://git-lfs.github.com/spec/v1
                 ^^^^^
     SyntaxError: invalid syntax
@@ -1113,12 +1290,12 @@ fn tool_run_git_lfs() {
     Traceback (most recent call last):
       File "<frozen runpy>", line 198, in _run_module_as_main
       File "<frozen runpy>", line 88, in _run_code
-      File "[CACHE_DIR]/archive-v0/[HASH]/Scripts/test-lfs-repo-assets/__main__.py", line 10, in <module>
+      File "[CACHE_DIR]/archive-[VERSION]/[HASH]/Scripts/test-lfs-repo-assets/__main__.py", line 10, in <module>
         sys.exit(main_lfs())
                  ~~~~~~~~^^
-      File "[CACHE_DIR]/archive-v0/[HASH]/[PYTHON-LIB]/site-packages/test_lfs_repo/__init__.py", line 5, in main_lfs
+      File "[CACHE_DIR]/archive-[VERSION]/[HASH]/[PYTHON-LIB]/site-packages/test_lfs_repo/__init__.py", line 5, in main_lfs
         from .lfs_module import LFS_TEST
-      File "[CACHE_DIR]/archive-v0/[HASH]/[PYTHON-LIB]/site-packages/test_lfs_repo/lfs_module.py", line 1
+      File "[CACHE_DIR]/archive-[VERSION]/[HASH]/[PYTHON-LIB]/site-packages/test_lfs_repo/lfs_module.py", line 1
         version https://git-lfs.github.com/spec/v1
                 ^^^^^
     SyntaxError: invalid syntax
@@ -1192,7 +1369,8 @@ fn tool_run_requirements_txt_arguments() {
     Werkzeug 3.0.1
 
     ----- stderr -----
-    warning: Ignoring `--index-url` from requirements file: `https://test.pypi.org/simple`. Instead, use the `--index-url` command-line argument, or set `index-url` in a `uv.toml` or `pyproject.toml` file.
+    warning: Ignoring `--index-url` value `https://test.pypi.org/simple` from requirements file
+      hint: Pass `--index-url` on the command line or set `index-url` in `uv.toml` or `pyproject.toml`
     Resolved [N] packages in [TIME]
     Prepared [N] packages in [TIME]
     Installed [N] packages in [TIME]
@@ -1285,13 +1463,13 @@ fn tool_run_csv_with_shorthand() -> anyhow::Result<()> {
         .with_tool_dirs();
 
     let anyio_local = context.temp_dir.child("src").child("anyio_local");
-    copy_dir_all(
+    copy_dir_ignore(
         context.workspace_root.join("test/packages/anyio_local"),
         &anyio_local,
     )?;
 
     let black_editable = context.temp_dir.child("src").child("black_editable");
-    copy_dir_all(
+    copy_dir_ignore(
         context.workspace_root.join("test/packages/black_editable"),
         &black_editable,
     )?;
@@ -1344,13 +1522,13 @@ fn tool_run_csv_with() -> anyhow::Result<()> {
         .with_tool_dirs();
 
     let anyio_local = context.temp_dir.child("src").child("anyio_local");
-    copy_dir_all(
+    copy_dir_ignore(
         context.workspace_root.join("test/packages/anyio_local"),
         &anyio_local,
     )?;
 
     let black_editable = context.temp_dir.child("src").child("black_editable");
-    copy_dir_all(
+    copy_dir_ignore(
         context.workspace_root.join("test/packages/black_editable"),
         &black_editable,
     )?;
@@ -1403,13 +1581,13 @@ fn tool_run_csv_with() -> anyhow::Result<()> {
         .with_tool_dirs();
 
     let anyio_local = context.temp_dir.child("src").child("anyio_local");
-    copy_dir_all(
+    copy_dir_ignore(
         context.workspace_root.join("test/packages/anyio_local"),
         &anyio_local,
     )?;
 
     let black_editable = context.temp_dir.child("src").child("black_editable");
-    copy_dir_all(
+    copy_dir_ignore(
         context.workspace_root.join("test/packages/black_editable"),
         &black_editable,
     )?;
@@ -1462,13 +1640,13 @@ fn tool_run_repeated_with() -> anyhow::Result<()> {
         .with_tool_dirs();
 
     let anyio_local = context.temp_dir.child("src").child("anyio_local");
-    copy_dir_all(
+    copy_dir_ignore(
         context.workspace_root.join("test/packages/anyio_local"),
         &anyio_local,
     )?;
 
     let black_editable = context.temp_dir.child("src").child("black_editable");
-    copy_dir_all(
+    copy_dir_ignore(
         context.workspace_root.join("test/packages/black_editable"),
         &black_editable,
     )?;
@@ -1523,13 +1701,13 @@ fn tool_run_repeated_with() -> anyhow::Result<()> {
         .with_tool_dirs();
 
     let anyio_local = context.temp_dir.child("src").child("anyio_local");
-    copy_dir_all(
+    copy_dir_ignore(
         context.workspace_root.join("test/packages/anyio_local"),
         &anyio_local,
     )?;
 
     let black_editable = context.temp_dir.child("src").child("black_editable");
-    copy_dir_all(
+    copy_dir_ignore(
         context.workspace_root.join("test/packages/black_editable"),
         &black_editable,
     )?;
@@ -1583,13 +1761,13 @@ fn tool_run_with_editable() -> anyhow::Result<()> {
         .with_tool_dirs();
 
     let anyio_local = context.temp_dir.child("src").child("anyio_local");
-    copy_dir_all(
+    copy_dir_ignore(
         context.workspace_root.join("test/packages/anyio_local"),
         &anyio_local,
     )?;
 
     let black_editable = context.temp_dir.child("src").child("black_editable");
-    copy_dir_all(
+    copy_dir_ignore(
         context.workspace_root.join("test/packages/black_editable"),
         &black_editable,
     )?;
@@ -2881,7 +3059,7 @@ fn tool_run_with_url_ending_in_py() {
     ----- stderr -----
     error: Failed to resolve `--with` requirement
       cause: Git operation failed
-      cause: failed to fetch into: [CACHE_DIR]/git-v1/db/efbd3507bcbea33c
+      cause: failed to fetch into: [CACHE_DIR]/git-[VERSION]/db/efbd3507bcbea33c
       cause: Remote Git fetches are not allowed because network connectivity is disabled (i.e., with `--offline`)
     ");
 
@@ -2893,7 +3071,7 @@ fn tool_run_with_url_ending_in_py() {
     error: Failed to resolve tool requirement
       cause: Failed to download and build `easyeda2kicad @ git+https://github.com/uPesy/easyeda2kicad.py`
       cause: Git operation failed
-      cause: failed to fetch into: [CACHE_DIR]/git-v1/db/efbd3507bcbea33c
+      cause: failed to fetch into: [CACHE_DIR]/git-[VERSION]/db/efbd3507bcbea33c
       cause: Remote Git fetches are not allowed because network connectivity is disabled (i.e., with `--offline`)
     ");
 }
@@ -2913,7 +3091,7 @@ fn tool_run_with_from_url_ending_in_py() {
     ----- stderr -----
     error: Failed to resolve `--with` requirement
       cause: Git operation failed
-      cause: failed to fetch into: [CACHE_DIR]/git-v1/db/efbd3507bcbea33c
+      cause: failed to fetch into: [CACHE_DIR]/git-[VERSION]/db/efbd3507bcbea33c
       cause: Remote Git fetches are not allowed because network connectivity is disabled (i.e., with `--offline`)
     ");
 
@@ -2927,7 +3105,7 @@ fn tool_run_with_from_url_ending_in_py() {
     error: Failed to resolve tool requirement
       cause: Failed to download and build `easyeda2kicad @ git+https://github.com/uPesy/easyeda2kicad.py`
       cause: Git operation failed
-      cause: failed to fetch into: [CACHE_DIR]/git-v1/db/efbd3507bcbea33c
+      cause: failed to fetch into: [CACHE_DIR]/git-[VERSION]/db/efbd3507bcbea33c
       cause: Remote Git fetches are not allowed because network connectivity is disabled (i.e., with `--offline`)
     ");
 }
@@ -2936,7 +3114,9 @@ fn tool_run_with_from_url_ending_in_py() {
 /// we show a helpful hint.
 #[test]
 fn tool_run_verbose_hint() {
+    let index = PackseServer::empty();
     let context = uv_test::test_context!("3.12")
+        .with_env(EnvVars::UV_DEFAULT_INDEX, index.index_url())
         .with_filtered_counts()
         .with_tool_dirs();
 
@@ -2988,6 +3168,53 @@ fn tool_run_verbose_hint() {
     error: No solution found when resolving tool dependencies
       cause: Because nonexistent-package-quux was not found in the package registry and you require nonexistent-package-quux, we can conclude that your requirements are unsatisfiable.
     ");
+}
+
+/// Include the invocation hint when resolution succeeds but building the tool fails.
+#[test]
+fn tool_run_verbose_hint_install_failure() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+
+    // Create a tool whose metadata can be resolved without running the build backend.
+    let project = context.temp_dir.child("broken-tool");
+    project.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "broken-tool"
+        version = "1.0.0"
+        requires-python = ">=3.12"
+
+        [build-system]
+        requires = []
+        build-backend = "backend"
+        backend-path = ["."]
+    "#})?;
+
+    // Fail when installation tries to build the tool's wheel.
+    project.child("backend.py").write_str(indoc! {r"
+        def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+            raise SystemExit(1)
+    "})?;
+
+    // Include the invocation hint even though the failure occurs after resolution.
+    uv_snapshot!(context.filters(), context.tool_run()
+        .arg("--offline")
+        .arg("--from")
+        .arg("./broken-tool")
+        .arg("broken-tool")
+        .arg("--verbose"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    error: Failed to run tool
+      cause: Failed to build `broken-tool @ file://[TEMP_DIR]/broken-tool`
+      cause: The build backend returned an error
+      cause: Call to `backend.build_wheel` failed (exit status: 1)
+
+    hint: Build failures usually indicate a problem with the package or the build environment
+    hint: You provided `--verbose` to `broken-tool`. Did you mean to provide it to `uv tool run`? e.g., `uv tool run --verbose broken-tool`
+    ");
+
+    Ok(())
 }
 
 #[test]
@@ -3521,7 +3748,7 @@ fn tool_run_windows_dotted_package_name() -> anyhow::Result<()> {
     let test_package_source = workspace_packages.join("package.name.with.dots");
     let test_package_dest = context.temp_dir.child("package.name.with.dots");
 
-    copy_dir_all(&test_package_source, &test_package_dest)?;
+    copy_dir_ignore(&test_package_source, &test_package_dest)?;
 
     // Test that uv tool run can find and execute the dotted package name
     uv_snapshot!(context.filters(), context.tool_run()

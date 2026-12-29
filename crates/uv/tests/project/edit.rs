@@ -2,6 +2,7 @@
 
 #[cfg(feature = "test-git")]
 mod conditional_imports {
+    pub(crate) use anyhow::anyhow;
     pub(crate) use uv_test::{READ_ONLY_GITHUB_TOKEN, decode_token};
 }
 
@@ -13,21 +14,26 @@ use assert_cmd::assert::OutputAssertExt;
 use assert_fs::prelude::*;
 use indoc::{formatdoc, indoc};
 use insta::assert_snapshot;
+use predicates::prelude::predicate;
 use serde_json::json;
 use std::path::Path;
 #[cfg(unix)]
 use std::{fs::Permissions, os::unix::fs::PermissionsExt};
-use url::Url;
+use test_case::test_case;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{method, path},
 };
 
-#[cfg(feature = "test-git-lfs")]
-use uv_cache_key::{RepositoryUrl, cache_digest};
+#[cfg(feature = "test-git")]
+use uv_cache::CacheBucket;
+#[cfg(feature = "test-git")]
+use uv_cache_key::{GitUpstreamUrl, cache_digest};
 use uv_fs::Simplified;
+use uv_redacted::SafeUrl;
 use uv_static::EnvVars;
 
+use uv_test::package_server::PackageServer;
 use uv_test::{uv_snapshot, venv_bin_path};
 
 /// Add a PyPI requirement.
@@ -81,7 +87,7 @@ fn add_registry() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -139,6 +145,84 @@ fn add_registry() -> Result<()> {
     Checked 3 packages in [TIME]
     ");
 
+    Ok(())
+}
+
+/// An interrupted initialization can leave an empty database directory inside the project's repository.
+#[test]
+#[cfg(feature = "test-git")]
+fn git_cache_recovers_empty_database_in_project_repository() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_cache_dir(".uv-cache");
+    context
+        .external_command("git")
+        .args(["init", "--template="])
+        .assert()
+        .success();
+
+    let repository = context.temp_dir.child("dependency");
+    repository.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "dependency"
+        version = "0.1.0"
+    "#})?;
+    context
+        .external_command("git")
+        .args(["init", "--template=", "dependency"])
+        .assert()
+        .success();
+    context
+        .external_command("git")
+        .args(["-C", "dependency", "add", "pyproject.toml"])
+        .assert()
+        .success();
+    context
+        .external_command("git")
+        .args([
+            "-C",
+            "dependency",
+            "-c",
+            "user.name=Alice",
+            "-c",
+            "user.email=alice@example.com",
+            "commit",
+            "--no-gpg-sign",
+            "-m",
+            "Add dependency",
+        ])
+        .assert()
+        .success();
+    let url = SafeUrl::from_directory_path(repository.path())
+        .map_err(|()| anyhow!("invalid repository path"))?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["dependency @ git+{url}"]
+    "#})?;
+
+    let database = context
+        .cache_bucket(CacheBucket::Git)
+        .child("db")
+        .child(cache_digest(&GitUpstreamUrl::new(url)));
+    database.create_dir_all()?;
+
+    uv_snapshot!(context.filters(), context.lock().arg("--offline"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    assert!(database.child(".git").is_dir());
+    context
+        .external_command("git")
+        .arg("for-each-ref")
+        .assert()
+        .success()
+        .stdout("");
     Ok(())
 }
 
@@ -220,7 +304,7 @@ fn add_git() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -345,7 +429,7 @@ fn add_git_private_source() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -433,7 +517,7 @@ fn add_git_private_raw() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -659,16 +743,17 @@ fn add_git_lfs() -> Result<()> {
     "#})?;
 
     // Gather cache locations
-    let git_cache = context.cache_dir.child("git-v1");
+    let git_cache = context.cache_bucket(CacheBucket::Git);
     let git_checkouts = git_cache.child("checkouts");
     let git_db = git_cache.child("db");
-    let repo_url = RepositoryUrl::parse("https://github.com/astral-sh/test-lfs-repo")?;
+    let repo_url = GitUpstreamUrl::parse("https://github.com/astral-sh/test-lfs-repo")?;
     let lfs_db_bucket_objects = git_db
         .child(cache_digest(&repo_url))
         .child(".git")
         .child("lfs");
+    let lfs_enabled = true;
     let ok_checkout_file = git_checkouts
-        .child(cache_digest(&repo_url.with_lfs(Some(true))))
+        .child(repo_url.checkout_digest(lfs_enabled))
         .child("261c828.ok");
 
     uv_snapshot!(context.filters(), context.add()
@@ -713,7 +798,7 @@ fn add_git_lfs() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.13"
 
         [options]
@@ -915,7 +1000,7 @@ fn add_git_raw() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -1182,7 +1267,7 @@ fn add_unnamed() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -1272,7 +1357,7 @@ fn add_remove_dev() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -1381,7 +1466,7 @@ fn add_remove_dev() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -1465,7 +1550,7 @@ fn add_remove_optional() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -1574,7 +1659,7 @@ fn add_remove_optional() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -1698,8 +1783,8 @@ fn add_remove_workspace() -> Result<()> {
         dependencies = []
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
     "#})?;
     context
         .temp_dir
@@ -1718,8 +1803,8 @@ fn add_remove_workspace() -> Result<()> {
         dependencies = []
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
     "#})?;
     context
         .temp_dir
@@ -1757,7 +1842,7 @@ fn add_remove_workspace() -> Result<()> {
      + child2==0.1.0 (from file://[TEMP_DIR]/child2)
     ");
 
-    let pyproject_toml = fs_err::read_to_string(child1.join("pyproject.toml"))?;
+    let pyproject_toml = context.read("child1/pyproject.toml");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -1773,8 +1858,8 @@ fn add_remove_workspace() -> Result<()> {
         ]
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
 
         [tool.uv.sources]
         child2 = { workspace = true }
@@ -1791,7 +1876,7 @@ fn add_remove_workspace() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -1841,7 +1926,7 @@ fn add_remove_workspace() -> Result<()> {
      - child2==0.1.0 (from file://[TEMP_DIR]/child2)
     ");
 
-    let pyproject_toml = fs_err::read_to_string(child1.join("pyproject.toml"))?;
+    let pyproject_toml = context.read("child1/pyproject.toml");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -1855,8 +1940,8 @@ fn add_remove_workspace() -> Result<()> {
         dependencies = []
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
         "#
         );
     });
@@ -1869,7 +1954,7 @@ fn add_remove_workspace() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -2293,8 +2378,8 @@ fn add_workspace_editable() -> Result<()> {
         dependencies = []
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
     "#})?;
     context
         .temp_dir
@@ -2313,8 +2398,8 @@ fn add_workspace_editable() -> Result<()> {
         dependencies = []
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
     "#})?;
     context
         .temp_dir
@@ -2343,7 +2428,7 @@ fn add_workspace_editable() -> Result<()> {
      + child2==0.1.0 (from file://[TEMP_DIR]/child2)
     ");
 
-    let pyproject_toml = fs_err::read_to_string(child1.join("pyproject.toml"))?;
+    let pyproject_toml = context.read("child1/pyproject.toml");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -2359,8 +2444,8 @@ fn add_workspace_editable() -> Result<()> {
         ]
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
 
         [tool.uv.sources]
         child2 = { workspace = true, editable = false }
@@ -2383,7 +2468,7 @@ fn add_workspace_editable() -> Result<()> {
      ~ child2==0.1.0 (from file://[TEMP_DIR]/child2)
     ");
 
-    let pyproject_toml = fs_err::read_to_string(child1.join("pyproject.toml"))?;
+    let pyproject_toml = context.read("child1/pyproject.toml");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -2399,8 +2484,8 @@ fn add_workspace_editable() -> Result<()> {
         ]
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
 
         [tool.uv.sources]
         child2 = { workspace = true, editable = true }
@@ -2417,7 +2502,7 @@ fn add_workspace_editable() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -2490,8 +2575,8 @@ fn add_workspace_path() -> Result<()> {
         dependencies = []
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
     "#})?;
     context
         .temp_dir
@@ -2543,7 +2628,7 @@ fn add_workspace_path() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -2607,8 +2692,8 @@ fn add_path_implicit_workspace() -> Result<()> {
         dependencies = []
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
     "#})?;
     workspace
         .child("packages")
@@ -2630,7 +2715,7 @@ fn add_path_implicit_workspace() -> Result<()> {
      + child==0.1.0 (from file://[TEMP_DIR]/workspace/packages/child)
     ");
 
-    let pyproject_toml = fs_err::read_to_string(workspace.join("pyproject.toml"))?;
+    let pyproject_toml = context.read("workspace/pyproject.toml");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -2657,7 +2742,7 @@ fn add_path_implicit_workspace() -> Result<()> {
     });
 
     // `uv add` implies a full lock and sync, including development dependencies.
-    let lock = fs_err::read_to_string(workspace.join("uv.lock"))?;
+    let lock = context.read("workspace/uv.lock");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -2665,7 +2750,7 @@ fn add_path_implicit_workspace() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -2706,6 +2791,20 @@ fn add_path_implicit_workspace() -> Result<()> {
     Ok(())
 }
 
+/// `uv add` points users at `uv init` when there is no `pyproject.toml` in the directory tree.
+#[test]
+fn add_missing_pyproject_toml() {
+    let context = uv_test::test_context!("3.12");
+
+    uv_snapshot!(context.filters(), context.add().arg("anyio"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: No `pyproject.toml` found in current directory or any parent directory
+
+    hint: To create a project, run `uv init`.
+    ");
+}
+
 /// Add a path dependency with `--no-workspace`, which should not be added to the workspace.
 #[test]
 fn add_path_no_workspace() -> Result<()> {
@@ -2729,8 +2828,8 @@ fn add_path_no_workspace() -> Result<()> {
         dependencies = []
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
     "#})?;
     workspace
         .child("packages")
@@ -2751,7 +2850,7 @@ fn add_path_no_workspace() -> Result<()> {
      + child==0.1.0 (from file://[TEMP_DIR]/workspace/packages/child)
     ");
 
-    let pyproject_toml = fs_err::read_to_string(workspace.join("pyproject.toml"))?;
+    let pyproject_toml = context.read("workspace/pyproject.toml");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -2773,7 +2872,7 @@ fn add_path_no_workspace() -> Result<()> {
     });
 
     // `uv add` implies a full lock and sync, including development dependencies.
-    let lock = fs_err::read_to_string(workspace.join("uv.lock"))?;
+    let lock = context.read("workspace/uv.lock");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -2781,7 +2880,7 @@ fn add_path_no_workspace() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -2839,8 +2938,8 @@ fn add_path_adjacent_directory() -> Result<()> {
         dependencies = []
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
     "#})?;
     dependency
         .child("src")
@@ -2859,7 +2958,7 @@ fn add_path_adjacent_directory() -> Result<()> {
      + dependency==0.1.0 (from file://[TEMP_DIR]/dependency)
     ");
 
-    let pyproject_toml = fs_err::read_to_string(project.join("pyproject.toml"))?;
+    let pyproject_toml = context.read("project/pyproject.toml");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -2881,7 +2980,7 @@ fn add_path_adjacent_directory() -> Result<()> {
     });
 
     // `uv add` implies a full lock and sync, including development dependencies.
-    let lock = fs_err::read_to_string(project.join("uv.lock"))?;
+    let lock = context.read("project/uv.lock");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -2889,7 +2988,7 @@ fn add_path_adjacent_directory() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -3035,7 +3134,7 @@ fn add_relative_and_absolute_paths() -> Result<()> {
     ");
 
     // Add a dependency using a file:// URL (also absolute).
-    let file_url = Url::from_file_path(file_url_dep.path()).unwrap();
+    let file_url = SafeUrl::from_file_path(file_url_dep.path()).unwrap();
     uv_snapshot!(context.filters(), context.add().arg(file_url.as_str()).current_dir(project.path()), @"
     exit_code: 0 (success)
     ----- stderr -----
@@ -3057,7 +3156,7 @@ fn add_relative_and_absolute_paths() -> Result<()> {
 
     // Check pyproject.toml - relative paths stay relative, absolute paths and file:// URLs
     // stay absolute.
-    let pyproject_toml = fs_err::read_to_string(project.join("pyproject.toml"))?;
+    let pyproject_toml = context.read("project/pyproject.toml");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -3085,7 +3184,7 @@ fn add_relative_and_absolute_paths() -> Result<()> {
     });
 
     // Check uv.lock - relative paths stay relative, absolute paths stay absolute.
-    let lock = fs_err::read_to_string(project.join("uv.lock"))?;
+    let lock = context.read("project/uv.lock");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -3093,7 +3192,7 @@ fn add_relative_and_absolute_paths() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -3192,7 +3291,7 @@ fn add_relative_and_absolute_archives() -> Result<()> {
     Resolved 3 packages in [TIME]
     ");
 
-    let pyproject_toml = fs_err::read_to_string(project.join("pyproject.toml"))?;
+    let pyproject_toml = context.read("project/pyproject.toml");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -3350,7 +3449,7 @@ fn update() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -3981,6 +4080,43 @@ fn remove_non_normalized_source() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn remove_with_empty_inline_sources() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["anyio"]
+
+        [tool.uv]
+        sources = {}
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.remove().arg("anyio"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Checked in [TIME]
+    ");
+
+    assert_snapshot!(context.read("pyproject.toml"), @r#"
+    [project]
+    name = "project"
+    version = "0.1.0"
+    requires-python = ">=3.12"
+    dependencies = []
+
+    [tool.uv]
+    sources = {}
+    "#);
+
+    Ok(())
+}
+
 /// Adding a dependency does not remove untracked dependencies from the environment.
 #[test]
 fn add_inexact() -> Result<()> {
@@ -4055,7 +4191,7 @@ fn add_inexact() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -4168,7 +4304,7 @@ fn remove_registry() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -4468,7 +4604,8 @@ fn edit_no_sync_active_environment_mismatch() -> Result<()> {
         .env(EnvVars::VIRTUAL_ENV, "active"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    warning: `VIRTUAL_ENV=active` does not match the project environment path `.venv` and will be ignored; use `--active` to target the active environment instead
+    warning: `VIRTUAL_ENV=active` does not match the project environment path `.venv` and will be ignored
+      hint: Use `--active` to target the active environment instead
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     Creating virtual environment at: .venv
     Resolved 1 package in [TIME]
@@ -4595,7 +4732,6 @@ fn add_standard_library_error() -> Result<()> {
       cause: Because pickle was not found in the package registry and your project depends on pickle, we can conclude that your project's requirements are unsatisfiable.
 
     hint: The module `pickle` is included in the Python standard library and usually should not be added as a dependency
-
     hint: If you want to add the package regardless of the failed resolution, provide the `--frozen` flag to skip locking and syncing
     ");
 
@@ -4753,6 +4889,41 @@ fn add_lower_bound_existing() -> Result<()> {
         );
     });
 
+    // A redundant marker can reuse a metadata-free lock without populating the in-memory
+    // metadata cache. Adding the lower bound must still be able to invalidate that cache.
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--preview-features")
+        .arg("lock-without-metadata")
+        .arg("--upgrade"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    ");
+
+    let lock = context.read("uv.lock").parse::<toml_edit::DocumentMut>()?;
+    assert_eq!(lock["revision"].as_integer(), Some(5));
+
+    uv_snapshot!(context.filters(), context.add()
+        .arg("--preview-features")
+        .arg("lock-without-metadata")
+        .arg("--no-sync")
+        .arg("anyio; python_version >= '3.12'"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 4 packages in [TIME]
+    ");
+
+    assert_snapshot!(context.read("pyproject.toml"), @r#"
+    [project]
+    name = "project"
+    version = "0.1.0"
+    requires-python = ">=3.12"
+    dependencies = [
+        "anyio",
+        "anyio>=4.3.0 ; python_full_version >= '3.12'",
+    ]
+    "#);
+
     Ok(())
 }
 
@@ -4908,7 +5079,7 @@ fn add_lower_bound_optional() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -5019,7 +5190,7 @@ fn add_lower_bound_local() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [[package]]
@@ -5112,13 +5283,11 @@ fn add_non_project() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
         exclude-newer = "2024-03-25T00:00:00Z"
-
-        [manifest]
 
         [manifest.dependency-groups]
         dev = [{ name = "iniconfig", specifier = ">=2.0.0" }]
@@ -5603,8 +5772,10 @@ fn add_requirements_file() -> Result<()> {
     "#})?;
 
     let requirements_txt = context.temp_dir.child("requirements.txt");
-    requirements_txt
-        .write_str("Flask==2.3.2\nanyio @ git+https://github.com/agronholm/anyio.git@4.4.0")?;
+    requirements_txt.write_str(indoc! {"
+        Flask==2.3.2
+        anyio @ git+https://github.com/agronholm/anyio.git@4.4.0
+    "})?;
 
     uv_snapshot!(context.filters(), context.add().arg("-r").arg("requirements.txt"), @"
     exit_code: 0 (success)
@@ -5699,8 +5870,8 @@ fn add_requirements_file_non_editable() -> Result<()> {
         requires-python = ">=3.12"
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
     "#})?;
     child
         .child("src")
@@ -5768,8 +5939,8 @@ fn add_requirements_file_editable() -> Result<()> {
         requires-python = ">=3.12"
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
     "#})?;
     child
         .child("src")
@@ -5837,8 +6008,8 @@ fn add_requirements_file_editable_override() -> Result<()> {
         requires-python = ">=3.12"
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
     "#})?;
     child
         .child("src")
@@ -5895,7 +6066,11 @@ fn add_requirements_file_with_marker_flag() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
     let requirements_win_txt = context.temp_dir.child("requirements.win.txt");
-    requirements_win_txt.write_str("anyio>=2.31.0\niniconfig>=2; sys_platform != 'fantasy_os'\nnumpy>1.9; sys_platform == 'fantasy_os'")?;
+    requirements_win_txt.write_str(indoc! {"
+        anyio>=2.31.0
+        iniconfig>=2; sys_platform != 'fantasy_os'
+        numpy>1.9; sys_platform == 'fantasy_os'
+    "})?;
 
     let pyproject_toml = context.temp_dir.child("pyproject.toml");
     let base_pyproject_toml = indoc! {r#"
@@ -5963,6 +6138,39 @@ fn add_requirements_file_with_marker_flag() -> Result<()> {
     ]
     "#
     );
+
+    Ok(())
+}
+
+/// Adding a lower bound triggers a second resolution. An upgrade should ignore preferences
+/// from the first lock but continue to respect the input constraints.
+#[test]
+fn add_upgrade_with_constraints() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+    "#})?;
+    context
+        .temp_dir
+        .child("constraints.txt")
+        .write_str("ok==1.0.0")?;
+
+    uv_snapshot!(context.filters(), context.add()
+        .args(["ok", "--upgrade", "-c", "constraints.txt", "--no-index", "--find-links"])
+        .arg(context.workspace_root.join("test/links")), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + ok==1.0.0
+    ");
 
     Ok(())
 }
@@ -6069,7 +6277,7 @@ fn add_requirements_file_constraints() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -6990,7 +7198,7 @@ fn add_script_settings() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.11"
 
         [options]
@@ -7636,7 +7844,7 @@ fn add_remove_script_lock() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.11"
 
         [options]
@@ -7816,7 +8024,7 @@ fn add_remove_script_lock() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.11"
 
         [options]
@@ -8018,7 +8226,7 @@ fn add_remove_script_lock() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.11"
 
         [options]
@@ -8388,7 +8596,7 @@ fn add_include_default_groups() -> Result<()> {
      + typing-extensions==4.10.0
     ");
 
-    let pyproject_toml = fs_err::read_to_string(context.temp_dir.join("pyproject.toml"))?;
+    let pyproject_toml = context.read("pyproject.toml");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -8449,7 +8657,7 @@ fn remove_include_default_groups() -> Result<()> {
      + sniffio==1.3.1
     ");
 
-    let pyproject_toml = fs_err::read_to_string(context.temp_dir.join("pyproject.toml"))?;
+    let pyproject_toml = context.read("pyproject.toml");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -8496,6 +8704,7 @@ fn remove_locked_reverts_project() -> Result<()> {
     ----- stderr -----
     Resolved 1 package in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Requirements for `project==0.1.0` differ; removed: iniconfig
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -8534,6 +8743,7 @@ fn add_locked_readonly_workspace() -> Result<()> {
     ----- stderr -----
     Resolved 2 packages in [TIME]
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Requirements for `member==0.1.0` differ; added: iniconfig
 
     hint: To update the lockfile, run `uv lock`.
     ");
@@ -8591,104 +8801,105 @@ fn add_remove_frozen_unreadable_lockfile() -> Result<()> {
 }
 
 /// Restore both files when syncing fails after resolution has written a lockfile.
-#[test]
-fn remove_version_build_failure_reverts_project() -> Result<()> {
-    for args in [
-        &["remove", "iniconfig"][..],
-        &["version", "--bump", "minor"][..],
-    ] {
-        for locked in [false, true] {
-            let context = uv_test::test_context!("3.12");
+#[test_case(&["remove", "iniconfig"], false; "remove without lockfile")]
+#[test_case(&["remove", "iniconfig"], true; "remove with lockfile")]
+#[test_case(&["version", "--bump", "minor"], false; "version without lockfile")]
+#[test_case(&["version", "--bump", "minor"], true; "version with lockfile")]
+fn remove_version_build_failure_reverts_project(args: &[&str], locked: bool) -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["iniconfig"]
+
+        [build-system]
+        requires = []
+        build-backend = "backend"
+        backend-path = ["."]
+    "#})?;
+    context.temp_dir.child("backend.py").write_str(indoc! {r#"
+        from pathlib import Path
+
+        def build_editable(*args, **kwargs):
+            Path(__file__).with_name("built").touch()
+            raise RuntimeError("build failed")
+    "#})?;
+    if locked {
+        context.lock().assert().success();
+    }
+    let pyproject = context.read("pyproject.toml");
+    let lock = locked.then(|| context.read("uv.lock"));
+
+    context.command().args(args).assert().code(1);
+    assert!(context.temp_dir.join("built").exists(), "{args:?}");
+    assert_eq!(context.read("pyproject.toml"), pyproject, "{args:?}");
+    match lock {
+        Some(lock) => assert_eq!(context.read("uv.lock"), lock, "{args:?}"),
+        None => {
             context
                 .temp_dir
-                .child("pyproject.toml")
-                .write_str(indoc! {r#"
-                [project]
-                name = "project"
-                version = "0.1.0"
-                requires-python = ">=3.12"
-                dependencies = ["iniconfig"]
-
-                [build-system]
-                requires = []
-                build-backend = "backend"
-                backend-path = ["."]
-            "#})?;
-            context.temp_dir.child("backend.py").write_str(indoc! {r#"
-                from pathlib import Path
-
-                def build_editable(*args, **kwargs):
-                    Path(__file__).with_name("built").touch()
-                    raise RuntimeError("build failed")
-            "#})?;
-            if locked {
-                context.lock().assert().success();
-            }
-            let pyproject = context.read("pyproject.toml");
-            let lock = locked.then(|| context.read("uv.lock"));
-
-            context.command().args(args).assert().code(1);
-            assert!(context.temp_dir.join("built").exists(), "{args:?}");
-            assert_eq!(context.read("pyproject.toml"), pyproject, "{args:?}");
-            assert_eq!(
-                fs_err::read_to_string(context.temp_dir.join("uv.lock")).ok(),
-                lock,
-                "{args:?}"
-            );
+                .child("uv.lock")
+                .assert(predicate::path::missing());
         }
     }
     Ok(())
 }
 
 /// Interrupt during a build, after the manifest and lockfile have both been written.
-#[test]
 #[cfg(unix)]
-fn edit_interrupt_reverts_project() -> Result<()> {
-    for args in [
-        &["add", "iniconfig", "--dev"][..],
-        &["remove", "iniconfig"][..],
-        &["version", "--bump", "minor"][..],
-    ] {
-        for locked in [false, true] {
-            let context = uv_test::test_context!("3.12");
+#[test_case(&["add", "iniconfig", "--dev"], false; "add without lockfile")]
+#[test_case(&["add", "iniconfig", "--dev"], true; "add with lockfile")]
+#[test_case(&["remove", "iniconfig"], false; "remove without lockfile")]
+#[test_case(&["remove", "iniconfig"], true; "remove with lockfile")]
+#[test_case(&["version", "--bump", "minor"], false; "version without lockfile")]
+#[test_case(&["version", "--bump", "minor"], true; "version with lockfile")]
+fn edit_interrupt_reverts_project(args: &[&str], locked: bool) -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["iniconfig"]
+
+        [build-system]
+        requires = []
+        build-backend = "backend"
+        backend-path = ["."]
+    "#})?;
+    context.temp_dir.child("backend.py").write_str(indoc! {r#"
+        import os
+        import signal
+        import time
+
+        def build_editable(*args, **kwargs):
+            os.kill(os.getppid(), signal.SIGINT)
+            time.sleep(1)
+            raise RuntimeError("build interrupted")
+    "#})?;
+    if locked {
+        context.lock().assert().success();
+    }
+    let pyproject = context.read("pyproject.toml");
+    let lock = locked.then(|| context.read("uv.lock"));
+
+    context.command().args(args).assert().code(130);
+    assert_eq!(context.read("pyproject.toml"), pyproject, "{args:?}");
+    match lock {
+        Some(lock) => assert_eq!(context.read("uv.lock"), lock, "{args:?}"),
+        None => {
             context
                 .temp_dir
-                .child("pyproject.toml")
-                .write_str(indoc! {r#"
-                [project]
-                name = "project"
-                version = "0.1.0"
-                requires-python = ">=3.12"
-                dependencies = ["iniconfig"]
-
-                [build-system]
-                requires = []
-                build-backend = "backend"
-                backend-path = ["."]
-            "#})?;
-            context.temp_dir.child("backend.py").write_str(indoc! {r#"
-                import os
-                import signal
-                import time
-
-                def build_editable(*args, **kwargs):
-                    os.kill(os.getppid(), signal.SIGINT)
-                    time.sleep(1)
-                    raise RuntimeError("build interrupted")
-            "#})?;
-            if locked {
-                context.lock().assert().success();
-            }
-            let pyproject = context.read("pyproject.toml");
-            let lock = locked.then(|| context.read("uv.lock"));
-
-            context.command().args(args).assert().code(130);
-            assert_eq!(context.read("pyproject.toml"), pyproject, "{args:?}");
-            assert_eq!(
-                fs_err::read_to_string(context.temp_dir.join("uv.lock")).ok(),
-                lock,
-                "{args:?}"
-            );
+                .child("uv.lock")
+                .assert(predicate::path::missing());
         }
     }
     Ok(())
@@ -8742,24 +8953,22 @@ fn fail_to_add_revert_project() -> Result<()> {
              [stderr]
              Traceback (most recent call last):
                File "<string>", line 14, in <module>
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
                  return self._get_build_requires(config_settings, requirements=['wheel'])
                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
                  self.run_setup()
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
                  exec(code, locals())
                File "<string>", line 1, in <module>
              ZeroDivisionError: division by zero
 
     hint: `child` was included because `parent` (v0.1.0) depends on `child`
-
     hint: Build failures usually indicate a problem with the package or the build environment
-
     hint: If you want to add the package regardless of the failed resolution, provide the `--frozen` flag to skip locking and syncing
     "#);
 
-    let pyproject_toml = fs_err::read_to_string(context.temp_dir.join("pyproject.toml"))?;
+    let pyproject_toml = context.read("pyproject.toml");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -8808,7 +9017,7 @@ fn fail_to_edit_revert_project() -> Result<()> {
      + iniconfig==2.0.0
     ");
 
-    let before = fs_err::read_to_string(context.temp_dir.join("uv.lock"))?;
+    let before = context.read("uv.lock");
 
     // Add a dependency on a package that declares static metadata (so can always resolve), but
     // can't be installed.
@@ -8842,24 +9051,22 @@ fn fail_to_edit_revert_project() -> Result<()> {
              [stderr]
              Traceback (most recent call last):
                File "<string>", line 14, in <module>
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
                  return self._get_build_requires(config_settings, requirements=['wheel'])
                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
                  self.run_setup()
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
                  exec(code, locals())
                File "<string>", line 1, in <module>
              ZeroDivisionError: division by zero
 
     hint: `child` was included because `parent` (v0.1.0) depends on `child`
-
     hint: Build failures usually indicate a problem with the package or the build environment
-
     hint: If you want to add the package regardless of the failed resolution, provide the `--frozen` flag to skip locking and syncing
     "#);
 
-    let pyproject_toml = fs_err::read_to_string(context.temp_dir.join("pyproject.toml"))?;
+    let pyproject_toml = context.read("pyproject.toml");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -8878,7 +9085,7 @@ fn fail_to_edit_revert_project() -> Result<()> {
     });
 
     // The lockfile should exist, but be unchanged.
-    let after = fs_err::read_to_string(context.temp_dir.join("uv.lock"))?;
+    let after = context.read("uv.lock");
     assert_eq!(before, after);
 
     Ok(())
@@ -8953,27 +9160,25 @@ fn fail_to_add_revert_workspace_root() -> Result<()> {
              [stderr]
              Traceback (most recent call last):
                File "<string>", line 14, in <module>
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 448, in get_requires_for_build_editable
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 448, in get_requires_for_build_editable
                  return self.get_requires_for_build_wheel(config_settings)
                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
                  return self._get_build_requires(config_settings, requirements=['wheel'])
                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
                  self.run_setup()
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
                  exec(code, locals())
                File "<string>", line 1, in <module>
              ZeroDivisionError: division by zero
 
     hint: `broken` was included because `parent` (v0.1.0) depends on `broken`
-
     hint: Build failures usually indicate a problem with the package or the build environment
-
     hint: If you want to add the package regardless of the failed resolution, provide the `--frozen` flag to skip locking and syncing
     "#);
 
-    let pyproject_toml = fs_err::read_to_string(context.temp_dir.join("pyproject.toml"))?;
+    let pyproject_toml = context.read("pyproject.toml");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -9069,27 +9274,25 @@ fn fail_to_add_revert_workspace_member() -> Result<()> {
              [stderr]
              Traceback (most recent call last):
                File "<string>", line 14, in <module>
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 448, in get_requires_for_build_editable
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 448, in get_requires_for_build_editable
                  return self.get_requires_for_build_wheel(config_settings)
                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 325, in get_requires_for_build_wheel
                  return self._get_build_requires(config_settings, requirements=['wheel'])
                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
                  self.run_setup()
-               File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
+               File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
                  exec(code, locals())
                File "<string>", line 1, in <module>
              ZeroDivisionError: division by zero
 
     hint: `broken` was included because `child` (v0.1.0) depends on `broken`
-
     hint: Build failures usually indicate a problem with the package or the build environment
-
     hint: If you want to add the package regardless of the failed resolution, provide the `--frozen` flag to skip locking and syncing
     "#);
 
-    let pyproject_toml = fs_err::read_to_string(context.temp_dir.join("pyproject.toml"))?;
+    let pyproject_toml = context.read("pyproject.toml");
     insta::with_settings!({
         filters => context.filters(),
     }, {
@@ -9110,8 +9313,7 @@ fn fail_to_add_revert_workspace_member() -> Result<()> {
         );
     });
 
-    let pyproject_toml =
-        fs_err::read_to_string(context.temp_dir.join("child").join("pyproject.toml"))?;
+    let pyproject_toml = context.read("child/pyproject.toml");
     insta::with_settings!({
         filters => context.filters(),
     }, {
@@ -9764,7 +9966,6 @@ fn add_shadowed_name() -> Result<()> {
       cause: Because dagster-webserver>=1.6.13 depends on your project and your project depends on dagster-webserver==1.6.13, we can conclude that your project's requirements are unsatisfiable.
 
     hint: The package `dagster-webserver` depends on the package `dagster` but the name is shadowed by your project. Consider changing the name of the project.
-
     hint: If you want to add the package regardless of the failed resolution, provide the `--frozen` flag to skip locking and syncing
     ");
 
@@ -9778,7 +9979,6 @@ fn add_shadowed_name() -> Result<()> {
              And because dagster-webserver>=1.6.13 depends on your project and your project depends on dagster-webserver>=1.6.11, we can conclude that your project's requirements are unsatisfiable.
 
     hint: The package `dagster-webserver` depends on the package `dagster` but the name is shadowed by your project. Consider changing the name of the project.
-
     hint: If you want to add the package regardless of the failed resolution, provide the `--frozen` flag to skip locking and syncing
     ");
 
@@ -9809,7 +10009,7 @@ fn add_warn_index_url() -> Result<()> {
      + idna==3.6
     ");
 
-    let pyproject_toml = fs_err::read_to_string(context.temp_dir.join("pyproject.toml"))?;
+    let pyproject_toml = context.read("pyproject.toml");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -9827,7 +10027,7 @@ fn add_warn_index_url() -> Result<()> {
         );
     });
 
-    let lock = fs_err::read_to_string(context.temp_dir.join("uv.lock"))?;
+    let lock = context.read("uv.lock");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -9835,7 +10035,7 @@ fn add_warn_index_url() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -9873,7 +10073,6 @@ fn add_warn_index_url() -> Result<()> {
       cause: Because only idna==2.7 is available and your project depends on idna>=3.6, we can conclude that your project's requirements are unsatisfiable.
 
     hint: `idna` was found on https://test.pypi.org/simple, but not at the requested version (idna>=3.6). A compatible version may be available on a subsequent index (e.g., https://pypi.org/simple). By default, uv will only consider versions that are published on the first index that contains a given package, to avoid dependency confusion attacks. If all indexes are equally trusted, use `--index-strategy unsafe-best-match` to consider all versions from all indexes, regardless of the order in which they were defined.
-
     hint: If you want to add the package regardless of the failed resolution, provide the `--frozen` flag to skip locking and syncing
     ");
 
@@ -9905,7 +10104,7 @@ fn add_no_warn_index_url() -> Result<()> {
      + iniconfig==2.0.0
     ");
 
-    let pyproject_toml = fs_err::read_to_string(context.temp_dir.join("pyproject.toml"))?;
+    let pyproject_toml = context.read("pyproject.toml");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -9925,7 +10124,7 @@ fn add_no_warn_index_url() -> Result<()> {
         );
     });
 
-    let lock = fs_err::read_to_string(context.temp_dir.join("uv.lock"))?;
+    let lock = context.read("uv.lock");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -9933,7 +10132,7 @@ fn add_no_warn_index_url() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -9991,7 +10190,7 @@ fn add_index() -> Result<()> {
      + iniconfig==2.0.0
     ");
 
-    let pyproject_toml = fs_err::read_to_string(context.temp_dir.join("pyproject.toml"))?;
+    let pyproject_toml = context.read("pyproject.toml");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -10015,7 +10214,7 @@ fn add_index() -> Result<()> {
         );
     });
 
-    let lock = fs_err::read_to_string(context.temp_dir.join("uv.lock"))?;
+    let lock = context.read("uv.lock");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -10023,7 +10222,7 @@ fn add_index() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -10066,7 +10265,7 @@ fn add_index() -> Result<()> {
      + markupsafe==2.1.5
     ");
 
-    let pyproject_toml = fs_err::read_to_string(context.temp_dir.join("pyproject.toml"))?;
+    let pyproject_toml = context.read("pyproject.toml");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -10098,7 +10297,7 @@ fn add_index() -> Result<()> {
         );
     });
 
-    let lock = fs_err::read_to_string(context.temp_dir.join("uv.lock"))?;
+    let lock = context.read("uv.lock");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -10106,7 +10305,7 @@ fn add_index() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -10175,7 +10374,7 @@ fn add_index() -> Result<()> {
     Checked 3 packages in [TIME]
     ");
 
-    let pyproject_toml = fs_err::read_to_string(context.temp_dir.join("pyproject.toml"))?;
+    let pyproject_toml = context.read("pyproject.toml");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -10207,7 +10406,7 @@ fn add_index() -> Result<()> {
         );
     });
 
-    let lock = fs_err::read_to_string(context.temp_dir.join("uv.lock"))?;
+    let lock = context.read("uv.lock");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -10215,7 +10414,7 @@ fn add_index() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -10291,7 +10490,7 @@ fn add_index() -> Result<()> {
      + typing-extensions==4.12.2
     ");
 
-    let pyproject_toml = fs_err::read_to_string(context.temp_dir.join("pyproject.toml"))?;
+    let pyproject_toml = context.read("pyproject.toml");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -10324,7 +10523,7 @@ fn add_index() -> Result<()> {
         );
     });
 
-    let lock = fs_err::read_to_string(context.temp_dir.join("uv.lock"))?;
+    let lock = context.read("uv.lock");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -10332,7 +10531,7 @@ fn add_index() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -10417,7 +10616,7 @@ fn add_index() -> Result<()> {
     Checked 4 packages in [TIME]
     ");
 
-    let pyproject_toml = fs_err::read_to_string(context.temp_dir.join("pyproject.toml"))?;
+    let pyproject_toml = context.read("pyproject.toml");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -10450,7 +10649,7 @@ fn add_index() -> Result<()> {
         );
     });
 
-    let lock = fs_err::read_to_string(context.temp_dir.join("uv.lock"))?;
+    let lock = context.read("uv.lock");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -10458,7 +10657,7 @@ fn add_index() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -10561,7 +10760,7 @@ fn add_default_index_url() -> Result<()> {
      + iniconfig==2.0.0
     ");
 
-    let pyproject_toml = fs_err::read_to_string(context.temp_dir.join("pyproject.toml"))?;
+    let pyproject_toml = context.read("pyproject.toml");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -10583,7 +10782,7 @@ fn add_default_index_url() -> Result<()> {
         );
     });
 
-    let lock = fs_err::read_to_string(context.temp_dir.join("uv.lock"))?;
+    let lock = context.read("uv.lock");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -10591,7 +10790,7 @@ fn add_default_index_url() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -10630,7 +10829,7 @@ fn add_default_index_url() -> Result<()> {
      + typing-extensions==4.10.0
     ");
 
-    let pyproject_toml = fs_err::read_to_string(context.temp_dir.join("pyproject.toml"))?;
+    let pyproject_toml = context.read("pyproject.toml");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -10653,7 +10852,7 @@ fn add_default_index_url() -> Result<()> {
         );
     });
 
-    let lock = fs_err::read_to_string(context.temp_dir.join("uv.lock"))?;
+    let lock = context.read("uv.lock");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -10661,7 +10860,7 @@ fn add_default_index_url() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -10730,7 +10929,7 @@ async fn add_index_credentials() -> Result<()> {
      + iniconfig==2.0.0
     ");
 
-    let pyproject_toml = fs_err::read_to_string(context.temp_dir.join("pyproject.toml"))?;
+    let pyproject_toml = context.read("pyproject.toml");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -10752,7 +10951,7 @@ async fn add_index_credentials() -> Result<()> {
         );
     });
 
-    let lock = fs_err::read_to_string(context.temp_dir.join("uv.lock"))?;
+    let lock = context.read("uv.lock");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -10760,7 +10959,7 @@ async fn add_index_credentials() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -10825,7 +11024,7 @@ async fn existing_index_credentials() -> Result<()> {
      + iniconfig==2.0.0
     ");
 
-    let pyproject_toml = fs_err::read_to_string(context.temp_dir.join("pyproject.toml"))?;
+    let pyproject_toml = context.read("pyproject.toml");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -10849,7 +11048,7 @@ async fn existing_index_credentials() -> Result<()> {
         );
     });
 
-    let lock = fs_err::read_to_string(context.temp_dir.join("uv.lock"))?;
+    let lock = context.read("uv.lock");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -10857,7 +11056,7 @@ async fn existing_index_credentials() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -10915,7 +11114,7 @@ fn add_index_with_trailing_slash() -> Result<()> {
      + iniconfig==2.0.0
     ");
 
-    let pyproject_toml = fs_err::read_to_string(context.temp_dir.join("pyproject.toml"))?;
+    let pyproject_toml = context.read("pyproject.toml");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -10939,7 +11138,7 @@ fn add_index_with_trailing_slash() -> Result<()> {
         );
     });
 
-    let lock = fs_err::read_to_string(context.temp_dir.join("uv.lock"))?;
+    let lock = context.read("uv.lock");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -10947,7 +11146,7 @@ fn add_index_with_trailing_slash() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -11008,7 +11207,7 @@ fn add_index_without_trailing_slash() -> Result<()> {
      + iniconfig==2.0.0
     ");
 
-    let pyproject_toml = fs_err::read_to_string(context.temp_dir.join("pyproject.toml"))?;
+    let pyproject_toml = context.read("pyproject.toml");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -11032,7 +11231,7 @@ fn add_index_without_trailing_slash() -> Result<()> {
         );
     });
 
-    let lock = fs_err::read_to_string(context.temp_dir.join("uv.lock"))?;
+    let lock = context.read("uv.lock");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -11040,7 +11239,7 @@ fn add_index_without_trailing_slash() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -11109,7 +11308,7 @@ fn add_index_with_existing_relative_path_index() -> Result<()> {
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     ");
 
-    let pyproject_toml = fs_err::read_to_string(project.join("pyproject.toml"))?;
+    let pyproject_toml = context.read("project/pyproject.toml");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -11161,7 +11360,7 @@ fn add_index_with_relative_path_for_project() -> Result<()> {
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     ");
 
-    let pyproject_toml = fs_err::read_to_string(project.join("pyproject.toml"))?;
+    let pyproject_toml = context.read("project/pyproject.toml");
     insta::with_settings!({
         filters => context.filters(),
     }, {
@@ -11219,7 +11418,7 @@ fn add_index_with_existing_relative_path_in_script() -> Result<()> {
     warning: `--frozen` is a no-op for Python scripts with inline metadata, which always run in isolation
     ");
 
-    let script = fs_err::read_to_string(script.path())?;
+    let script = context.read("scripts/main.py");
     insta::with_settings!({
         filters => context.filters(),
     }, {
@@ -11404,7 +11603,7 @@ fn add_index_by_name_with_relative_path() -> Result<()> {
     Using CPython 3.12.[X] interpreter at: [PYTHON-3.12]
     ");
 
-    let pyproject_toml = fs_err::read_to_string(pyproject_toml.path())?;
+    let pyproject_toml = context.read("project/pyproject.toml");
 
     // Preserve the relative URL spelling and pin the dependency to the configured index.
     insta::with_settings!({
@@ -11501,6 +11700,41 @@ fn add_index_with_ambiguous_relative_path() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn add_dev_preserves_inline_group_comments() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        dependency-groups = {
+            dev = [], # Local development
+            # Release tests run separately.
+            release = [],
+        }
+
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.add().args(["--dev", "ok==1.0.0", "--frozen"]), @"exit_code: 0 (success)");
+    assert_snapshot!(context.read("pyproject.toml"), @r#"
+    dependency-groups = {
+        dev = [
+        "ok==1.0.0",
+    ], # Local development
+        # Release tests run separately.
+        release = [],
+    }
+
+    [project]
+    name = "project"
+    version = "0.1.0"
+    requires-python = ">=3.12"
+    "#);
+    Ok(())
+}
+
 /// Add a PyPI requirement.
 #[test]
 fn add_group_comment() -> Result<()> {
@@ -11568,7 +11802,7 @@ fn add_group_comment() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.11"
 
         [options]
@@ -11665,7 +11899,7 @@ fn add_index_comments() -> Result<()> {
      + iniconfig==2.0.0
     ");
 
-    let pyproject_toml = fs_err::read_to_string(context.temp_dir.join("pyproject.toml"))?;
+    let pyproject_toml = context.read("pyproject.toml");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -11688,7 +11922,7 @@ fn add_index_comments() -> Result<()> {
         );
     });
 
-    let lock = fs_err::read_to_string(context.temp_dir.join("uv.lock"))?;
+    let lock = context.read("uv.lock");
 
     insta::with_settings!({
         filters => context.filters(),
@@ -11696,7 +11930,7 @@ fn add_index_comments() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -12046,7 +12280,7 @@ fn add_direct_url_subdirectory() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -12170,7 +12404,7 @@ fn add_direct_url_subdirectory_raw() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -12885,7 +13119,7 @@ fn multiple_index_cli() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -12990,7 +13224,7 @@ fn repeated_index_cli_environment_variable() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -13090,7 +13324,7 @@ fn repeated_index_cli_environment_variable_newline() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -13194,7 +13428,7 @@ fn repeated_index_cli() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -13298,7 +13532,7 @@ fn repeated_index_cli_reversed() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -13363,7 +13597,6 @@ fn add_with_build_constraints() -> Result<()> {
       cause: Because you require setuptools>=40.8.0 and setuptools==1, we can conclude that your requirements are unsatisfiable.
 
     hint: `requests` (v1.2.0) was included because `project` (v0.1.0) depends on `requests==1.2`
-
     hint: If you want to add the package regardless of the failed resolution, provide the `--frozen` flag to skip locking and syncing
     ");
 
@@ -13518,7 +13751,6 @@ async fn add_full_url_in_keyring() -> Result<()> {
       cause: Because anyio was not found in the package registry and your project depends on anyio, we can conclude that your project's requirements are unsatisfiable.
 
     hint: An index URL (http://[LOCALHOST]/basic-auth/simple) could not be queried due to a lack of valid authentication credentials (401 Unauthorized)
-
     hint: If you want to add the package regardless of the failed resolution, provide the `--frozen` flag to skip locking and syncing
     "
     );
@@ -13555,7 +13787,6 @@ async fn add_stop_index_search_early_on_auth_failure() -> Result<()> {
       cause: Because anyio was not found in the package registry and your project depends on anyio, we can conclude that your project's requirements are unsatisfiable.
 
     hint: An index URL (http://[LOCALHOST]/basic-auth/simple) could not be queried due to a lack of valid authentication credentials (401 Unauthorized)
-
     hint: If you want to add the package regardless of the failed resolution, provide the `--frozen` flag to skip locking and syncing
     "
     );
@@ -13639,7 +13870,6 @@ async fn add_empty_ignore_error_codes() -> Result<()> {
       cause: Because anyio was not found in the package registry and your project depends on anyio, we can conclude that your project's requirements are unsatisfiable.
 
     hint: An index (http://[LOCALHOST]/) returned a 403 Forbidden error. Check that the index URL is correct and the credentials are valid.
-
     hint: If you want to add the package regardless of the failed resolution, provide the `--frozen` flag to skip locking and syncing
     "
     );
@@ -13652,44 +13882,32 @@ async fn add_empty_ignore_error_codes() -> Result<()> {
 async fn lock_forbidden_index_with_available_package() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
-    let server = MockServer::start().await;
+    let server = PackageServer::new(&"anyio".parse()?).await;
+    let wheel_filename = "anyio-4.3.0-py3-none-any.whl";
 
-    Mock::given(method("GET"))
-        .and(path("/anyio/"))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(
-            r#"
-            {
-                "name": "anyio",
-                "files": [{
-                    "filename": "anyio-4.3.0-py3-none-any.whl",
-                    "url": "/anyio-4.3.0-py3-none-any.whl",
-                    "hashes": {
-                        "sha256": "048e05d0f6caeed70d731f3db756d35dcc1f35747c8c403364a8332c630441b8"
-                    },
-                    "core-metadata": true,
-                    "requires-python": ">=3.8",
-                    "upload-time": "2024-02-19T08:36:26Z"
-                }]
-            }
-            "#,
-            "application/vnd.pypi.simple.v1+json",
-        ))
-        .mount(&server)
+    // Resolution uses the separate metadata without downloading the wheel.
+    server
+        .serve_with(
+            wheel_filename,
+            b"",
+            Some("048e05d0f6caeed70d731f3db756d35dcc1f35747c8c403364a8332c630441b8"),
+            json!({ "core-metadata": true, "requires-python": ">=3.8" }),
+        )
         .await;
     Mock::given(method("GET"))
-        .and(path("/anyio-4.3.0-py3-none-any.whl.metadata"))
+        .and(path(format!("/{wheel_filename}.metadata")))
         .respond_with(ResponseTemplate::new(200).set_body_string(indoc! {"
             Metadata-Version: 2.3
             Name: anyio
             Version: 4.3.0
             Requires-Dist: idna>=2.8
         "}))
-        .mount(&server)
+        .mount(server.mock_server())
         .await;
     Mock::given(method("GET"))
-        .and(path("/idna/"))
+        .and(path("/simple/idna/"))
         .respond_with(ResponseTemplate::new(403))
-        .mount(&server)
+        .mount(server.mock_server())
         .await;
 
     let pyproject_toml = context.temp_dir.child("pyproject.toml");
@@ -13706,7 +13924,7 @@ async fn lock_forbidden_index_with_available_package() -> Result<()> {
         ignore-error-codes = []
         default = true
         "#,
-        server_url = server.uri(),
+        server_url = server.index_url(),
     })?;
 
     uv_snapshot!(context.filters(), context.lock(), @"
@@ -13716,7 +13934,7 @@ async fn lock_forbidden_index_with_available_package() -> Result<()> {
       cause: Because idna was not found in the package registry and all versions of anyio depend on idna>=2.8, we can conclude that all versions of anyio cannot be used.
              And because your project depends on anyio, we can conclude that your project's requirements are unsatisfiable.
 
-    hint: An index (http://[LOCALHOST]/) returned a 403 Forbidden error, but uv received a successful response from another request to the index. If the failing package is not present on this index, consider adding `ignore-error-codes = [403]` to the index's `[[tool.uv.index]]` entry to continue searching across indexes.
+    hint: An index (http://[LOCALHOST]/simple) returned a 403 Forbidden error, but uv received a successful response from another request to the index. If the failing package is not present on this index, consider adding `ignore-error-codes = [403]` to the index's `[[tool.uv.index]]` entry to continue searching across indexes.
     ");
     Ok(())
 }
@@ -13785,7 +14003,7 @@ async fn add_unexpected_error_code() -> Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     error: Request failed after 1 retry in [TIME]
-      cause: Failed to fetch: `http://[LOCALHOST]/anyio/`
+      cause: Failed to fetch: http://[LOCALHOST]/anyio/
       cause: HTTP status server error (503 Service Unavailable) for url (http://[LOCALHOST]/anyio/)
     "
     );
@@ -13825,7 +14043,7 @@ async fn add_invalid_ignore_error_code() -> Result<()> {
         |                      ^^^^^^^^^^^^^^^^
       1234 is not a valid HTTP status code
 
-    error: Failed to parse: `pyproject.toml`
+    error: Failed to parse: pyproject.toml
       cause: TOML parse error at line 9, column 22
                |
              9 | ignore-error-codes = [401, 403, 1234]
@@ -13856,7 +14074,7 @@ fn add_invalid_requires_python() -> Result<()> {
     uv_snapshot!(context.add().arg("anyio"), @r#"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to parse: `pyproject.toml`
+    error: Failed to parse: pyproject.toml
       cause: TOML parse error at line 4, column 19
                |
              4 | requires-python = "3.12"
@@ -13915,7 +14133,7 @@ async fn add_auth_policy_always_with_credentials() -> Result<()> {
 /// doesn't require credentials will fail.
 #[test]
 fn add_auth_policy_always_without_credentials() -> Result<()> {
-    let context = uv_test::test_context!("3.12");
+    let context = uv_test::test_context!("3.12").with_filtered_http_retries();
 
     let pyproject_toml = context.temp_dir.child("pyproject.toml");
     pyproject_toml.write_str(indoc! { r#"
@@ -13933,19 +14151,19 @@ fn add_auth_policy_always_without_credentials() -> Result<()> {
         "#
     })?;
 
-    uv_snapshot!(context.add().arg("anyio"), @"
+    uv_snapshot!(context.filters(), context.add().arg("anyio"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to fetch: `https://pypi.org/simple/anyio/`
-      cause: Missing credentials for https://pypi.org/simple/anyio/
+    error: Failed to fetch: https://pypi.org/simple/anyio/
+      cause: Missing credentials for: https://pypi.org/simple/anyio/
     "
     );
 
-    uv_snapshot!(context.pip_install().arg("black"), @"
+    uv_snapshot!(context.filters(), context.pip_install().arg("black"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to fetch: `https://pypi.org/simple/black/`
-      cause: Missing credentials for https://pypi.org/simple/black/
+    error: Failed to fetch: https://pypi.org/simple/black/
+      cause: Missing credentials for: https://pypi.org/simple/black/
     "
     );
     Ok(())
@@ -13955,7 +14173,7 @@ fn add_auth_policy_always_without_credentials() -> Result<()> {
 /// no discoverable password will fail.
 #[test]
 fn add_auth_policy_always_with_username_no_password() -> Result<()> {
-    let context = uv_test::test_context!("3.12");
+    let context = uv_test::test_context!("3.12").with_filtered_http_retries();
 
     let pyproject_toml = context.temp_dir.child("pyproject.toml");
     pyproject_toml.write_str(indoc! { r#"
@@ -13973,11 +14191,11 @@ fn add_auth_policy_always_with_username_no_password() -> Result<()> {
         "#
     })?;
 
-    uv_snapshot!(context.add().arg("anyio"), @"
+    uv_snapshot!(context.filters(), context.add().arg("anyio"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to fetch: `https://pypi.org/simple/anyio/`
-      cause: Incomplete credentials for https://pypi.org/simple/anyio/
+    error: Failed to fetch: https://pypi.org/simple/anyio/
+      cause: Incomplete credentials for `https://pypi.org/simple/anyio/`
     "
     );
     Ok(())
@@ -13987,7 +14205,7 @@ fn add_auth_policy_always_with_username_no_password() -> Result<()> {
 /// in the URL, no authenticated requests will be allowed.
 #[tokio::test]
 async fn add_auth_policy_never_with_url_credentials() -> Result<()> {
-    let context = uv_test::test_context!("3.12");
+    let context = uv_test::test_context!("3.12").with_filtered_http_retries();
     let proxy = crate::pypi_proxy::start().await;
 
     let pyproject_toml = context.temp_dir.child("pyproject.toml");
@@ -14011,7 +14229,7 @@ async fn add_auth_policy_never_with_url_credentials() -> Result<()> {
     uv_snapshot!(context.filters(), context.add().arg("anyio"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Failed to fetch: `http://[LOCALHOST]/basic-auth/files/packages/14/fd/2f20c40b45e4fb4324834aea24bd4afdf1143390242c0b33774da0e2e34f/anyio-4.3.0-py3-none-any.whl`
+    error: Failed to fetch: http://[LOCALHOST]/basic-auth/files/packages/14/fd/2f20c40b45e4fb4324834aea24bd4afdf1143390242c0b33774da0e2e34f/anyio-4.3.0-py3-none-any.whl
       cause: HTTP status client error (401 Unauthorized) for url (http://[LOCALHOST]/basic-auth/files/packages/14/fd/2f20c40b45e4fb4324834aea24bd4afdf1143390242c0b33774da0e2e34f/anyio-4.3.0-py3-none-any.whl)
     "
     );
@@ -14054,7 +14272,6 @@ async fn add_auth_policy_never_with_url_credentials_ignored() -> Result<()> {
              And because your project depends on anyio, we can conclude that your project's requirements are unsatisfiable.
 
     hint: Metadata for `anyio` (v4.3.0) could not be fetched; the server returned: `401 Unauthorized`
-
     hint: If you want to add the package regardless of the failed resolution, provide the `--frozen` flag to skip locking and syncing
     "
     );
@@ -14097,7 +14314,6 @@ async fn add_auth_policy_never_with_env_var_credentials() -> Result<()> {
       cause: Because anyio was not found in the package registry and your project depends on anyio, we can conclude that your project's requirements are unsatisfiable.
 
     hint: An index URL (http://[LOCALHOST]/basic-auth/simple) could not be queried due to a lack of valid authentication credentials (401 Unauthorized)
-
     hint: If you want to add the package regardless of the failed resolution, provide the `--frozen` flag to skip locking and syncing
     "
     );
@@ -14172,7 +14388,7 @@ async fn add_redirect_cross_origin() -> Result<()> {
         .mount(&redirect_server)
         .await;
 
-    let mut redirect_url = Url::parse(&redirect_server.uri())?;
+    let mut redirect_url = SafeUrl::parse(&redirect_server.uri())?;
     let _ = redirect_url.set_username("public");
     let _ = redirect_url.set_password(Some("heron"));
 
@@ -14184,7 +14400,6 @@ async fn add_redirect_cross_origin() -> Result<()> {
       cause: Because anyio was not found in the package registry and your project depends on anyio, we can conclude that your project's requirements are unsatisfiable.
 
     hint: An index URL (http://[LOCALHOST]/) could not be queried due to a lack of valid authentication credentials (401 Unauthorized)
-
     hint: If you want to add the package regardless of the failed resolution, provide the `--frozen` flag to skip locking and syncing
     "
     );
@@ -14221,7 +14436,7 @@ async fn add_redirect_cross_origin_credentials_in_location() -> Result<()> {
         .mount(&redirect_server)
         .await;
 
-    let redirect_url = Url::parse(&redirect_server.uri())?;
+    let redirect_url = SafeUrl::parse(&redirect_server.uri())?;
 
     uv_snapshot!(context.filters(), context.add().arg("--default-index").arg(redirect_url.as_str()).arg("anyio"), @"
     exit_code: 0 (success)
@@ -14283,7 +14498,7 @@ async fn add_redirect_with_keyring_cross_origin() -> Result<()> {
         .mount(&redirect_server)
         .await;
 
-    let mut redirect_url = Url::parse(&redirect_server.uri())?;
+    let mut redirect_url = SafeUrl::parse(&redirect_server.uri())?;
     let _ = redirect_url.set_username("public");
 
     uv_snapshot!(context.filters(), context.add().arg("--default-index")
@@ -14301,7 +14516,6 @@ async fn add_redirect_with_keyring_cross_origin() -> Result<()> {
       cause: Because anyio was not found in the package registry and your project depends on anyio, we can conclude that your project's requirements are unsatisfiable.
 
     hint: An index URL (http://[LOCALHOST]/) could not be queried due to a lack of valid authentication credentials (401 Unauthorized)
-
     hint: If you want to add the package regardless of the failed resolution, provide the `--frozen` flag to skip locking and syncing
     "
     );
@@ -14333,7 +14547,7 @@ async fn pip_install_redirect_with_netrc_cross_origin() -> Result<()> {
         .mount(&redirect_server)
         .await;
 
-    let mut redirect_url = Url::parse(&redirect_server.uri())?;
+    let mut redirect_url = SafeUrl::parse(&redirect_server.uri())?;
     let _ = redirect_url.set_username("public");
 
     uv_snapshot!(context.filters(), context.pip_install()
@@ -14394,16 +14608,16 @@ fn add_ambiguous() -> Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     error: Cannot perform ambiguous update; found multiple entries for `anyio`:
-    - `anyio>=4.0.0`
-    - `anyio>=4.1.0`
+           - `anyio>=4.0.0`
+           - `anyio>=4.1.0`
     ");
 
     uv_snapshot!(context.filters(), context.add().arg("--group").arg("bar").arg("anyio"), @"
     exit_code: 2 (failure)
     ----- stderr -----
     error: Cannot perform ambiguous update; found multiple entries for `anyio`:
-    - `anyio>=4.1.0`
-    - `anyio>=4.2.0`
+           - `anyio>=4.1.0`
+           - `anyio>=4.2.0`
     ");
 
     Ok(())
@@ -15085,7 +15299,7 @@ fn add_path_outside_workspace_no_default() -> Result<()> {
      + dep==0.1.0 (from file://[TEMP_DIR]/external_dep)
     ");
 
-    let pyproject_toml = fs_err::read_to_string(workspace_toml)?;
+    let pyproject_toml = context.read("workspace/pyproject.toml");
     assert_snapshot!(
         pyproject_toml, @r#"
     [project]
@@ -15334,8 +15548,8 @@ fn add_no_install_project() -> Result<()> {
         dependencies = []
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
     "#})?;
     context
         .temp_dir
@@ -15370,8 +15584,8 @@ fn add_no_install_project() -> Result<()> {
         ]
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
         "#
         );
     });
@@ -15384,7 +15598,7 @@ fn add_no_install_project() -> Result<()> {
         assert_snapshot!(
             lock, @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]

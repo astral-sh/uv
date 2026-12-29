@@ -7,7 +7,7 @@ use petgraph::{
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
-use uv_configuration::{BuildOptions, Constraints, Overrides};
+use uv_configuration::{BuildOptions, Constraints, DependencyModifierScope, DependencyModifiers};
 use uv_distribution_types::{
     BuiltDist, Dist, Edge, Identifier, Name, Node, Requirement, RequiresPython,
     ResolutionDiagnostic, ResolvedDist, SourceDist,
@@ -35,14 +35,13 @@ pub struct ResolverOutput {
     pub requirements: Vec<Requirement>,
     /// The constraints that were used to build the graph.
     pub constraints: Constraints,
-    /// The overrides that were used to build the graph.
-    pub overrides: Overrides,
+    /// The dependency modifiers that were used to build the graph.
+    pub modifiers: DependencyModifiers,
     /// The options that were used to build the graph.
     pub options: Options,
 }
 
 #[derive(Debug, Clone)]
-#[expect(clippy::large_enum_variant)]
 pub enum ResolutionGraphNode {
     Root,
     Dist(AnnotatedDist),
@@ -180,9 +179,8 @@ impl ResolverOutput {
 
     /// Return the marker tree specific to this resolution.
     ///
-    /// This accepts an in-memory-index and marker environment, all
-    /// of which should be the same values given to the resolver that produced
-    /// this graph.
+    /// Use the index and marker environment from resolution. Include the markers
+    /// of any direct requirements omitted before name discovery.
     ///
     /// The marker tree returned corresponds to an expression that, when true,
     /// this resolution is guaranteed to be correct. Note though that it's
@@ -202,6 +200,7 @@ impl ResolverOutput {
         &self,
         index: &DistributionMetadataIndex,
         marker_env: &MarkerEnvironment,
+        omitted_markers: &[MarkerTree],
     ) -> Result<MarkerTree, Box<ParsedUrlError>> {
         use uv_pep508::{
             CanonicalMarkerValueString, CanonicalMarkerValueVersion, MarkerExpression,
@@ -284,9 +283,8 @@ impl ResolverOutput {
             let MetadataResponse::Found(archive, ..) = &*res else {
                 panic!("Every package should have metadata: {metadata_id:?}")
             };
-            for req in self.constraints.apply(self.overrides.apply_for(
-                &dist.name,
-                &dist.version,
+            for req in self.constraints.apply(self.modifiers.apply(
+                DependencyModifierScope::Package(&dist.name, &dist.version),
                 archive.metadata.requires_dist.iter(),
             )) {
                 add_marker_params_from_tree(req.marker, &mut seen_marker_values);
@@ -294,11 +292,14 @@ impl ResolverOutput {
         }
 
         // Ensure that we consider markers from direct dependencies.
-        for direct_req in self
-            .constraints
-            .apply(self.overrides.apply(self.requirements.iter()))
-        {
+        for direct_req in self.constraints.apply(
+            self.modifiers
+                .apply(DependencyModifierScope::Global, self.requirements.iter()),
+        ) {
             add_marker_params_from_tree(direct_req.marker, &mut seen_marker_values);
+        }
+        for &marker in omitted_markers {
+            add_marker_params_from_tree(marker, &mut seen_marker_values);
         }
 
         // Generate the final marker expression as a conjunction of
@@ -448,13 +449,13 @@ impl From<ResolverOutput> for uv_distribution_types::Resolution {
                     transformed.add_node(Node::Dist {
                         dist: dist.dist.clone(),
                         hashes: dist.hashes.clone(),
-                        install: true,
                     }),
                 );
             }
         }
 
         // Re-add the edges to the reduced graph.
+        let mut direct = FxHashSet::default();
         for edge in graph.edge_indices() {
             let (source, target) = graph.edge_endpoints(edge).unwrap();
 
@@ -462,6 +463,7 @@ impl From<ResolverOutput> for uv_distribution_types::Resolution {
                 (ResolutionGraphNode::Root, ResolutionGraphNode::Dist(target_dist)) => {
                     let target = inverse[&target_dist.name()];
                     transformed.update_edge(root, target, Edge::Prod);
+                    direct.insert(target);
                 }
                 (
                     ResolutionGraphNode::Dist(source_dist),
@@ -486,6 +488,6 @@ impl From<ResolverOutput> for uv_distribution_types::Resolution {
             }
         }
 
-        Self::new(transformed).with_diagnostics(diagnostics)
+        Self::new(transformed, direct).with_diagnostics(diagnostics)
     }
 }

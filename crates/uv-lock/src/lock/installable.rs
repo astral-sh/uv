@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
+use std::iter;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -26,6 +27,14 @@ use crate::lock::{
     SelectedDependency, TagPolicy,
 };
 use crate::{Lock, LockError};
+
+/// Keep the package identity for tracing dependencies through an excluded node.
+fn excluded_node(package: &Package) -> Node {
+    Node::Excluded {
+        name: package.name().clone(),
+        version: package.version().cloned(),
+    }
+}
 
 fn newly_activated_extras<'lock>(
     dep: &'lock Dependency,
@@ -156,7 +165,7 @@ pub trait Installable<'lock> {
             &roots,
             group_root,
             true,
-            DependencySelectionContext::None,
+            None,
             marker_env,
             tags,
             extras,
@@ -191,38 +200,7 @@ pub trait Installable<'lock> {
             dist: Arc::new(dist),
             version,
         };
-        Ok(Node::Dist {
-            dist,
-            hashes,
-            install: true,
-        })
-    }
-
-    /// Create a non-installable [`Node`] from a [`Package`].
-    fn non_installable_node(
-        &self,
-        package: &Package,
-        tags: &Tags,
-        marker_env: &ResolverMarkerEnvironment,
-    ) -> Result<Node, LockError> {
-        let HashedDist { dist, .. } = package.to_dist(
-            self.install_path(),
-            TagPolicy::Preferred(tags),
-            &BuildOptions::default(),
-            marker_env,
-            FirstParty::No,
-        )?;
-        let version = package.version().cloned();
-        let dist = ResolvedDist::Installable {
-            dist: Arc::new(dist),
-            version,
-        };
-        let hashes = package.hashes();
-        Ok(Node::Dist {
-            dist,
-            hashes,
-            install: false,
-        })
+        Ok(Node::Dist { dist, hashes })
     }
 
     /// Convert a lockfile entry to a graph [`Node`].
@@ -241,7 +219,7 @@ pub trait Installable<'lock> {
         ) {
             self.installable_node(package, tags, marker_env, build_options)
         } else {
-            self.non_installable_node(package, tags, marker_env)
+            Ok(excluded_node(package))
         }
     }
 }
@@ -257,7 +235,7 @@ trait InstallableExt<'lock>: Installable<'lock> {
         roots: &[&Package],
         group_root: Option<&Package>,
         include_manifest: bool,
-        selection_context: DependencySelectionContext<'lock>,
+        selected_dependency: Option<&SelectedDependency<'lock>>,
         marker_env: &ResolverMarkerEnvironment,
         tags: &Tags,
         extras: &ExtrasSpecificationWithDefaults,
@@ -280,7 +258,12 @@ trait InstallableExt<'lock>: Installable<'lock> {
         let mut dependencies_for_conflict_validation = vec![];
 
         let root = petgraph.add_node(Node::Root);
+        let mut direct = FxHashSet::default();
 
+        let selection_context = selected_dependency.map_or(
+            DependencySelectionContext::None,
+            SelectedDependency::context,
+        );
         match selection_context {
             DependencySelectionContext::None => {}
             DependencySelectionContext::Production(project) => {
@@ -349,7 +332,7 @@ trait InstallableExt<'lock>: Installable<'lock> {
                 if root_kind == InstallableRootKind::Production && groups.prod() {
                     self.package_to_node(dist, tags, build_options, install_options, marker_env)?
                 } else {
-                    self.non_installable_node(dist, tags, marker_env)?
+                    excluded_node(dist)
                 },
             );
             inverse[package_index.0] = Some(index);
@@ -362,8 +345,16 @@ trait InstallableExt<'lock>: Installable<'lock> {
         }
 
         // Add the workspace dependencies to the queue.
+        let mut projects = FxHashSet::default();
         for (dist, package_index, index, root_kind) in initialized_roots {
+            // When a workspace member is selected as a tool, its dependencies are transitive.
+            let is_project = selected_dependency.is_none() && self.lock().is_workspace_member(dist);
             if root_kind == InstallableRootKind::Production && groups.prod() {
+                direct.insert(index);
+                if is_project {
+                    projects.insert(package_index);
+                }
+
                 // Push its dependencies onto the queue.
                 queue.push_back((package_index, None));
                 add_reachability(
@@ -430,7 +421,7 @@ trait InstallableExt<'lock>: Installable<'lock> {
                         // member. If it was omitted due to, e.g., `--only-dev`, but is itself
                         // referenced as a development dependency, then we need to re-enable it.
                         let node = &mut petgraph[index];
-                        if !groups.prod() || matches!(node, Node::Dist { install: false, .. }) {
+                        if !groups.prod() || matches!(node, Node::Excluded { .. }) {
                             *node = self.package_to_node(
                                 dep_dist,
                                 tags,
@@ -452,6 +443,9 @@ trait InstallableExt<'lock>: Installable<'lock> {
                     // satisfied, so we can safely drop the conflict marker.
                     Edge::Dev(group.clone()),
                 );
+                if is_project {
+                    direct.insert(dep_index);
+                }
 
                 // Persist any self-extras activated by this group dependency (e.g., a group
                 // that references `pkg[extra]`). Without this, conflict markers on transitive
@@ -494,70 +488,7 @@ trait InstallableExt<'lock>: Installable<'lock> {
                 let root_name = &dependency.name;
                 let dist = self
                     .lock()
-                    .find_by_markers(root_name, marker_env)
-                    .map_err(|_| LockErrorKind::MultipleRootPackages {
-                        name: root_name.clone(),
-                    })?
-                    .ok_or_else(|| LockErrorKind::MissingRootPackage {
-                        name: root_name.clone(),
-                    })?;
-
-                // Add the package to the graph.
-                let package_index = self.lock().by_id[&dist.id];
-                let index = petgraph.add_node(if groups.prod() {
-                    self.package_to_node(dist, tags, build_options, install_options, marker_env)?
-                } else {
-                    self.non_installable_node(dist, tags, marker_env)?
-                });
-                inverse[package_index.0] = Some(index);
-
-                // Add the edge.
-                petgraph.add_edge(root, index, Edge::Prod);
-
-                // Push its dependencies on the queue.
-                add_reachability(
-                    &mut conflict_reachability,
-                    (package_index, None),
-                    UniversalMarker::TRUE,
-                );
-                if seen.insert((package_index, None)) {
-                    queue.push_back((package_index, None));
-                }
-                for extra in &dependency.extras {
-                    add_reachability(
-                        &mut conflict_reachability,
-                        (package_index, Some(extra)),
-                        UniversalMarker::TRUE,
-                    );
-                    if seen.insert((package_index, Some(extra))) {
-                        queue.push_back((package_index, Some(extra)));
-                    }
-                }
-            }
-
-            // Add any dependency groups that are exclusive to the workspace root (e.g., dev
-            // dependencies in non-project workspace roots).
-            for (group, dependency) in self
-                .lock()
-                .dependency_groups()
-                .iter()
-                .filter_map(|(group, deps)| {
-                    if self.includes_group(None, group, groups) {
-                        Some(deps.iter().map(move |dep| (group, dep)))
-                    } else {
-                        None
-                    }
-                })
-                .flatten()
-            {
-                if !dependency.marker.evaluate(marker_env, &[]) {
-                    continue;
-                }
-
-                let root_name = &dependency.name;
-                let dist = self
-                    .lock()
-                    .find_by_markers(root_name, marker_env)
+                    .find_by_markers(root_name, |marker| marker.evaluate_no_extras(marker_env))
                     .map_err(|_| LockErrorKind::MultipleRootPackages {
                         name: root_name.clone(),
                     })?
@@ -569,47 +500,26 @@ trait InstallableExt<'lock>: Installable<'lock> {
                 let package_index = self.lock().by_id[&dist.id];
                 let index = match inverse[package_index.0] {
                     None => {
-                        let index = petgraph.add_node(self.package_to_node(
-                            dist,
-                            tags,
-                            build_options,
-                            install_options,
-                            marker_env,
-                        )?);
-                        inverse[package_index.0] = Some(index);
-                        index
-                    }
-                    Some(index) => {
-                        // Critically, if the package is already in the graph, then it's a workspace
-                        // member. If it was omitted due to, e.g., `--only-dev`, but is itself
-                        // referenced as a development dependency, then we need to re-enable it.
-                        let node = &mut petgraph[index];
-                        if !groups.prod() {
-                            *node = self.package_to_node(
+                        let index = petgraph.add_node(if groups.prod() {
+                            self.package_to_node(
                                 dist,
                                 tags,
                                 build_options,
                                 install_options,
                                 marker_env,
-                            )?;
-                        }
+                            )?
+                        } else {
+                            excluded_node(dist)
+                        });
+                        inverse[package_index.0] = Some(index);
                         index
                     }
+                    Some(index) => index,
                 };
 
                 // Add the edge.
-                petgraph.add_edge(root, index, Edge::Dev(group.clone()));
-
-                // Persist any self-extras activated by this group dependency. Mirrors the
-                // handling in the package-level `dependency_groups` loop above; without this,
-                // conflict markers on transitive dependencies gated by the activated extra
-                // would not evaluate to `true` during the graph traversals below.
-                for extra in &dependency.extras {
-                    let key = (&dist.id.name, extra);
-                    if !activated_extras.contains(&key) {
-                        activated_extras.push(key);
-                    }
-                }
+                petgraph.add_edge(root, index, Edge::Prod);
+                direct.insert(index);
 
                 // Push its dependencies on the queue.
                 add_reachability(
@@ -632,6 +542,14 @@ trait InstallableExt<'lock>: Installable<'lock> {
                 }
             }
         }
+
+        let root_groups = self
+            .lock()
+            .dependency_groups()
+            .iter()
+            .filter(|(group, _)| include_manifest && self.includes_group(None, group, groups))
+            .flat_map(|(group, deps)| deps.iter().map(move |dep| (group, dep)))
+            .filter(|(_, dependency)| dependency.marker.evaluate(marker_env, &[]));
 
         // Below, we traverse the dependency graph in a breadth first manner
         // twice. It's only in the second traversal that we actually build
@@ -666,6 +584,34 @@ trait InstallableExt<'lock>: Installable<'lock> {
                 activated_extras.iter().copied().collect();
             let mut queue = queue.clone();
             let mut reachability = conflict_reachability;
+
+            // Root groups can activate extras and also depend on which extras are active.
+            // Follow each candidate under its fork marker during discovery, then select
+            // the concrete package once all activated extras are known.
+            for (_, dependency) in root_groups.clone() {
+                for extra in &dependency.extras {
+                    let key = (&dependency.name, extra);
+                    if activated_extras_set.insert(key) {
+                        activated_extras.push(key);
+                    }
+                }
+                for package in self.lock().packages_for_name(&dependency.name) {
+                    // A root group can require a workspace member even with `--only-group`.
+                    if self.lock().is_workspace_member(package)
+                        && !activated_projects.contains(&package.name())
+                    {
+                        activated_projects.push(package.name());
+                    }
+                    let index = self.lock().by_id[&package.id];
+                    let marker = package.fork_marker();
+                    for extra in iter::once(None).chain(dependency.extras.iter().map(Some)) {
+                        if add_reachability(&mut reachability, (index, extra), marker) {
+                            queue.push_back((index, extra));
+                        }
+                    }
+                }
+            }
+
             while let Some((package_index, extra)) = queue.pop_front() {
                 let package = self.lock().package(package_index);
                 let Some(parent_reachability) = reachability.get(&(package_index, extra)).copied()
@@ -751,8 +697,69 @@ trait InstallableExt<'lock>: Installable<'lock> {
             activated_groups.iter().copied(),
         );
 
+        // Add dependency groups defined on a non-project workspace root.
+        for (group, dependency) in root_groups {
+            let root_name = &dependency.name;
+            let dist = self
+                .lock()
+                .find_by_markers(root_name, |marker| {
+                    marker.evaluate_activated(marker_env, &activated)
+                })
+                .map_err(|_| LockErrorKind::MultipleRootPackages {
+                    name: root_name.clone(),
+                })?
+                .ok_or_else(|| LockErrorKind::MissingRootPackage {
+                    name: root_name.clone(),
+                })?;
+
+            // Add the package to the graph.
+            let package_index = self.lock().by_id[&dist.id];
+            let index = match inverse[package_index.0] {
+                None => {
+                    let index = petgraph.add_node(self.package_to_node(
+                        dist,
+                        tags,
+                        build_options,
+                        install_options,
+                        marker_env,
+                    )?);
+                    inverse[package_index.0] = Some(index);
+                    index
+                }
+                Some(index) => {
+                    // Re-enable workspace members requested by a group under `--only-group`.
+                    if !groups.prod() {
+                        petgraph[index] = self.package_to_node(
+                            dist,
+                            tags,
+                            build_options,
+                            install_options,
+                            marker_env,
+                        )?;
+                    }
+                    index
+                }
+            };
+
+            petgraph.add_edge(root, index, Edge::Dev(group.clone()));
+            direct.insert(index);
+
+            if seen.insert((package_index, None)) {
+                queue.push_back((package_index, None));
+            }
+            for extra in &dependency.extras {
+                if seen.insert((package_index, Some(extra))) {
+                    queue.push_back((package_index, Some(extra)));
+                }
+            }
+        }
+
         while let Some((package_index, extra)) = queue.pop_front() {
             let package = self.lock().package(package_index);
+            // Another package can activate an extra on a selected project. Only the
+            // project's own selected extras contribute direct dependencies.
+            let is_direct = projects.contains(&package_index)
+                && extra.is_none_or(|extra| extras.contains(extra));
             for dep in package_dependencies(package, extra) {
                 if validate_conflicts && dep.complexified_marker.has_conflict_marker() {
                     dependencies_for_conflict_validation.push((package, dep));
@@ -780,7 +787,7 @@ trait InstallableExt<'lock>: Installable<'lock> {
                         index
                     }
                     Some(index) => {
-                        if matches!(&petgraph[index], Node::Dist { install: false, .. }) {
+                        if matches!(&petgraph[index], Node::Excluded { .. }) {
                             petgraph[index] = self.package_to_node(
                                 dep_dist,
                                 tags,
@@ -804,6 +811,9 @@ trait InstallableExt<'lock>: Installable<'lock> {
                         Edge::Prod
                     },
                 );
+                if is_direct {
+                    direct.insert(dep_index);
+                }
 
                 // Push its dependencies on the queue.
                 if seen.insert((dep.index, None)) {
@@ -873,7 +883,7 @@ trait InstallableExt<'lock>: Installable<'lock> {
             }
         }
 
-        Ok(Resolution::new(petgraph))
+        Ok(Resolution::new(petgraph, direct))
     }
 }
 
@@ -946,7 +956,7 @@ impl Lock {
             &[package],
             None,
             false,
-            dependency.context(),
+            Some(dependency),
             marker_env,
             tags,
             &extras,
@@ -1011,7 +1021,7 @@ impl Lock {
             &concrete_roots,
             None,
             false,
-            DependencySelectionContext::None,
+            None,
             marker_env,
             tags,
             extras,
@@ -1029,6 +1039,7 @@ mod tests {
     use std::str::FromStr;
     use std::sync::LazyLock;
 
+    use indoc::formatdoc;
     use petgraph::visit::EdgeRef;
     use uv_configuration::{DependencyGroups, ExtrasSpecification};
     use uv_distribution_types::Name;
@@ -1390,16 +1401,15 @@ provides-extras = ["cli"]
     #[test]
     fn unrelated_packages_do_not_change_dependency_identity() {
         let original = lock();
-        let input = format!(
-            "{}\n{}",
-            original.to_toml().expect("valid lock TOML"),
-            r#"
-[[package]]
-name = "aaa-unrelated"
-version = "1.0.0"
-source = { registry = "https://example.com/simple" }
-"#
-        );
+        let original_toml = original.to_toml().expect("valid lock TOML");
+        let input = formatdoc! {r#"
+            {original_toml}
+
+            [[package]]
+            name = "aaa-unrelated"
+            version = "1.0.0"
+            source = {{ registry = "https://example.com/simple" }}
+        "#};
         let extended = Lock::from_toml(&input).expect("valid extended lock");
         let original_root = package(&original, "root-a", "1.0.0");
         let extended_root = package(&extended, "root-a", "1.0.0");
@@ -1458,12 +1468,15 @@ source = { registry = "https://example.com/simple" }
             .node_weights()
             .map(|node| match node {
                 Node::Root => "root".to_string(),
-                Node::Dist {
-                    dist,
-                    hashes,
-                    install,
-                } => format!(
-                    "{}=={} (install: {install}, hashes: {})",
+                Node::Excluded { name, version } => format!(
+                    "{name}=={} (install: false)",
+                    version
+                        .as_ref()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| "<dynamic>".to_string())
+                ),
+                Node::Dist { dist, hashes } => format!(
+                    "{}=={} (install: true, hashes: {})",
                     dist.name(),
                     dist.version()
                         .map(ToString::to_string)
@@ -1546,7 +1559,7 @@ source = { registry = "https://example.com/simple" }
             &[project],
             Some(group_root),
             false,
-            DependencySelectionContext::None,
+            None,
             &DARWIN_MARKERS,
             &TAGS,
             &extras,
@@ -1559,6 +1572,11 @@ source = { registry = "https://example.com/simple" }
         assert!(
             resolution
                 .distributions()
+                .any(|distribution| distribution.name() == group_root.name())
+        );
+        assert!(
+            !resolution
+                .direct_dependencies()
                 .any(|distribution| distribution.name() == group_root.name())
         );
     }

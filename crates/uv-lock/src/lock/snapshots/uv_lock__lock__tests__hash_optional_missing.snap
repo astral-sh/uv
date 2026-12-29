@@ -6,6 +6,7 @@ Ok(
     Lock {
         version: 1,
         revision: 0,
+        requires_preview_features: {},
         fork_markers: [],
         conflicts: Conflicts(
             [],
@@ -99,8 +100,10 @@ Ok(
                 dependencies: [],
                 optional_dependencies: {},
                 dependency_groups: {},
+                default_groups: None,
+                group_requires_python: {},
                 metadata: PackageMetadata {
-                    requires_dist: {},
+                    requires_dist: [],
                     provides_extra: [],
                     dependency_groups: {},
                 },
@@ -125,8 +128,11 @@ Ok(
                 0,
             ),
         },
+        workspace_members: {},
         manifest: ResolverManifest {
             members: {},
+            default_groups: None,
+            group_requires_python: {},
             requirements: {},
             dependency_groups: {},
             constraints: {},

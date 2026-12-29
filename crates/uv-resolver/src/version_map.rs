@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::Bound;
-use std::ops::RangeBounds;
+use std::ops::{Range, RangeBounds};
 use std::sync::OnceLock;
 
 use jiff::Timestamp;
@@ -11,18 +11,22 @@ use uv_client::{FlatIndexEntry, OwnedArchive, SimpleDetailMetadata, VersionFiles
 use uv_configuration::BuildOptions;
 use uv_distribution_filename::{DistFilename, SourceDistFilename, WheelFilename};
 use uv_distribution_types::{
-    HashComparison, IncompatibleSource, IncompatibleWheel, IndexUrl, MinimumLibcVersion,
-    PrioritizedDist, RegistryBuiltWheel, RegistrySourceDist, RequiresPython,
-    SourceDistCompatibility, WheelCompatibility,
+    IndexEntryFilename, IndexRoute, IndexUrl, MinimumLibcVersion, ProxyIndexError,
+    RegistryBuiltWheel, RegistrySourceDist, RequiresPython,
 };
 use uv_normalize::PackageName;
 use uv_pep440::Version;
 use uv_platform_tags::{IncompatibleTag, TagCompatibility, Tags};
+use uv_preview::PreviewFeature;
 use uv_pypi_types::{HashDigest, ResolutionMetadata, Yanked};
 use uv_types::HashStrategy;
 use uv_warnings::warn_user_once;
 
 use crate::flat_index::FlatDistributions;
+use crate::prioritized_distribution::{
+    HashComparison, IncompatibleSource, IncompatibleWheel, PrioritizedDist, RegistryVariantsJson,
+    SourceDistCompatibility, WheelCompatibility,
+};
 use crate::yanks::AllowedYanks;
 
 /// A map from versions to distributions.
@@ -46,7 +50,7 @@ impl VersionMap {
     pub(crate) fn from_simple_metadata(
         simple_metadata: OwnedArchive<SimpleDetailMetadata>,
         package_name: &PackageName,
-        index: IndexUrl,
+        index_route: IndexRoute,
         tags: Option<Tags>,
         requires_python: RequiresPython,
         allowed_yanks: AllowedYanks,
@@ -63,6 +67,10 @@ impl VersionMap {
         // from a `VersionFiles` to a PrioritizedDist for each version
         // isn't done until that specific version is requested.
         for (datum_index, datum) in simple_metadata.iter().enumerate() {
+            // Index metadata alone does not provide an installable distribution.
+            if datum.files.wheels.is_empty() && datum.files.source_dists.is_empty() {
+                continue;
+            }
             let version = rkyv::deserialize::<Version, rkyv::rancor::Error>(&datum.version)
                 .expect("archived version always deserializes");
 
@@ -98,7 +106,8 @@ impl VersionMap {
                 simple_metadata,
                 no_binary: build_options.no_binary_package(package_name),
                 no_build: build_options.no_build_package(package_name),
-                index,
+                index_route,
+                proxy_mapping_error: OnceLock::new(),
                 tags,
                 allowed_yanks,
                 hasher,
@@ -106,6 +115,7 @@ impl VersionMap {
                 included_version_cutoff,
                 available_version_cutoff,
                 minimum_libc_version,
+                included: OnceLock::new(),
             }),
         }
     }
@@ -170,8 +180,33 @@ impl VersionMap {
     pub(crate) fn index(&self) -> Option<&IndexUrl> {
         match &self.inner {
             VersionMapInner::Eager(_) => None,
-            VersionMapInner::Lazy(lazy) => Some(&lazy.index),
+            VersionMapInner::Lazy(lazy) => Some(lazy.index_route.canonical()),
         }
+    }
+
+    /// Return an example of a wheel name rejected by this index.
+    pub(crate) fn mismatched_wheel_name(&self) -> Option<PackageName> {
+        match &self.inner {
+            VersionMapInner::Eager(_) => None,
+            VersionMapInner::Lazy(lazy) => lazy.simple_metadata.mismatched_wheel_name(),
+        }
+    }
+
+    /// Return any proxy artifact mapping error encountered during lazy materialization.
+    fn proxy_mapping_error(&self) -> Option<ProxyIndexError> {
+        match &self.inner {
+            VersionMapInner::Eager(_) => None,
+            VersionMapInner::Lazy(lazy) => lazy.proxy_mapping_error.get().cloned(),
+        }
+    }
+
+    /// Propagate proxy mapping errors through the existing typed client error chain.
+    pub(crate) fn check_proxy_mapping_errors(maps: &[Self]) -> Result<(), uv_client::Error> {
+        if let Some(error) = maps.iter().find_map(Self::proxy_mapping_error) {
+            return Err(uv_client::ErrorKind::ProxyIndex(error).into());
+        }
+
+        Ok(())
     }
 
     /// Return the included-version cutoff for this version map, if any.
@@ -205,17 +240,12 @@ impl VersionMap {
                         },
                     ))
                 }
-                VersionMapInner::Lazy(ref lazy) => {
-                    either::Either::Right(lazy.map.get(version).into_iter().map(move |entry| {
-                        let version_map_dist = VersionMapDistHandle {
-                            inner: VersionMapDistHandleInner::Lazy {
-                                lazy,
-                                dist: &entry.dist,
-                            },
-                        };
-                        (&entry.version, version_map_dist)
-                    }))
-                }
+                VersionMapInner::Lazy(ref lazy) => either::Either::Right(
+                    lazy.map
+                        .get(version)
+                        .into_iter()
+                        .map(move |entry| lazy.handle(entry)),
+                ),
             })
         } else {
             either::Either::Right(match self.inner {
@@ -229,19 +259,12 @@ impl VersionMap {
                         },
                     ))
                 }
-                VersionMapInner::Lazy(ref lazy) => {
-                    either::Either::Right(lazy.map.range(BoundingRange::from(range)).iter().map(
-                        |entry| {
-                            let version_map_dist = VersionMapDistHandle {
-                                inner: VersionMapDistHandleInner::Lazy {
-                                    lazy,
-                                    dist: &entry.dist,
-                                },
-                            };
-                            (&entry.version, version_map_dist)
-                        },
-                    ))
-                }
+                VersionMapInner::Lazy(ref lazy) => either::Either::Right(
+                    lazy.map
+                        .range(BoundingRange::from(range))
+                        .iter()
+                        .map(move |entry| lazy.handle(entry)),
+                ),
             })
         }
     }
@@ -255,7 +278,15 @@ impl VersionMap {
         &self,
         range: &Ranges<Version>,
     ) -> impl DoubleEndedIterator<Item = (&Version, VersionMapDistHandle<'_>)> {
-        self.iter(range).filter(|(_, dist)| dist.is_included())
+        if range.as_singleton().is_none()
+            && let VersionMapInner::Lazy(lazy) = &self.inner
+            && let Some(included) = lazy.included.get()
+            && let Some(entries) = included.for_selection(&lazy.map, BoundingRange::from(range))
+        {
+            either::Either::Right(entries.map(move |entry| lazy.handle(entry)))
+        } else {
+            either::Either::Left(self.iter(range).filter(|(_, dist)| dist.is_included()))
+        }
     }
 
     /// Return the [`Hashes`] for the given version, if any.
@@ -436,6 +467,10 @@ impl VersionMapLazyIndex {
     }
 
     fn range(&self, range: BoundingRange<'_>) -> &[VersionMapLazyEntry] {
+        self.entries.get(self.bounds(range)).unwrap_or_default()
+    }
+
+    fn bounds(&self, range: BoundingRange<'_>) -> Range<usize> {
         let start = match range.min {
             Bound::Included(version) => self
                 .entries
@@ -454,7 +489,7 @@ impl VersionMapLazyIndex {
                 .partition_point(|entry| entry.version < *version),
             Bound::Unbounded => self.entries.len(),
         };
-        self.entries.get(start..end).unwrap_or_default()
+        start..end
     }
 
     fn len(&self) -> usize {
@@ -485,8 +520,10 @@ struct VersionMapLazy {
     no_binary: bool,
     /// When true, source dists aren't allowed.
     no_build: bool,
-    /// The URL of the index where this package came from.
-    index: IndexUrl,
+    /// The validated route from the canonical index to its physical endpoint.
+    index_route: IndexRoute,
+    /// The first invalid proxy artifact encountered during lazy materialization.
+    proxy_mapping_error: OnceLock<ProxyIndexError>,
     /// The set of compatibility tags that determines whether a wheel is usable
     /// in the current environment.
     tags: Option<Tags>,
@@ -503,9 +540,100 @@ struct VersionMapLazy {
     requires_python: RequiresPython,
     /// The libc baselines required during universal resolution.
     minimum_libc_version: Option<MinimumLibcVersion>,
+    /// Populated when widening needs the complete set of included versions.
+    included: OnceLock<IncludedReleases>,
+}
+
+/// A registry artifact paired with its already-evaluated selection compatibility.
+enum RegistryFileCandidate {
+    Wheel(WheelFilename, WheelCompatibility),
+    Source(SourceDistFilename, SourceDistCompatibility),
+}
+
+impl RegistryFileCandidate {
+    fn is_compatible(&self) -> bool {
+        match self {
+            Self::Wheel(_, compatibility) => compatibility.is_compatible(),
+            Self::Source(_, compatibility) => compatibility.is_compatible(),
+        }
+    }
+}
+
+/// Which resolver operations can use the positions in [`IncludedReleases`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CacheUsage {
+    /// Selection must still visit an excluded release to warn about an undated file.
+    WideningOnly,
+    /// Selection can skip all excluded releases without suppressing a warning.
+    WideningAndSelection,
+}
+
+/// The releases that pass the upload-time cutoff for range widening.
+#[derive(Debug)]
+enum IncludedReleases {
+    /// Every release qualifies, so the version map already contains exactly the releases we need.
+    All,
+    /// At least one release was excluded. The positions refer to the full version map.
+    Filtered {
+        positions: Box<[usize]>,
+        usage: CacheUsage,
+    },
+}
+
+impl IncludedReleases {
+    /// Return the candidates in the range, or `None` if selection must check for undated files.
+    fn for_selection<'a>(
+        &'a self,
+        map: &'a VersionMapLazyIndex,
+        range: BoundingRange<'_>,
+    ) -> Option<impl DoubleEndedIterator<Item = &'a VersionMapLazyEntry>> {
+        match self {
+            Self::All => Some(either::Either::Left(map.range(range).iter())),
+            Self::Filtered {
+                usage: CacheUsage::WideningOnly,
+                ..
+            } => None,
+            Self::Filtered {
+                positions,
+                usage: CacheUsage::WideningAndSelection,
+            } => {
+                let bounds = map.bounds(range);
+                let start = positions.partition_point(|i| *i < bounds.start);
+                let end = positions.partition_point(|i| *i < bounds.end);
+                let selected = positions.get(start..end).unwrap_or_default();
+                Some(either::Either::Right(
+                    selected.iter().map(|i| &map.entries[*i]),
+                ))
+            }
+        }
+    }
+}
+
+/// How an upload-time cutoff applies to a single file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileInclusion {
+    /// The file predates the cutoff. The availability cutoff also admits undated files.
+    Included,
+    /// The file was uploaded at or after the cutoff.
+    TooNew,
+    /// `--exclude-newer` rejects the file because the index omitted its upload time.
+    MissingUploadTime,
 }
 
 impl VersionMapLazy {
+    fn handle<'a>(
+        &'a self,
+        entry: &'a VersionMapLazyEntry,
+    ) -> (&'a Version, VersionMapDistHandle<'a>) {
+        let dist = VersionMapDistHandle {
+            inner: VersionMapDistHandleInner::Lazy {
+                lazy: self,
+                dist: &entry.dist,
+            },
+        };
+        (&entry.version, dist)
+    }
+
     /// Returns the registry-provided metadata for the given version, if it exists.
     fn get_metadata(&self, version: &Version) -> Option<ResolutionMetadata> {
         let archived = self
@@ -525,47 +653,80 @@ impl VersionMapLazy {
         self.get_lazy(&self.map.get(version)?.dist)
     }
 
+    fn upload_time_cutoff_ms(&self) -> Option<i64> {
+        self.included_version_cutoff
+            .or(self.available_version_cutoff)
+            .map(Timestamp::as_millisecond)
+    }
+
+    /// Apply the cutoff to each wheel and source distribution without deserializing them.
+    fn file_inclusions(
+        &self,
+        simple: &SimplePrioritizedDist,
+        cutoff: i64,
+    ) -> impl Iterator<Item = FileInclusion> {
+        self.simple_metadata
+            .datum(simple.datum_index)
+            .into_iter()
+            .flat_map(|datum| {
+                let files = &datum.files;
+                files.wheels.iter().chain(files.source_dists.iter())
+            })
+            .map(move |file| match file.upload_time_utc_ms() {
+                Some(time) if time >= cutoff => FileInclusion::TooNew,
+                None if self.included_version_cutoff.is_some() => FileInclusion::MissingUploadTime,
+                _ => FileInclusion::Included,
+            })
+    }
+
     /// Returns an iterator over the versions with at least one file within the exclude-newer
     /// cutoffs, without materializing the distributions.
     fn included_versions(&self) -> impl DoubleEndedIterator<Item = &Version> {
-        self.map.entries.iter().filter_map(move |entry| {
-            let included = match (&entry.dist.flat, &entry.dist.simple) {
-                // Flat index files have no upload times and bypass the cutoffs.
-                (Some(_), _) => true,
-                (None, Some(simple)) => self.any_file_included(simple),
-                (None, None) => false,
-            };
-            included.then_some(&entry.version)
-        })
+        let Some(cutoff) = self.upload_time_cutoff_ms() else {
+            return either::Either::Left(self.map.keys());
+        };
+        match self.included.get_or_init(|| self.included_releases(cutoff)) {
+            IncludedReleases::All => either::Either::Left(self.map.keys()),
+            IncludedReleases::Filtered { positions, .. } => {
+                either::Either::Right(positions.iter().map(|i| &self.map.entries[*i].version))
+            }
+        }
     }
 
-    /// Returns whether at least one file keeps this version inside the candidate universe.
-    ///
-    /// This mirrors the per-file cutoff handling in [`Self::get_simple`] without materializing the
-    /// distribution, including the two cutoff modes' distinct handling of missing upload times.
-    fn any_file_included(&self, simple: &SimplePrioritizedDist) -> bool {
-        if self.included_version_cutoff.is_none() && self.available_version_cutoff.is_none() {
-            return true;
-        }
-        let Some(datum) = self.simple_metadata.datum(simple.datum_index) else {
-            return false;
+    /// Allocate positions only after the first exclusion. Earlier releases form a contiguous
+    /// prefix, so we can recover their positions without rechecking their files.
+    fn included_releases(&self, cutoff: i64) -> IncludedReleases {
+        let mut usage = CacheUsage::WideningAndSelection;
+        let mut is_included = |entry: &VersionMapLazyEntry| {
+            // Flat-index files bypass both upload-time cutoffs.
+            if entry.dist.flat.is_some() {
+                return true;
+            }
+            let Some(simple) = &entry.dist.simple else {
+                return false;
+            };
+            let mut has_undated_file = false;
+            for inclusion in self.file_inclusions(simple, cutoff) {
+                match inclusion {
+                    FileInclusion::Included => return true,
+                    FileInclusion::TooNew => {}
+                    FileInclusion::MissingUploadTime => has_undated_file = true,
+                }
+            }
+            if has_undated_file {
+                usage = CacheUsage::WideningOnly;
+            }
+            false
         };
-        let files = &datum.files;
-        files
-            .wheels
-            .iter()
-            .chain(files.source_dists.iter())
-            .any(|file| {
-                let upload_time = file.upload_time_utc_ms();
-                let excluded = if let Some(cutoff) = &self.included_version_cutoff {
-                    upload_time.is_none_or(|t| t >= cutoff.as_millisecond())
-                } else if let Some(cutoff) = &self.available_version_cutoff {
-                    upload_time.is_some_and(|t| t >= cutoff.as_millisecond())
-                } else {
-                    false
-                };
-                !excluded
-            })
+
+        let mut entries = self.map.entries.iter().enumerate();
+        let Some((first_excluded, _)) = entries.find(|(_, entry)| !is_included(entry)) else {
+            return IncludedReleases::All;
+        };
+        let positions = (0..first_excluded)
+            .chain(entries.filter_map(|(i, entry)| is_included(entry).then_some(i)))
+            .collect();
+        IncludedReleases::Filtered { positions, usage }
     }
 
     /// Returns whether a version should be materialized during candidate selection.
@@ -573,24 +734,13 @@ impl VersionMapLazy {
     /// Missing upload times are retained here, even for `included_version_cutoff`, since
     /// materializing them is what emits the corresponding `exclude-newer` warning.
     fn any_file_materializable(&self, simple: &SimplePrioritizedDist) -> bool {
-        let Some(cutoff) = self
-            .included_version_cutoff
-            .as_ref()
-            .or(self.available_version_cutoff.as_ref())
-        else {
+        let Some(cutoff) = self.upload_time_cutoff_ms() else {
             return true;
         };
-        let Some(datum) = self.simple_metadata.datum(simple.datum_index) else {
-            return false;
-        };
-        datum
-            .files
-            .wheels
-            .iter()
-            .chain(datum.files.source_dists.iter())
-            .any(|file| {
-                file.upload_time_utc_ms()
-                    .is_none_or(|upload_time| upload_time < cutoff.as_millisecond())
+        self.file_inclusions(simple, cutoff)
+            .any(|inclusion| match inclusion {
+                FileInclusion::Included | FileInclusion::MissingUploadTime => true,
+                FileInclusion::TooNew => false,
             })
     }
 
@@ -627,7 +777,22 @@ impl VersionMapLazy {
             )
             .expect("archived version files always deserializes");
             let mut priority_dist = init.cloned().unwrap_or_default();
-            for (filename, file) in files.all(&self.package_name) {
+            for (filename, file) in files.all_entries(&self.package_name) {
+                let filename = match filename {
+                    IndexEntryFilename::DistFilename(filename) => filename,
+                    IndexEntryFilename::VariantJson(filename) => {
+                        if !priority_dist.variants_json().iter().any(|variants_json| {
+                            &variants_json.index == self.index_route.canonical()
+                        }) {
+                            priority_dist.insert_variants_json(RegistryVariantsJson {
+                                filename,
+                                file,
+                                index: self.index_route.canonical().clone(),
+                            });
+                        }
+                        continue;
+                    }
+                };
                 // Support resolving as if it were an earlier timestamp, at least as long files have
                 // upload time information.
                 let (excluded, upload_time) = if let Some(included_version_cutoff) =
@@ -645,7 +810,7 @@ impl VersionMapLazy {
                         }
                         None => {
                             warn_user_once!(
-                                "{} is missing an upload date, but user provided: {included_version_cutoff}",
+                                "`{}` is missing an upload date, but user provided: {included_version_cutoff}",
                                 file.filename,
                             );
                             (true, None)
@@ -672,7 +837,7 @@ impl VersionMapLazy {
                 // Prioritize amongst all available files.
                 let yanked = file.yanked.as_deref();
                 let hashes = file.hashes.clone();
-                match filename {
+                let candidate = match filename {
                     DistFilename::WheelFilename(filename) => {
                         let compatibility = self.wheel_compatibility(
                             &filename,
@@ -683,18 +848,7 @@ impl VersionMapLazy {
                             excluded,
                             upload_time,
                         );
-                        let dist = RegistryBuiltWheel {
-                            filename,
-                            file: Box::new(file),
-                            index: self.index.clone(),
-                            size_is_authoritative: false,
-                        };
-                        priority_dist.insert_built(
-                            dist,
-                            hashes,
-                            compatibility,
-                            self.minimum_libc_version,
-                        );
+                        RegistryFileCandidate::Wheel(filename, compatibility)
                     }
                     DistFilename::SourceDistFilename(filename) => {
                         let compatibility = self.source_dist_compatibility(
@@ -704,12 +858,49 @@ impl VersionMapLazy {
                             excluded,
                             upload_time,
                         );
+                        RegistryFileCandidate::Source(filename, compatibility)
+                    }
+                };
+
+                let file = match self.index_route.canonicalize_file(file) {
+                    Ok(file) => file,
+                    Err(error) => {
+                        // Files that cannot be selected do not need a valid proxy artifact URL.
+                        if !candidate.is_compatible() {
+                            continue;
+                        }
+
+                        if let Some(flat) = init {
+                            return Some(flat.clone());
+                        }
+
+                        let _ = self.proxy_mapping_error.set(error);
+                        return None;
+                    }
+                };
+
+                match candidate {
+                    RegistryFileCandidate::Wheel(filename, compatibility) => {
+                        let dist = RegistryBuiltWheel {
+                            filename,
+                            file: Box::new(file),
+                            index: self.index_route.canonical().clone(),
+                            size_is_authoritative: false,
+                        };
+                        priority_dist.insert_built(
+                            dist,
+                            hashes,
+                            compatibility,
+                            self.minimum_libc_version,
+                        );
+                    }
+                    RegistryFileCandidate::Source(filename, compatibility) => {
                         let dist = RegistrySourceDist {
                             name: filename.name.clone(),
                             version: filename.version.clone(),
                             ext: filename.extension,
                             file: Box::new(file),
-                            index: self.index.clone(),
+                            index: self.index_route.canonical().clone(),
                             wheels: vec![],
                             size_is_authoritative: false,
                         };
@@ -767,22 +958,12 @@ impl VersionMapLazy {
             return SourceDistCompatibility::Incompatible(IncompatibleSource::NotPep625Filename);
         }
 
-        // Check if hashes line up. If hashes aren't required, they're considered matching.
-        let hash_policy = self
-            .hasher
-            .archive_policy_for_package(&filename.name, &filename.version);
-        let required_hashes = hash_policy.digests();
-        let hash = if required_hashes.is_empty() {
-            HashComparison::Matched
-        } else {
-            if hashes.is_empty() {
-                HashComparison::Missing
-            } else if hash_policy.matches(hashes) {
-                HashComparison::Matched
-            } else {
-                HashComparison::Mismatched
-            }
-        };
+        let hash = HashComparison::compare(
+            self.hasher
+                .hashes_for_package(&filename.name, &filename.version)
+                .filter(|hashes| !hashes.is_empty()),
+            hashes,
+        );
 
         SourceDistCompatibility::Compatible(hash)
     }
@@ -814,9 +995,15 @@ impl VersionMapLazy {
             }
         }
 
+        if filename.variant().is_some() && !uv_preview::is_enabled(PreviewFeature::WheelVariants) {
+            return WheelCompatibility::Incompatible(IncompatibleWheel::Tag(
+                IncompatibleTag::Variant,
+            ));
+        }
+
         // Determine a compatibility for the wheel based on tags.
         let priority = if let Some(tags) = &self.tags {
-            match filename.compatibility(tags) {
+            match filename.tag_compatibility(tags) {
                 TagCompatibility::Incompatible(tag) => {
                     return WheelCompatibility::Incompatible(IncompatibleWheel::Tag(tag));
                 }
@@ -833,25 +1020,14 @@ impl VersionMapLazy {
             None
         };
 
-        // Check if hashes line up. If hashes aren't required, they're considered matching.
-        let hash_policy = self.hasher.archive_policy_for_package(name, version);
-        let required_hashes = hash_policy.digests();
-        let hash = if required_hashes.is_empty() {
-            HashComparison::Matched
-        } else {
-            if hashes.is_empty() {
-                HashComparison::Missing
-            } else if hash_policy.matches(hashes) {
-                HashComparison::Matched
-            } else {
-                HashComparison::Mismatched
-            }
-        };
+        let hash = HashComparison::compare(
+            self.hasher
+                .hashes_for_package(name, version)
+                .filter(|hashes| !hashes.is_empty()),
+            hashes,
+        );
 
-        // Break ties with the build tag.
-        let build_tag = filename.build_tag().cloned();
-
-        WheelCompatibility::Compatible(hash, priority, build_tag)
+        WheelCompatibility::from_tag_priority(filename, hash, priority)
     }
 }
 

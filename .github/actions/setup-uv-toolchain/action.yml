@@ -1,0 +1,37 @@
+name: "Set up uv for toolchain commands"
+description: "Install uv and optionally add a locked dependency group to PATH."
+
+inputs:
+  enable-cache:
+    description: "Cache uv dependencies from the checkout (true or auto), or run setup in the action directory (false)."
+    default: "false"
+  save-cache:
+    description: "Whether setup-uv saves the uv cache after the run."
+    default: "auto"
+  group:
+    description: "Dependency group from the workflow revision to put on PATH."
+    required: false
+
+runs:
+  using: "composite"
+  steps:
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      with:
+        version: latest-known
+        require-checksums: true
+        enable-cache: ${{ inputs.enable-cache }}
+        save-cache: ${{ inputs.save-cache }}
+        working-directory: ${{ inputs.enable-cache == 'false' && github.action_path || github.workspace }}
+
+    - name: "Set up toolchain group"
+      if: inputs.group != ''
+      shell: bash
+      working-directory: ${{ github.action_path }}/../../..
+      env:
+        TOOLCHAIN_GROUP: ${{ inputs.group }}
+        # Keep the tools outside both the checkout and the sandbox's writable temporary directory.
+        UV_PROJECT_ENVIRONMENT: ${{ github.action_path }}/.venv
+      run: |
+        # A writable uv cache must not provide a hard link to an executable on PATH.
+        uv sync --locked --only-group "$TOOLCHAIN_GROUP" --python 3 --link-mode copy
+        echo "$UV_PROJECT_ENVIRONMENT/${{ runner.os == 'Windows' && 'Scripts' || 'bin' }}" >> "$GITHUB_PATH"

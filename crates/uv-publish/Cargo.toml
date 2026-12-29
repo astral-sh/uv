@@ -1,6 +1,6 @@
 [package]
 name = "uv-publish"
-version = "0.0.85"
+version = "0.0.110"
 description = "This is an internal component crate of uv"
 edition = { workspace = true }
 rust-version = { workspace = true }
@@ -16,25 +16,21 @@ doctest = false
 uv-auth = { workspace = true }
 uv-cache = { workspace = true }
 uv-client = { workspace = true }
-uv-errors = { workspace = true }
 uv-configuration = { workspace = true }
 uv-distribution-filename = { workspace = true }
 uv-distribution-types = { workspace = true }
 uv-extract = { workspace = true }
 uv-fs = { workspace = true }
 uv-metadata = { workspace = true }
-uv-preview = { workspace = true }
 uv-pypi-types = { workspace = true }
 uv-redacted = { workspace = true }
+uv-sigstore = { workspace = true }
 uv-static = { workspace = true }
 uv-warnings = { workspace = true }
 
 ambient-id = { workspace = true }
-astral-tokio-tar = { workspace = true }
 async-compression = { workspace = true }
-base64 = { workspace = true }
 fs-err = { workspace = true }
-futures = { workspace = true }
 glob = { workspace = true }
 itertools = { workspace = true }
 reqwest = { workspace = true }
@@ -48,9 +44,9 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true, features = ["io"] }
 tracing = { workspace = true }
-url = { workspace = true }
 
 [dev-dependencies]
+uv-errors = { workspace = true }
 uv-preview = { workspace = true, features = ["testing"] }
 
 anstream = { workspace = true }

@@ -1,5 +1,6 @@
 doc-valid-idents = [
   "PyPI",
+  "TestPyPI",
   "PubGrub",
   "PyPy",
   "CPython",
@@ -14,11 +15,12 @@ doc-valid-idents = [
   "AArch64",
   "UV_DEV",
   "UV_FROZEN",
+  "UV_INIT_BUILD_BACKEND",
   "UV_ISOLATED",
   "UV_LOCKED",
   "UV_MANAGED_PYTHON",
-  "UV_NATIVE_TLS",
   "UV_SYSTEM_CERTS",
+  "UV_TLS_CA_STORE",
   "UV_NO_DEV",
   "UV_NO_EDITABLE",
   "UV_NO_ENV_FILE",
@@ -33,6 +35,7 @@ doc-valid-idents = [
   "UV_ONLY_INSTALL_LOCAL",
   "UV_ONLY_INSTALL_PROJECT",
   "UV_ONLY_INSTALL_WORKSPACE",
+  "UV_PIP_SYSTEM_PYTHON",
   "UV_PREVIEW",
   "UV_SHOW_RESOLUTION",
   "UV_VENV_CLEAR",
@@ -41,6 +44,7 @@ doc-valid-idents = [
 ]
 
 disallowed-types = [
+  { path = "url::Url", reason = "Use `uv_redacted::SafeUrl` for redacted formatting and an explicit serialization policy." },
   "std::fs::DirEntry",
   "std::fs::File",
   "std::fs::OpenOptions",

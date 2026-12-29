@@ -2,13 +2,15 @@ use std::future::Future;
 use std::sync::Arc;
 pub use uv_resolver_types::MetadataResponse;
 pub(crate) use uv_resolver_types::MetadataUnavailable;
+use uv_resolver_types::VariantsJsonMetadataError;
 
 use uv_client::MetadataFormat;
 use uv_configuration::BuildOptions;
 use uv_distribution::{DistributionDatabase, Reporter};
 use uv_distribution_types::{
-    Dist, IndexCapabilities, IndexLocations, IndexMetadata, IndexMetadataRef, InstalledDist,
-    MinimumLibcVersion, RequestedDist, RequiresPython,
+    BuiltDist, Dist, IndexCapabilities, IndexLocations, IndexMetadata, IndexMetadataRef, IndexUrl,
+    InstalledDist, MinimumLibcVersion, RequestedDist, RequiresPython, VariantsJsonContent,
+    VerbatimFile,
 };
 use uv_normalize::PackageName;
 use uv_platform_tags::Tags;
@@ -22,6 +24,19 @@ use crate::yanks::AllowedYanks;
 
 pub type PackageVersionsResult = Result<VersionsResponse, uv_client::Error>;
 pub type WheelMetadataResult = Result<MetadataResponse, uv_distribution::Error>;
+
+/// The outcome of an index-level variant metadata lookup.
+///
+/// A recoverable failure belongs in [`Self::Unavailable`] so the resolver can store it and replay
+/// it when it revisits the package version. Fatal client errors are returned separately and abort
+/// resolution.
+#[derive(Debug)]
+pub enum VariantsJsonResponse {
+    /// The variant metadata was fetched successfully.
+    Found(Vec<u8>),
+    /// The package version cannot be used.
+    Unavailable(MetadataUnavailable),
+}
 
 /// The response when requesting versions for a package
 #[derive(Debug)]
@@ -54,11 +69,25 @@ pub trait ResolverProvider {
         dist: &'io Dist,
     ) -> impl Future<Output = WheelMetadataResult> + 'io;
 
+    /// Get embedded variant metadata for a wheel being considered by the solver.
+    fn get_wheel_variant_metadata<'io>(
+        &'io self,
+        wheel: &'io BuiltDist,
+    ) -> impl Future<Output = Result<Option<VariantsJsonContent>, uv_distribution::Error>> + 'io;
+
     /// Get the metadata for an installed distribution.
     fn get_installed_metadata<'io>(
         &'io self,
         dist: &'io InstalledDist,
     ) -> impl Future<Output = WheelMetadataResult> + 'io;
+
+    /// Fetch the index-level variant metadata for a package version.
+    fn fetch_variants_json<'io>(
+        &'io self,
+        package_name: &'io PackageName,
+        file: &'io VerbatimFile,
+        index: &'io IndexUrl,
+    ) -> impl Future<Output = Result<VariantsJsonResponse, uv_client::Error>> + 'io;
 
     /// Set the [`Reporter`] to use for this installer.
     #[must_use]
@@ -126,8 +155,61 @@ impl<'a, Context: BuildContext> DefaultResolverProvider<'a, Context> {
     ) -> Option<jiff::Timestamp> {
         self.exclude_newer.exclude_newer_package_for_index(
             package_name,
-            self.index_locations.exclude_newer_for(index),
+            self.index_locations.exclude_newer_for(index, package_name),
         )
+    }
+
+    /// Honor index-specific status codes when classifying metadata failures.
+    fn classify_metadata_error(
+        &self,
+        error: uv_client::Error,
+        index: Option<&IndexUrl>,
+    ) -> Result<MetadataUnavailable, uv_client::Error> {
+        if let uv_client::ErrorKind::WrappedReqwestError(_, http) = error.kind()
+            && let Some(status) = http.status()
+            && index.is_some_and(|index| {
+                self.index_locations
+                    .request_policy(index)
+                    .ignores_error_code(status)
+            })
+        {
+            return Ok(MetadataUnavailable::Network(status));
+        }
+        classify_metadata_error(error)
+    }
+}
+
+/// Classify a metadata failure shared by index and direct URL requests.
+pub(super) fn classify_metadata_error(
+    error: uv_client::Error,
+) -> Result<MetadataUnavailable, uv_client::Error> {
+    // A failed transfer leaves the candidate's compatibility unknown. Propagate the error
+    // so the resolver doesn't treat a network failure as a reason to reject this version.
+    if !error.is_user_failure() {
+        return Err(error);
+    }
+
+    let retries = error.retries();
+    let duration = error.duration();
+    match error.into_kind() {
+        uv_client::ErrorKind::Offline(_) => Ok(MetadataUnavailable::Offline),
+        uv_client::ErrorKind::MetadataParseError(_, _, error) => {
+            Ok(MetadataUnavailable::InvalidMetadata(Arc::new(*error)))
+        }
+        uv_client::ErrorKind::Metadata(_, error) => Ok(classify_wheel_metadata_error(error)),
+        kind => Err(uv_client::Error::new(kind, retries, duration)),
+    }
+}
+
+/// Classify errors reading metadata from a wheel archive.
+pub(super) fn classify_wheel_metadata_error(error: uv_metadata::Error) -> MetadataUnavailable {
+    match error {
+        uv_metadata::Error::InvalidVariantMetadata(source) => {
+            MetadataUnavailable::InvalidVariantMetadata(Arc::new(VariantsJsonMetadataError::Wheel(
+                source,
+            )))
+        }
+        error => MetadataUnavailable::InvalidStructure(Arc::new(error)),
     }
 }
 
@@ -181,7 +263,7 @@ impl<Context: BuildContext> ResolverProvider for DefaultResolverProvider<'_, Con
                             MetadataFormat::Simple(metadata) => VersionMap::from_simple_metadata(
                                 metadata,
                                 package_name,
-                                index.clone(),
+                                self.fetcher.client().index_locations().route_for(index),
                                 self.tags.clone(),
                                 self.requires_python.clone(),
                                 self.allowed_yanks.clone(),
@@ -236,46 +318,17 @@ impl<Context: BuildContext> ResolverProvider for DefaultResolverProvider<'_, Con
     async fn get_or_build_wheel_metadata<'io>(&'io self, dist: &'io Dist) -> WheelMetadataResult {
         match self
             .fetcher
-            .get_or_build_wheel_metadata(dist, self.hasher.metadata_policy(dist))
+            .get_or_build_wheel_metadata(dist, self.hasher.hash_options_for_metadata(dist))
             .await
         {
             Ok(metadata) => Ok(MetadataResponse::Found(metadata)),
             Err(err) => match err {
                 uv_distribution::Error::Client(client) => {
-                    let retries = client.retries();
-                    let duration = client.duration();
-                    match client.into_kind() {
-                        uv_client::ErrorKind::Offline(_) => {
-                            Ok(MetadataResponse::Unavailable(MetadataUnavailable::Offline))
-                        }
-                        uv_client::ErrorKind::MetadataParseError(_, _, err) => {
-                            Ok(MetadataResponse::Unavailable(
-                                MetadataUnavailable::InvalidMetadata(Arc::new(*err)),
-                            ))
-                        }
-                        uv_client::ErrorKind::Metadata(_, err) => {
-                            Ok(MetadataResponse::Unavailable(
-                                MetadataUnavailable::InvalidStructure(Arc::new(err)),
-                            ))
-                        }
-                        uv_client::ErrorKind::WrappedReqwestError(url, err) => {
-                            let Some(status) = err.status().filter(|status| {
-                                dist.index().is_some_and(|index| {
-                                    self.index_locations.ignores_error_code_for(index, *status)
-                                })
-                            }) else {
-                                return Err(uv_client::Error::new(
-                                    uv_client::ErrorKind::WrappedReqwestError(url, err),
-                                    retries,
-                                    duration,
-                                )
-                                .into());
-                            };
-                            Ok(MetadataResponse::Unavailable(MetadataUnavailable::Network(
-                                status,
-                            )))
-                        }
-                        kind => Err(uv_client::Error::new(kind, retries, duration).into()),
+                    // Both outcomes describe a failed request. A recoverable failure lets the
+                    // resolver reject the candidate and backtrack; other client errors abort resolution.
+                    match self.classify_metadata_error(client, dist.index()) {
+                        Ok(reason) => Ok(MetadataResponse::Unavailable(reason)),
+                        Err(error) => Err(error.into()),
                     }
                 }
                 uv_distribution::Error::WheelMetadataVersionMismatch { .. } => {
@@ -292,7 +345,7 @@ impl<Context: BuildContext> ResolverProvider for DefaultResolverProvider<'_, Con
                     MetadataUnavailable::InvalidMetadata(Arc::new(err)),
                 )),
                 uv_distribution::Error::WheelMetadata(_, err) => Ok(MetadataResponse::Unavailable(
-                    MetadataUnavailable::InvalidStructure(Arc::new(*err)),
+                    classify_wheel_metadata_error(*err),
                 )),
                 uv_distribution::Error::RequiresPython(requires_python, version) => {
                     Ok(MetadataResponse::Unavailable(
@@ -307,6 +360,15 @@ impl<Context: BuildContext> ResolverProvider for DefaultResolverProvider<'_, Con
         }
     }
 
+    async fn get_wheel_variant_metadata(
+        &self,
+        wheel: &BuiltDist,
+    ) -> Result<Option<VariantsJsonContent>, uv_distribution::Error> {
+        self.fetcher
+            .get_wheel_variant_metadata(wheel, self.hasher.hash_options_for_metadata(wheel))
+            .await
+    }
+
     /// Return the metadata for an installed distribution.
     async fn get_installed_metadata<'io>(
         &'io self,
@@ -318,6 +380,26 @@ impl<Context: BuildContext> ResolverProvider for DefaultResolverProvider<'_, Con
                 Box::new(RequestedDist::Installed(dist.clone())),
                 Arc::new(err),
             )),
+        }
+    }
+
+    async fn fetch_variants_json<'io>(
+        &'io self,
+        package_name: &'io PackageName,
+        file: &'io VerbatimFile,
+        index: &'io IndexUrl,
+    ) -> Result<VariantsJsonResponse, uv_client::Error> {
+        match self
+            .fetcher
+            .client()
+            .managed(|client| client.fetch_variants_json(package_name, file, index))
+            .await
+        {
+            Ok(contents) => Ok(VariantsJsonResponse::Found(contents)),
+            Err(error) => match self.classify_metadata_error(error, Some(index)) {
+                Ok(reason) => Ok(VariantsJsonResponse::Unavailable(reason)),
+                Err(error) => Err(error),
+            },
         }
     }
 

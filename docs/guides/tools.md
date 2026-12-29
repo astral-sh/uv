@@ -50,8 +50,8 @@ Tools are installed into temporary, isolated environments when using `uvx`.
 
 !!! note
 
-    If you are running a tool in a [_project_](../concepts/projects/index.md) and the tool requires that
-    your project is installed, e.g., when using `pytest` or `mypy`, you'll want to use
+    If you are running a tool in a [_project_](../concepts/projects/index.md) and the tool requires
+    that your project is installed, e.g., when using `pytest` or `mypy`, you'll want to use
     [`uv run`](./projects.md#running-commands) instead of `uvx`. Otherwise, the tool will be run in
     a virtual environment that is isolated from your project.
 
@@ -227,7 +227,7 @@ $ uv tool install mkdocs --with mkdocs-material
 
 Multiple related executables can be installed together in the same tool environment, using the
 `--with-executables-from` flag. For example, the following will install the executables from
-`ansible`, plus those ones provided by `ansible-core` and `ansible-lint`:
+`ansible`, plus those provided by `ansible-core` and `ansible-lint`:
 
 ```console
 $ uv tool install --with-executables-from ansible-core,ansible-lint ansible
@@ -242,13 +242,13 @@ $ uv tool upgrade ruff
 ```
 
 Tool upgrades will respect the version constraints provided when installing the tool. For example,
-`uv tool install ruff >=0.3,<0.4` followed by `uv tool upgrade ruff` will upgrade Ruff to the latest
-version in the range `>=0.3,<0.4`.
+`uv tool install "ruff>=0.3,<0.4"` followed by `uv tool upgrade ruff` will upgrade Ruff to the
+latest version in the range `>=0.3,<0.4`.
 
 To instead replace the version constraints, re-install the tool with `uv tool install`:
 
 ```console
-$ uv tool install ruff>=0.4
+$ uv tool install "ruff>=0.4"
 ```
 
 To instead upgrade all tools:
@@ -292,7 +292,7 @@ These scripts are available via `$(uv tool dir)\<tool-name>\Scripts` when instal
 
 Currently only legacy scripts with the `.ps1`, `.cmd`, and `.bat` extensions are supported.
 
-For example, below is an example running a Command Prompt script.
+For example, to run a Command Prompt script:
 
 ```console
 $ uv tool run --from nuitka==2.6.7 nuitka.cmd --version

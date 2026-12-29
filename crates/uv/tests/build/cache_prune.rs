@@ -3,9 +3,40 @@ use assert_cmd::prelude::*;
 use assert_fs::prelude::*;
 use indoc::indoc;
 
+use uv_cache::CacheBucket;
 use uv_static::EnvVars;
 
-use uv_test::uv_snapshot;
+use uv_test::{assert_path_missing, uv_snapshot};
+
+/// An invalid tag must not authorize pruning an unrelated directory.
+#[test]
+fn prune_invalid_tag() -> Result<()> {
+    let mut context = uv_test::test_context!("3.12").with_filtered_sizes_and_units();
+    context.cache_dir = context.temp_dir.child("unrelated");
+    let sentinel = context.cache_dir.child("keep.txt");
+    sentinel.write_str("keep")?;
+    context
+        .cache_dir
+        .child("CACHEDIR.TAG")
+        .write_str("not a cache")?;
+    uv_snapshot!(context.filters(), context.prune(), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: The cache at `unrelated` does not have a valid `CACHEDIR.TAG` file
+
+    hint: Use `--force` to skip the cache tag check
+    ");
+    assert_eq!(fs_err::read_to_string(&sentinel)?, "keep");
+
+    uv_snapshot!(context.filters(), context.prune().arg("--force"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Pruning cache at: unrelated
+    Removed 1 file ([SIZE])
+    ");
+    assert_path_missing(sentinel);
+    Ok(())
+}
 
 /// `cache prune` should be a no-op if there's nothing out-of-date in the cache.
 #[test]
@@ -25,7 +56,7 @@ fn prune_no_op() -> Result<()> {
     uv_snapshot!(context.filters(), context.prune().arg("--verbose"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    DEBUG Searching for user configuration in: `[UV_USER_CONFIG_DIR]/uv.toml`
+    DEBUG Searching for user configuration in: [UV_USER_CONFIG_DIR]/uv.toml
     DEBUG uv [VERSION] ([COMMIT] DATE)
     Pruning cache at: [CACHE_DIR]/
     No unused entries found
@@ -121,7 +152,7 @@ fn prune_stale_directory() -> Result<()> {
     uv_snapshot!(context.filters(), context.prune().arg("--verbose"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    DEBUG Searching for user configuration in: `[UV_USER_CONFIG_DIR]/uv.toml`
+    DEBUG Searching for user configuration in: [UV_USER_CONFIG_DIR]/uv.toml
     DEBUG uv [VERSION] ([COMMIT] DATE)
     Pruning cache at: [CACHE_DIR]/
     DEBUG Removing dangling cache bucket: [CACHE_DIR]/simple-v4
@@ -136,7 +167,7 @@ fn prune_stale_directory() -> Result<()> {
 fn prune_python_downloads() -> Result<()> {
     let context = uv_test::test_context!("3.12");
 
-    let python_cache = context.cache_dir.child("python-v0");
+    let python_cache = context.cache_bucket(CacheBucket::Python);
     python_cache.create_dir_all()?;
     let download = python_cache.child("python.tar.gz");
     download.write_binary(b"cached Python download")?;
@@ -189,11 +220,11 @@ fn prune_cached_env() {
     uv_snapshot!(context.filters(), context.prune().arg("--verbose"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    DEBUG Searching for user configuration in: `[UV_USER_CONFIG_DIR]/uv.toml`
+    DEBUG Searching for user configuration in: [UV_USER_CONFIG_DIR]/uv.toml
     DEBUG uv [VERSION] ([COMMIT] DATE)
     Pruning cache at: [CACHE_DIR]/
-    DEBUG Removing cached environment: [CACHE_DIR]/environments-v2/[ENTRY]
-    DEBUG Removing dangling cache archive: [CACHE_DIR]/archive-v0/[ENTRY]
+    DEBUG Removing cached environment: [CACHE_DIR]/environments-[VERSION]/[ENTRY]
+    DEBUG Removing dangling cache archive: [CACHE_DIR]/archive-[VERSION]/[ENTRY]
     Removed [N] files ([SIZE])
     ");
 }
@@ -201,7 +232,9 @@ fn prune_cached_env() {
 /// `cache prune` should remove any stale symlink from the cache.
 #[test]
 fn prune_stale_symlink() -> Result<()> {
-    let context = uv_test::test_context!("3.12").with_filtered_sizes_and_units();
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_file_counts()
+        .with_filtered_sizes_and_units();
 
     let requirements_txt = context.temp_dir.child("requirements.txt");
     requirements_txt.write_str("anyio")?;
@@ -214,7 +247,7 @@ fn prune_stale_symlink() -> Result<()> {
         .success();
 
     // Remove the wheels directory, causing the symlink to become stale.
-    let wheels = context.cache_dir.child("wheels-v6");
+    let wheels = context.cache_bucket(CacheBucket::Wheels);
     fs_err::remove_dir_all(wheels)?;
 
     let filters: Vec<_> = context
@@ -232,11 +265,11 @@ fn prune_stale_symlink() -> Result<()> {
     uv_snapshot!(filters, context.prune().arg("--verbose"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    DEBUG Searching for user configuration in: `[UV_USER_CONFIG_DIR]/uv.toml`
+    DEBUG Searching for user configuration in: [UV_USER_CONFIG_DIR]/uv.toml
     DEBUG uv [VERSION] ([COMMIT] DATE)
     Pruning cache at: [CACHE_DIR]/
-    DEBUG Removing dangling cache archive: [CACHE_DIR]/archive-v0/[ENTRY]
-    Removed 44 files ([SIZE])
+    DEBUG Removing dangling cache archive: [CACHE_DIR]/archive-[VERSION]/[ENTRY]
+    Removed [N] files ([SIZE])
     ");
 
     Ok(())
@@ -247,7 +280,10 @@ async fn prune_force() -> Result<()> {
     let context = uv_test::test_context!("3.12").with_filtered_counts();
 
     let requirements_txt = context.temp_dir.child("requirements.txt");
-    requirements_txt.write_str("typing-extensions\niniconfig")?;
+    requirements_txt.write_str(indoc! {"
+        typing-extensions
+        iniconfig
+    "})?;
 
     // Install a requirement, to populate the cache.
     context
@@ -260,15 +296,15 @@ async fn prune_force() -> Result<()> {
     uv_snapshot!(context.filters(), context.prune().arg("--verbose").arg("--force"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    DEBUG Searching for user configuration in: `[UV_USER_CONFIG_DIR]/uv.toml`
+    DEBUG Searching for user configuration in: [UV_USER_CONFIG_DIR]/uv.toml
     DEBUG uv [VERSION] ([COMMIT] DATE)
     Pruning cache at: [CACHE_DIR]/
     No unused entries found
     ");
 
     // Add a stale directory to the cache.
-    let simple = context.cache_dir.child("simple-v4");
-    simple.create_dir_all()?;
+    let stale = context.cache_dir.child("stale");
+    stale.create_dir_all()?;
 
     // When locked, `--force` should proceed without blocking
     let _cache = uv_cache::Cache::from_path(context.cache_dir.path())
@@ -277,12 +313,12 @@ async fn prune_force() -> Result<()> {
     uv_snapshot!(context.filters(), context.prune().arg("--verbose").arg("--force"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    DEBUG Searching for user configuration in: `[UV_USER_CONFIG_DIR]/uv.toml`
+    DEBUG Searching for user configuration in: [UV_USER_CONFIG_DIR]/uv.toml
     DEBUG uv [VERSION] ([COMMIT] DATE)
     DEBUG Lock is busy for `[CACHE_DIR]/`
     DEBUG Cache is currently in use, proceeding due to `--force`
     Pruning cache at: [CACHE_DIR]/
-    DEBUG Removing dangling cache bucket: [CACHE_DIR]/simple-v4
+    DEBUG Removing dangling cache bucket: [CACHE_DIR]/stale
     Removed 1 directory (0B)
     ");
 
@@ -397,12 +433,8 @@ fn prune_stale_revision() -> Result<()> {
         "#,
     )?;
 
-    context
-        .temp_dir
-        .child("src")
-        .child("project")
-        .child("__init__.py")
-        .touch()?;
+    let source = context.temp_dir.child("src/project/__init__.py");
+    source.touch()?;
     context.temp_dir.child("README").touch()?;
 
     // Install the same package twice, with `--reinstall`.
@@ -417,6 +449,9 @@ fn prune_stale_revision() -> Result<()> {
     Installed 1 package in [TIME]
      + project==0.1.0 (from file://[TEMP_DIR]/)
     ");
+
+    // Change the wheel contents so the new revision gets a distinct archive.
+    source.write_str("x = 1\n")?;
 
     uv_snapshot!(context.filters(), context
         .pip_install()
@@ -435,14 +470,14 @@ fn prune_stale_revision() -> Result<()> {
     uv_snapshot!(context.filters(), context.prune().arg("--verbose"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    DEBUG Found workspace root: `[TEMP_DIR]/`
-    DEBUG Adding root workspace member: `[TEMP_DIR]/`
+    DEBUG Found workspace root: [TEMP_DIR]/
+    DEBUG Adding root workspace member: [TEMP_DIR]/
     DEBUG Skipping `pyproject.toml` in `[TEMP_DIR]/` (no `[tool]` section)
-    DEBUG Searching for user configuration in: `[UV_USER_CONFIG_DIR]/uv.toml`
+    DEBUG Searching for user configuration in: [UV_USER_CONFIG_DIR]/uv.toml
     DEBUG uv [VERSION] ([COMMIT] DATE)
     Pruning cache at: [CACHE_DIR]/
-    DEBUG Removing dangling source revision: [CACHE_DIR]/sdists-v9/[ENTRY]
-    DEBUG Removing dangling cache archive: [CACHE_DIR]/archive-v0/[ENTRY]
+    DEBUG Removing dangling source revision: [CACHE_DIR]/sdists-[VERSION]/[ENTRY]
+    DEBUG Removing dangling cache archive: [CACHE_DIR]/archive-[VERSION]/[ENTRY]
     Removed [N] files ([SIZE])
     ");
 
@@ -472,7 +507,7 @@ fn prune_stale_revision() -> Result<()> {
 
 /// Content-addressed cache entries should remain reachable across equivalent stale revisions.
 #[test]
-fn prune_stale_revision_content_addressed_cache() -> Result<()> {
+fn prune_stale_revision_shared_archive() -> Result<()> {
     let context = uv_test::test_context!("3.12")
         .with_filtered_file_counts()
         .with_filtered_sizes_and_units()
@@ -508,7 +543,6 @@ fn prune_stale_revision_content_addressed_cache() -> Result<()> {
     // Install the same package twice, with `--reinstall`.
     uv_snapshot!(context.filters(), context
         .pip_install()
-        .env(EnvVars::UV_PREVIEW_FEATURES, "content-addressed-cache")
         .arg(".")
         .arg("--reinstall"), @"
     exit_code: 0 (success)
@@ -521,7 +555,6 @@ fn prune_stale_revision_content_addressed_cache() -> Result<()> {
 
     uv_snapshot!(context.filters(), context
         .pip_install()
-        .env(EnvVars::UV_PREVIEW_FEATURES, "content-addressed-cache")
         .arg(".")
         .arg("--reinstall"), @"
     exit_code: 0 (success)
@@ -537,13 +570,13 @@ fn prune_stale_revision_content_addressed_cache() -> Result<()> {
     uv_snapshot!(context.filters(), context.prune().arg("--verbose"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    DEBUG Found workspace root: `[TEMP_DIR]/`
-    DEBUG Adding root workspace member: `[TEMP_DIR]/`
+    DEBUG Found workspace root: [TEMP_DIR]/
+    DEBUG Adding root workspace member: [TEMP_DIR]/
     DEBUG Skipping `pyproject.toml` in `[TEMP_DIR]/` (no `[tool]` section)
-    DEBUG Searching for user configuration in: `[UV_USER_CONFIG_DIR]/uv.toml`
+    DEBUG Searching for user configuration in: [UV_USER_CONFIG_DIR]/uv.toml
     DEBUG uv [VERSION] ([COMMIT] DATE)
     Pruning cache at: [CACHE_DIR]/
-    DEBUG Removing dangling source revision: [CACHE_DIR]/sdists-v9/[ENTRY]
+    DEBUG Removing dangling source revision: [CACHE_DIR]/sdists-[VERSION]/[ENTRY]
     Removed [N] files ([SIZE])
     ");
 
@@ -559,7 +592,6 @@ fn prune_stale_revision_content_addressed_cache() -> Result<()> {
 
     uv_snapshot!(context.filters(), context
         .pip_install()
-        .env(EnvVars::UV_PREVIEW_FEATURES, "content-addressed-cache")
         .arg("."), @"
     exit_code: 0 (success)
     ----- stderr -----
@@ -568,6 +600,39 @@ fn prune_stale_revision_content_addressed_cache() -> Result<()> {
     Installed 1 package in [TIME]
      + project==0.1.0 (from file://[TEMP_DIR]/)
     ");
+
+    Ok(())
+}
+
+/// `cache prune` should remove any temporary build environments left in the cache.
+#[test]
+fn prune_temporary_build_environment() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_counts()
+        .with_filtered_sizes_and_units()
+        .with_filter((
+            r"\[CACHE_DIR\](\\|\/)(.*?)(\\|\/).*",
+            "[CACHE_DIR]/$2/[ENTRY]",
+        ));
+
+    // Populate the cache with a temporary build environment.
+    let builds = context
+        .cache_bucket(CacheBucket::Builds)
+        .child(".tmp123456");
+    builds.create_dir_all()?;
+    builds.child("pyvenv.cfg").write_str("home = /usr/bin")?;
+
+    uv_snapshot!(context.filters(), context.prune().arg("--verbose"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    DEBUG Searching for user configuration in: [UV_USER_CONFIG_DIR]/uv.toml
+    DEBUG uv [VERSION] ([COMMIT] DATE)
+    Pruning cache at: [CACHE_DIR]/
+    DEBUG Removing temporary build environment: [CACHE_DIR]/builds-[VERSION]/[ENTRY]
+    Removed [N] files ([SIZE])
+    ");
+
+    assert!(!builds.exists());
 
     Ok(())
 }

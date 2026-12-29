@@ -481,10 +481,7 @@ fn excluded_only_compatible_version() {
                  b==1.0.0
                  b==3.0.0
 
-             And because you require one of:
-                 a<2.0.0
-                 a>2.0.0
-             and b>=2.0.0,<3.0.0, we can conclude that your requirements are unsatisfiable.
+             And because you require a!=2.0.0 and b>=2.0.0,<3.0.0, we can conclude that your requirements are unsatisfiable.
     ");
 
     // Only `a==1.2.0` is available since `a==1.0.0` and `a==3.0.0` require incompatible versions of `b`. The user has excluded that version of `a` so resolution fails.
@@ -515,10 +512,7 @@ fn excluded_only_version() {
     exit_code: 1 (failure)
     ----- stderr -----
     error: No solution found when resolving dependencies
-      cause: Because only a==1.0.0 is available and you require one of:
-                 a<1.0.0
-                 a>1.0.0
-             we can conclude that your requirements are unsatisfiable.
+      cause: Because only a==1.0.0 is available and you require a!=1.0.0, we can conclude that your requirements are unsatisfiable.
     ");
 
     // Only `a==1.0.0` is available but the user excluded it.
@@ -4039,6 +4033,95 @@ fn transitive_prerelease_redundant_stable_preference_plain_first() {
     context.assert_installed("c", "1.0.0");
 }
 
+/// The resolver reaches the backtracking threshold while rejecting newer releases with distinct incompatible Python requirements, then selects an older compatible release.
+///
+/// ```text
+/// python-greater-than-current-backtrack-many
+/// ├── environment
+/// │   └── python3.9
+/// ├── root
+/// │   └── requires a
+/// │       ├── satisfied by a-1.0.0
+/// │       ├── satisfied by a-2.0.0
+/// │       ├── satisfied by a-3.0.0
+/// │       ├── satisfied by a-4.0.0
+/// │       ├── satisfied by a-5.0.0
+/// │       ├── satisfied by a-6.0.0
+/// │       ├── satisfied by a-7.0.0
+/// │       ├── satisfied by a-8.0.0
+/// │       ├── satisfied by a-9.0.0
+/// │       ├── satisfied by a-10.0.0
+/// │       ├── satisfied by a-11.0.0
+/// │       ├── satisfied by a-12.0.0
+/// │       ├── satisfied by a-13.0.0
+/// │       ├── satisfied by a-14.0.0
+/// │       ├── satisfied by a-15.0.0
+/// │       ├── satisfied by a-16.0.0
+/// │       ├── satisfied by a-17.0.0
+/// │       ├── satisfied by a-18.0.0
+/// │       ├── satisfied by a-19.0.0
+/// │       └── satisfied by a-20.0.0
+/// └── a
+///     ├── a-1.0.0
+///     ├── a-2.0.0
+///     │   └── requires python>=3.10 (incompatible with environment)
+///     ├── a-3.0.0
+///     │   └── requires python>=3.10.1 (incompatible with environment)
+///     ├── a-4.0.0
+///     │   └── requires python>=3.10.2 (incompatible with environment)
+///     ├── a-5.0.0
+///     │   └── requires python>=3.10.3 (incompatible with environment)
+///     ├── a-6.0.0
+///     │   └── requires python>=3.10.4 (incompatible with environment)
+///     ├── a-7.0.0
+///     │   └── requires python>=3.10.5 (incompatible with environment)
+///     ├── a-8.0.0
+///     │   └── requires python>=3.10.6 (incompatible with environment)
+///     ├── a-9.0.0
+///     │   └── requires python>=3.10.7 (incompatible with environment)
+///     ├── a-10.0.0
+///     │   └── requires python>=3.10.8 (incompatible with environment)
+///     ├── a-11.0.0
+///     │   └── requires python>=3.10.9 (incompatible with environment)
+///     ├── a-12.0.0
+///     │   └── requires python>=3.10.10 (incompatible with environment)
+///     ├── a-13.0.0
+///     │   └── requires python>=3.10.11 (incompatible with environment)
+///     ├── a-14.0.0
+///     │   └── requires python>=3.10.12 (incompatible with environment)
+///     ├── a-15.0.0
+///     │   └── requires python>=3.10.13 (incompatible with environment)
+///     ├── a-16.0.0
+///     │   └── requires python>=3.10.14 (incompatible with environment)
+///     ├── a-17.0.0
+///     │   └── requires python>=3.10.15 (incompatible with environment)
+///     ├── a-18.0.0
+///     │   └── requires python>=3.10.16 (incompatible with environment)
+///     ├── a-19.0.0
+///     │   └── requires python>=3.10.17 (incompatible with environment)
+///     └── a-20.0.0
+///         └── requires python>=3.10.18 (incompatible with environment)
+/// ```
+#[test]
+fn python_greater_than_current_backtrack_many() {
+    let context = uv_test::test_context!("3.9");
+    let server =
+        PackseServer::new("requires_python/python-greater-than-current-backtrack-many.toml");
+
+    uv_snapshot!(context.filters(), command(&context, &server)
+        .arg("a")
+        , @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + a==1.0.0
+    ");
+
+    context.assert_installed("a", "1.0.0");
+}
+
 /// The user requires a package where recent versions require a Python version greater than the current version, but an older version is compatible.
 ///
 /// ```text
@@ -4469,6 +4552,224 @@ fn equivalent_dependency_ranges() {
     context.assert_not_installed("c");
 }
 
+/// Alternative parent releases require dependency ranges that fail for different reasons: yanked releases and disabled source builds.
+///
+/// ```text
+/// alternative-dependencies-mixed-unavailability
+/// ├── environment
+/// │   └── python3.12
+/// ├── root
+/// │   └── requires parent
+/// │       ├── satisfied by parent-1.0.0
+/// │       └── satisfied by parent-2.0.0
+/// ├── dependency
+/// │   ├── dependency-1.0.0 (yanked)
+/// │   ├── dependency-1.5.0 (yanked)
+/// │   ├── dependency-2.0.0
+/// │   └── dependency-2.5.0
+/// └── parent
+///     ├── parent-1.0.0
+///     │   └── requires dependency>=1,<2
+///     │       └── unsatisfied: no matching version
+///     └── parent-2.0.0
+///         └── requires dependency>=2,<3
+///             ├── satisfied by dependency-2.0.0
+///             └── satisfied by dependency-2.5.0
+/// ```
+#[test]
+fn alternative_dependencies_mixed_unavailability() {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("wheels/alternative-dependencies-mixed-unavailability.toml");
+
+    uv_snapshot!(context.filters(), command(&context, &server)
+        .arg("--only-binary")
+        .arg("dependency")
+        .arg("parent")
+        , @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because dependency<=1.5.0 was yanked and only the following versions of dependency are available:
+                 dependency<=1.5.0
+                 dependency>=2
+             we can conclude that dependency<2 cannot be used.
+             And because parent<=1.0.0 depends on dependency<2 and only the following versions of parent are available:
+                 parent<=1.0.0
+                 parent>=2.0.0
+             we can conclude that parent<2.0.0 cannot be used. (1)
+
+             Because dependency>=2.0.0 has no usable wheels and parent>=2.0.0 depends on dependency>=2, we can conclude that parent>=2.0.0 cannot be used.
+             And because we know from (1) that parent<2.0.0 cannot be used, we can conclude that all versions of parent cannot be used.
+             And because you require parent, we can conclude that your requirements are unsatisfiable.
+
+    hint: Wheels are required for `dependency` because building from source is disabled for `dependency` (i.e., with `--no-build-package dependency`)
+    ");
+
+    // Distinct yanked and no-build incompatibilities must remain visible, including the no-build hint.
+    context.assert_not_installed("parent");
+}
+
+/// Alternative parent releases require different dependency ranges, but all matching releases must be built from source.
+///
+/// ```text
+/// alternative-dependencies-only-no-build
+/// ├── environment
+/// │   └── python3.12
+/// ├── root
+/// │   └── requires parent
+/// │       ├── satisfied by parent-1.0.0
+/// │       └── satisfied by parent-2.0.0
+/// ├── dependency
+/// │   ├── dependency-1.0.0
+/// │   ├── dependency-1.5.0
+/// │   ├── dependency-2.0.0
+/// │   └── dependency-2.5.0
+/// └── parent
+///     ├── parent-1.0.0
+///     │   └── requires dependency>=1,<2
+///     │       ├── satisfied by dependency-1.0.0
+///     │       └── satisfied by dependency-1.5.0
+///     └── parent-2.0.0
+///         └── requires dependency>=2,<3
+///             ├── satisfied by dependency-2.0.0
+///             └── satisfied by dependency-2.5.0
+/// ```
+#[test]
+fn alternative_dependencies_only_no_build() {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("wheels/alternative-dependencies-only-no-build.toml");
+
+    uv_snapshot!(context.filters(), command(&context, &server)
+        .arg("--only-binary")
+        .arg("dependency")
+        .arg("parent")
+        , @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because dependency<=1.5.0 has no usable wheels and parent<=1.0.0 depends on dependency<2, we can conclude that parent<=1.0.0 cannot be used.
+             And because only the following versions of parent are available:
+                 parent<=1.0.0
+                 parent>=2.0.0
+             we can conclude that parent<2.0.0 cannot be used. (1)
+
+             Because dependency>=2.0.0 has no usable wheels and parent>=2.0.0 depends on dependency>=2, we can conclude that parent>=2.0.0 cannot be used.
+             And because we know from (1) that parent<2.0.0 cannot be used, we can conclude that all versions of parent cannot be used.
+             And because you require parent, we can conclude that your requirements are unsatisfiable.
+
+    hint: Wheels are required for `dependency` because building from source is disabled for `dependency` (i.e., with `--no-build-package dependency`)
+    ");
+
+    // Distinct dependency ranges and the actionable no-build hint should remain visible without enumerating unavailable releases.
+    context.assert_not_installed("parent");
+}
+
+/// Older parent releases have no usable wheels, while newer releases require a dependency that also has no usable wheels.
+///
+/// ```text
+/// direct-and-transitive-no-build
+/// ├── environment
+/// │   └── python3.12
+/// ├── root
+/// │   └── requires parent
+/// │       ├── satisfied by parent-1.0.0
+/// │       ├── satisfied by parent-1.5.0
+/// │       ├── satisfied by parent-2.0.0
+/// │       └── satisfied by parent-2.5.0
+/// ├── dependency
+/// │   ├── dependency-1.0.0
+/// │   ├── dependency-1.5.0
+/// │   ├── dependency-2.0.0
+/// │   └── dependency-2.5.0
+/// └── parent
+///     ├── parent-1.0.0
+///     ├── parent-1.5.0
+///     ├── parent-2.0.0
+///     │   └── requires dependency>=1,<2
+///     │       ├── satisfied by dependency-1.0.0
+///     │       └── satisfied by dependency-1.5.0
+///     └── parent-2.5.0
+///         └── requires dependency>=2,<3
+///             ├── satisfied by dependency-2.0.0
+///             └── satisfied by dependency-2.5.0
+/// ```
+#[test]
+fn direct_and_transitive_no_build() {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("wheels/direct-and-transitive-no-build.toml");
+
+    uv_snapshot!(context.filters(), command(&context, &server)
+        .arg("--only-binary")
+        .arg("parent")
+        .arg("--only-binary")
+        .arg("dependency")
+        .arg("parent")
+        , @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because dependency<=1.5.0 has no usable wheels and parent==2.0.0 depends on dependency<2, we can conclude that parent==2.0.0 cannot be used.
+             And because parent<=1.5.0 has no usable wheels and only the following versions of parent are available:
+                 parent<=2.0.0
+                 parent>=2.5.0
+             we can conclude that parent<2.5.0 cannot be used. (1)
+
+             Because dependency>=2.0.0 has no usable wheels and parent>=2.5.0 depends on dependency>=2, we can conclude that parent>=2.5.0 cannot be used.
+             And because we know from (1) that parent<2.5.0 cannot be used, we can conclude that all versions of parent cannot be used.
+             And because you require parent, we can conclude that your requirements are unsatisfiable.
+
+    hint: Wheels are required for `parent` because building from source is disabled for `parent` (i.e., with `--no-build-package parent`)
+    hint: Wheels are required for `dependency` because building from source is disabled for `dependency` (i.e., with `--no-build-package dependency`)
+    ");
+
+    // Directly unavailable parent releases must not be reported as though they share an uninspected dependency.
+    context.assert_not_installed("parent");
+}
+
+/// Different releases only provide wheels with incompatible ABI and platform tags.
+///
+/// ```text
+/// mixed-wheel-incompatibilities
+/// ├── environment
+/// │   └── python3.12
+/// ├── root
+/// │   └── requires package
+/// │       ├── satisfied by package-1.0.0
+/// │       ├── satisfied by package-1.5.0
+/// │       ├── satisfied by package-2.0.0
+/// │       └── satisfied by package-2.5.0
+/// └── package
+///     ├── package-1.0.0
+///     ├── package-1.5.0
+///     ├── package-2.0.0
+///     └── package-2.5.0
+/// ```
+#[test]
+fn mixed_wheel_incompatibilities() {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("wheels/mixed-wheel-incompatibilities.toml");
+
+    uv_snapshot!(context.filters(), command(&context, &server)
+        .arg("--python-platform=x86_64-manylinux2014")
+        .arg("package")
+        , @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because package<=1.5.0 has no wheels with a matching Python ABI tag (e.g., `cp312`) and only the following versions of package are available:
+                 package<=1.5.0
+                 package>=2.0.0
+             we can conclude that package<2.0.0 cannot be used.
+             And because package>=2.0.0 has no wheels with a matching platform tag (e.g., `manylinux_2_17_x86_64`) and you require package, we can conclude that your requirements are unsatisfiable.
+
+    hint: You require CPython 3.12 (`cp312`), but we only found wheels for `package` (v1.5.0) with the following Python ABI tag: `graalpy240_310_native`
+    hint: Wheels are available for `package` (v2.5.0) on the following platform: `macosx_10_0_ppc64`
+    ");
+
+    // Distinct wheel ABI and platform incompatibilities must both remain visible.
+    context.assert_not_installed("package");
+}
+
 /// Both wheels and source distributions are available, and the user has disabled binaries.
 ///
 /// ```text
@@ -4816,6 +5117,106 @@ fn specific_tag_and_default() {
     Installed 1 package in [TIME]
      + a==1.0.0
     ");
+}
+
+/// Alternative parent releases require different ranges of a dependency whose matching releases are all yanked.
+///
+/// ```text
+/// alternative-dependencies-only-yanked
+/// ├── environment
+/// │   └── python3.12
+/// ├── root
+/// │   └── requires parent
+/// │       ├── satisfied by parent-1.0.0
+/// │       └── satisfied by parent-2.0.0
+/// ├── dependency
+/// │   ├── dependency-1.0.0 (yanked)
+/// │   ├── dependency-1.5.0 (yanked)
+/// │   ├── dependency-2.0.0 (yanked)
+/// │   └── dependency-2.5.0 (yanked)
+/// └── parent
+///     ├── parent-1.0.0
+///     │   └── requires dependency>=1,<2
+///     │       └── unsatisfied: no matching version
+///     └── parent-2.0.0
+///         └── requires dependency>=2,<3
+///             └── unsatisfied: no matching version
+/// ```
+#[test]
+fn alternative_dependencies_only_yanked() {
+    let context = uv_test::test_context!("3.12");
+    let server = PackseServer::new("yanked/alternative-dependencies-only-yanked.toml");
+
+    uv_snapshot!(context.filters(), command(&context, &server)
+        .arg("parent")
+        , @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because dependency<=1.5.0 was yanked and parent<=1.0.0 depends on dependency<2, we can conclude that parent<=1.0.0 cannot be used.
+             And because only the following versions of parent are available:
+                 parent<=1.0.0
+                 parent>=2.0.0
+             we can conclude that parent<2.0.0 cannot be used. (1)
+
+             Because dependency>=2.0.0 was yanked and parent>=2.0.0 depends on dependency>=2, we can conclude that parent>=2.0.0 cannot be used.
+             And because we know from (1) that parent<2.0.0 cannot be used, we can conclude that all versions of parent cannot be used.
+             And because you require parent, we can conclude that your requirements are unsatisfiable.
+    ");
+
+    // Distinct parent dependency ranges should remain visible without enumerating unavailable dependency releases.
+    context.assert_not_installed("parent");
+}
+
+/// Alternative dependency ranges only contain yanked releases, but an unyanked release exists between the ranges.
+///
+/// ```text
+/// alternative-dependencies-yanked-with-available-gap
+/// ├── environment
+/// │   └── python3.12
+/// ├── root
+/// │   └── requires parent
+/// │       ├── satisfied by parent-1.0.0
+/// │       └── satisfied by parent-2.0.0
+/// ├── dependency
+/// │   ├── dependency-1.0.0 (yanked)
+/// │   ├── dependency-1.5.0 (yanked)
+/// │   ├── dependency-2.5.0
+/// │   ├── dependency-3.0.0 (yanked)
+/// │   └── dependency-3.5.0 (yanked)
+/// └── parent
+///     ├── parent-1.0.0
+///     │   └── requires dependency>=1,<2
+///     │       └── unsatisfied: no matching version
+///     └── parent-2.0.0
+///         └── requires dependency>=3,<4
+///             └── unsatisfied: no matching version
+/// ```
+#[test]
+fn alternative_dependencies_yanked_with_available_gap() {
+    let context = uv_test::test_context!("3.12");
+    let server =
+        PackseServer::new("yanked/alternative-dependencies-yanked-with-available-gap.toml");
+
+    uv_snapshot!(context.filters(), command(&context, &server)
+        .arg("parent")
+        , @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: No solution found when resolving dependencies
+      cause: Because dependency<=1.5.0 was yanked and parent<=1.0.0 depends on dependency<2, we can conclude that parent<=1.0.0 cannot be used.
+             And because only the following versions of parent are available:
+                 parent<=1.0.0
+                 parent>=2.0.0
+             we can conclude that parent<2.0.0 cannot be used. (1)
+
+             Because dependency>=3.0.0 was yanked and parent>=2.0.0 depends on dependency>=3, we can conclude that parent>=2.0.0 cannot be used.
+             And because we know from (1) that parent<2.0.0 cannot be used, we can conclude that all versions of parent cannot be used.
+             And because you require parent, we can conclude that your requirements are unsatisfiable.
+    ");
+
+    // An available version between incompatible dependency ranges must not be described as yanked.
+    context.assert_not_installed("parent");
 }
 
 /// The user requires a version of package `a` which only matches yanked versions.

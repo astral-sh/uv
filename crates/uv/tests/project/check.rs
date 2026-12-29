@@ -3,7 +3,7 @@ use std::process::Command;
 use anyhow::Result;
 use assert_cmd::assert::OutputAssertExt;
 use assert_fs::prelude::*;
-use indoc::indoc;
+use indoc::{formatdoc, indoc};
 use insta::assert_snapshot;
 use serde_json::json;
 use wiremock::matchers::{body_string_contains, method, path};
@@ -16,18 +16,22 @@ use uv_test::{diff_snapshot, uv_snapshot};
 fn workspace_check(context: &uv_test::TestContext) -> Command {
     let mut command = context.check();
     command.env("TY_OUTPUT_FORMAT", "concise");
-    // Select ty 0.0.80 independently of the suite-wide cutoff so these checks
+    // Select ty 0.0.90 independently of the suite-wide cutoff so these checks
     // can exercise new ty features without disrupting other tests.
-    command.env(EnvVars::UV_EXCLUDE_NEWER, "2026-09-10T00:00:00Z");
+    command.env(EnvVars::UV_EXCLUDE_NEWER, "2026-10-21T00:00:00Z");
     command
 }
 
 fn write_workspace_member(context: &uv_test::TestContext, name: &str, source: &str) -> Result<()> {
     let member = context.temp_dir.child("packages").child(name);
     member.create_dir_all()?;
-    member.child("pyproject.toml").write_str(&format!(
-        "[project]\nname = \"{name}\"\nversion = \"0.1.0\"\nrequires-python = \">=3.12\"\ndependencies = []\n"
-    ))?;
+    member.child("pyproject.toml").write_str(&formatdoc! {r#"
+        [project]
+        name = "{name}"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = []
+    "#})?;
     member.child("main.py").write_str(source)?;
 
     Ok(())
@@ -1316,7 +1320,7 @@ fn check_no_sync_creates_lock_without_sync() -> Result<()> {
     }, {
         assert_snapshot!(context.read("uv.lock"), @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -1495,7 +1499,7 @@ fn check_no_sync_updates_stale_lock_without_sync() -> Result<()> {
         +++ new
         @@ -1,26 +1,26 @@
          version = 1
-         revision = 3
+         revision = 5
          requires-python = ">=3.12"
 
          [options]
@@ -1573,6 +1577,7 @@ fn check_no_sync_locked_rejects_stale_lock_without_update() -> Result<()> {
     ----- stderr -----
     warning: `uv check` is experimental and may change without warning. Pass `--preview-features check-command` to disable this warning.
     error: The lockfile at `uv.lock` needs to be updated, but `--locked` was provided.
+      cause: Requirements for `project==0.1.0` changed from `a==1` to `a==2`
 
     hint: To update the lockfile, run `uv lock`.
     "
@@ -1841,8 +1846,9 @@ async fn check_uses_exact_ty_version_from_selected_included_group() -> Result<()
 #[test]
 #[cfg(feature = "test-pypi")]
 fn check_locked_tool_rejects_invalid_hash() -> Result<()> {
-    let context =
-        uv_test::test_context!("3.12").with_filter((r"sha256:[0-9a-f]{64}", "sha256:[HASH]"));
+    let context = uv_test::test_context!("3.12")
+        .with_filter((r"sha256:[0-9a-f]{64}", "sha256:[HASH]"))
+        .with_filtered_http_retries();
 
     context
         .temp_dir
@@ -2063,15 +2069,15 @@ fn check_uses_ty_version_from_forked_lock() -> Result<()> {
     Ok(())
 }
 
+/// A workspace member used as a tool is a direct requirement of its isolated environment.
+/// Its own dependencies are transitive there.
 #[test]
-#[cfg(feature = "test-pypi")]
 fn check_uses_workspace_ty_subgraph_from_lock() -> Result<()> {
+    let server = PackseServer::new("simple/single-package.toml");
     let context = uv_test::test_context!("3.12");
 
-    context
-        .temp_dir
-        .child("pyproject.toml")
-        .write_str(indoc! {r#"
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
         [project]
         name = "project"
         version = "0.1.0"
@@ -2087,14 +2093,14 @@ fn check_uses_workspace_ty_subgraph_from_lock() -> Result<()> {
         [tool.uv.workspace]
         members = ["ty"]
     "#})?;
+
     let ty = context.temp_dir.child("ty");
-    ty.create_dir_all()?;
     ty.child("pyproject.toml").write_str(indoc! {r#"
         [project]
         name = "ty"
         version = "1.2.3"
         requires-python = ">=3.12"
-        dependencies = []
+        dependencies = ["a==1.0.0"]
 
         [project.scripts]
         ty = "ty:main"
@@ -2103,22 +2109,30 @@ fn check_uses_workspace_ty_subgraph_from_lock() -> Result<()> {
         requires = ["uv_build>=0.7,<10000"]
         build-backend = "uv_build"
     "#})?;
-    let ty_package = ty.child("src").child("ty");
-    ty_package.create_dir_all()?;
-    ty_package.child("__init__.py").write_str(indoc! {r#"
+
+    ty.child("src/ty/__init__.py").write_str(indoc! {r#"
         import sys
+        from importlib.metadata import distribution
 
         def main():
             if "--version" in sys.argv:
                 print("ty 1.2.3")
             else:
+                assert distribution("ty").read_text("REQUESTED") is not None
+                assert distribution("a").read_text("REQUESTED") is None
                 print("All checks passed!")
     "#})?;
+
     context.temp_dir.child("main.py").write_str("x = 1")?;
 
     uv_snapshot!(
         context.filters(),
-        context.check().arg("--no-sync").arg("--show-version"),
+        context
+            .check()
+            .arg("--no-sync")
+            .arg("--show-version")
+            .arg("--index")
+            .arg(server.index_url()),
         @"
     exit_code: 0 (success)
     ----- stdout -----
@@ -2126,7 +2140,7 @@ fn check_uses_workspace_ty_subgraph_from_lock() -> Result<()> {
 
     ----- stderr -----
     warning: `uv check` is experimental and may change without warning. Pass `--preview-features check-command` to disable this warning.
-    Installed 1 package in [TIME]
+    Installed 2 packages in [TIME]
     Using ty 1.2.3
     "
     );
@@ -2427,6 +2441,7 @@ fn check_respects_exclude_newer_package_for_ty_selection() -> Result<()> {
     All checks passed!
 
     ----- stderr -----
+    Resolving despite existing lockfile: Exclude-newer override removed for package `ty`
     Using ty 0.0.16
     ");
 
@@ -3021,7 +3036,7 @@ fn check_isolated_no_project() -> Result<()> {
         .filters()
         .into_iter()
         .chain([(
-            r"info:   4\. \[CACHE_DIR\]/builds-v0/\[TMP\]/lib64/python\d+\.\d+/site-packages \(site-packages\)\n",
+            r"info:   4\. \[CACHE_DIR\]/builds-\[VERSION\]/\[TMP\]/lib64/python\d+\.\d+/site-packages \(site-packages\)\n",
             "",
         )])
         .collect::<Vec<_>>();
@@ -3029,9 +3044,8 @@ fn check_isolated_no_project() -> Result<()> {
     uv_snapshot!(
         filters,
         context
-            .command()
+            .check()
             .arg("--isolated")
-            .arg("check")
             .arg("--no-project")
             .env(EnvVars::UV_EXCLUDE_NEWER, "2026-02-15T00:00:00Z")
             .env(EnvVars::VIRTUAL_ENV, context.venv.as_os_str()),
@@ -3047,7 +3061,7 @@ fn check_isolated_no_project() -> Result<()> {
     info: Searched in the following paths during module resolution:
     info:   1. [TEMP_DIR]/ (first-party code)
     info:   2. vendored://stdlib (stdlib typeshed stubs vendored by ty)
-    info:   3. [CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages (site-packages)
+    info:   3. [CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages (site-packages)
     info: make sure your Python environment is properly configured: https://docs.astral.sh/ty/modules/#python-environment
     info: rule `unresolved-import` is enabled by default
 
@@ -3290,6 +3304,37 @@ fn check_no_install_project_env_var_conflicts() -> Result<()> {
     error: the argument `UV_NO_INSTALL_PROJECT` (environment variable) cannot be used with `--no-project`
     "
     );
+
+    Ok(())
+}
+
+#[test]
+fn check_isolated_incompatible_python() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [dependency-groups]
+        dev = []
+
+        [tool.uv.dependency-groups]
+        dev = { requires-python = ">=3.13" }
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.check()
+        .arg("--preview-features").arg("check-command")
+        .arg("--isolated")
+        .arg("--python").arg("3.12"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: The requested interpreter resolved to Python 3.12.[X], which is incompatible with the project's Python requirement: `>=3.13` (from `tool.uv.dependency-groups.dev.requires-python`).
+    ");
 
     Ok(())
 }

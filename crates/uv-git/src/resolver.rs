@@ -8,7 +8,7 @@ use papaya::{HashMap, ResizeMode};
 use reqwest_middleware::ClientWithMiddleware;
 use tracing::debug;
 
-use uv_cache_key::{RepositoryUrl, cache_digest};
+use uv_cache_key::{GitUpstreamUrl, cache_digest};
 use uv_fs::{LockedFile, LockedFileError, LockedFileMode};
 use uv_git_types::{GitHubRepository, GitOid, GitReference, GitUrl};
 use uv_static::EnvVars;
@@ -62,8 +62,8 @@ impl GitResolverError {
 /// HTTP settings for fetching a Git repository.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GitHttpSettings {
-    disable_ssl: bool,
-    offline: bool,
+    pub(crate) disable_ssl: bool,
+    pub(crate) offline: bool,
 }
 
 impl GitHttpSettings {
@@ -140,7 +140,8 @@ impl GitResolver {
         }
 
         // If the URL is a GitHub URL, attempt to resolve it via the GitHub API.
-        let Some(GitHubRepository { owner, repo }) = GitHubRepository::parse(url.repository())
+        let Some(GitHubRepository { owner, repo }) =
+            GitHubRepository::parse(url.repository().as_url())
         else {
             return Ok(None);
         };
@@ -152,11 +153,14 @@ impl GitResolver {
         }
 
         // Determine the Git reference.
-        let rev = url.reference().as_rev();
+        let reference = url
+            .reference()
+            .as_url_rev()
+            .unwrap_or_else(|| "HEAD".into());
 
         let github_api_base_url = std::env::var(EnvVars::UV_GITHUB_FAST_PATH_URL)
             .unwrap_or("https://api.github.com/repos".to_owned());
-        let github_api_url = format!("{github_api_base_url}/{owner}/{repo}/commits/{rev}");
+        let github_api_url = format!("{github_api_base_url}/{owner}/{repo}/commits/{reference}");
 
         debug!("Querying GitHub for commit at: {github_api_url}");
         let mut request = client.get(&github_api_url);
@@ -238,16 +242,9 @@ impl GitResolver {
         .await?;
 
         // Fetch the Git repository.
+        let source = GitSource::new(url.as_ref().clone(), cache, http_settings);
         let source = if let Some(reporter) = reporter {
-            GitSource::new(url.as_ref().clone(), cache, http_settings.offline)
-                .with_reporter(reporter)
-        } else {
-            GitSource::new(url.as_ref().clone(), cache, http_settings.offline)
-        };
-
-        // If necessary, disable SSL.
-        let source = if http_settings.disable_ssl {
-            source.dangerous()
+            source.with_reporter(reporter)
         } else {
             source
         };
@@ -274,12 +271,10 @@ impl GitResolver {
     /// layer. For example: removing `#subdirectory=pkg_dir`-like fragments, and removing `git+`
     /// prefix kinds.
     ///
-    /// This method will only return precise URLs for URLs that have already been resolved via
-    /// [`resolve_precise`], and will return `None` for URLs that have not been resolved _or_
-    /// already have a precise reference.
+    /// Returns a URL if its commit is already known or has been resolved by this resolver.
+    /// Returns `None` for unresolved named or ambiguous references.
     pub fn precise(&self, url: GitUrl) -> Option<GitUrl> {
-        let reference = RepositoryReference::from(&url);
-        let precise = self.get(&reference)?;
+        let precise = self.get_precise(&url)?;
         url.with_precise(precise).ok()
     }
 
@@ -325,8 +320,8 @@ pub struct ResolvedRepositoryReference {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RepositoryReference {
-    /// The URL of the Git repository, with any query parameters and fragments removed.
-    pub url: RepositoryUrl,
+    /// The normalized Git repository URL used as the repository's identity.
+    pub url: GitUpstreamUrl,
     /// The reference to the commit to use, which could be a branch, tag, or revision.
     pub reference: GitReference,
 }

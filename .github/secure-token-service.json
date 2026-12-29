@@ -24,11 +24,40 @@
   },
   "rules": [
     {
+      "caller": "uv",
+      "environment": "automations",
+      "caller_ref": "refs/pull/*/merge",
+      "caller_workflow": "ci.yml",
+      "reusable_workflow": "astral-sh/uv-dev/.github/workflows/publish-binary-size.yml@373da20ba8956b8b585d29d706ebb2f5d565432b",
+      "on": ["pull_request"],
+      "permissions": { "pull_requests": "write" },
+      "target": "uv"
+    },
+    {
+      "caller": "uv-dev",
+      "environment": "automations",
+      "caller_ref": "refs/pull/*/merge",
+      "caller_workflow": "ci.yml",
+      "reusable_workflow": "astral-sh/uv-dev/.github/workflows/publish-binary-size.yml@373da20ba8956b8b585d29d706ebb2f5d565432b",
+      "on": ["pull_request"],
+      "permissions": { "pull_requests": "write" },
+      "target": "uv-dev"
+    },
+    {
       "caller": "uv-dev",
       "environment": "automations",
       "caller_workflow": "import-codspeed-profiles.yml",
       "on": ["push", "workflow_dispatch"],
       "permissions": { "actions": "read" },
+      "target": "uv"
+    },
+    {
+      "caller": "uv",
+      "environment": "automations",
+      "caller_ref": "refs/heads/main",
+      "caller_workflow": "publish-test-inventory.yml",
+      "on": ["workflow_dispatch"],
+      "permissions": { "pull_requests": "write" },
       "target": "uv"
     },
     {
@@ -137,7 +166,7 @@
       "environment": "automations",
       "caller_ref": "refs/pull/*/merge",
       "caller_workflow": "ci.yml",
-      "reusable_workflow": "pull-request-security-review.yml",
+      "reusable_workflow": "astral-sh/github-actions/.github/workflows/pull-request-security-review.yml@999996b006ba2a3fc1a6de043b530ee2628f81f5",
       "on": ["pull_request"],
       "permissions": { "pull_requests": "write" },
       "target": "uv"
@@ -153,11 +182,31 @@
       "target": "uv"
     },
     {
+      "caller": "uv",
+      "environment": "automations",
+      "caller_ref": "refs/pull/*/merge",
+      "caller_workflow": "ci.yml",
+      "reusable_workflow": "pull-request-code-quality-review.yml",
+      "on": ["pull_request"],
+      "permissions": { "pull_requests": "write" },
+      "target": "uv"
+    },
+    {
+      "caller": "uv-dev",
+      "environment": "automations",
+      "caller_ref": "refs/pull/*/merge",
+      "caller_workflow": "ci.yml",
+      "reusable_workflow": "pull-request-code-quality-review.yml",
+      "on": ["pull_request"],
+      "permissions": { "pull_requests": "write" },
+      "target": "uv-dev"
+    },
+    {
       "caller": "uv-dev",
       "environment": "automations",
       "caller_workflow": "pull-request-conflicts.yml",
       "reusable_workflow": "rebase-conflicted-pull-request.yml",
-      "on": ["push", "workflow_dispatch"],
+      "on": ["workflow_dispatch"],
       "permissions": { "contents": "write", "workflows": "write" },
       "target": "uv-dev"
     },
@@ -166,7 +215,7 @@
       "environment": "automations",
       "caller_workflow": "pull-request-conflicts.yml",
       "reusable_workflow": "rebase-conflicted-pull-request.yml",
-      "on": ["push", "workflow_dispatch"],
+      "on": ["workflow_dispatch"],
       "permissions": { "contents": "write", "workflows": "write" },
       "targets": ["uv", "uv-dev"],
       "installation": "automations"
@@ -211,6 +260,17 @@
       },
       "targets": ["uv", "uv-dev"],
       "installation": "automations"
+    },
+    {
+      "caller": "uv",
+      "environment": "automations",
+      "caller_workflow": "ai-policy.yml",
+      "on": ["workflow_dispatch"],
+      "permissions": {
+        "issues": "write",
+        "pull_requests": "write"
+      },
+      "target": "uv"
     }
   ]
 }

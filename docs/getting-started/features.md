@@ -88,11 +88,13 @@ See the documentation on [locking environments](../pip/compile.md) for details.
 
 !!! important
 
-    These commands do not exactly implement the interfaces and behavior of the tools they are based on. The further you stray from common workflows, the more likely you are to encounter differences. Consult the [pip-compatibility guide](../pip/compatibility.md) for details.
+    These commands do not exactly implement the interfaces and behavior of the tools they are based
+    on. The further you stray from common workflows, the more likely you are to encounter
+    differences. Consult the [pip-compatibility guide](../pip/compatibility.md) for details.
 
 ## Utility
 
-Managing and inspecting uv's state, such as the cache, storage directories, or performing a
+Managing and inspecting uv's state, such as the cache and storage directories, or performing a
 self-update:
 
 - `uv cache clean`: Remove cache entries.

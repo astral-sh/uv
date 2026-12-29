@@ -1,0 +1,482 @@
+# Keep Codex in a separate workflow so it cannot get write access to uv-dev through STS.
+on:
+  workflow_call:
+    secrets:
+      OPENAI_IDENTITY_PROVIDER_ID:
+        required: true
+      OPENAI_SERVICE_ACCOUNT_ID:
+        required: true
+    inputs:
+      issue:
+        type: string
+        required: true
+      issue-number:
+        type: string
+        required: true
+      reproduction-result:
+        type: string
+        required: true
+      reproduction-thread-artifact-id:
+        type: string
+        required: true
+      parent-pull-request:
+        type: string
+        required: true
+      parent-head-ref:
+        type: string
+        required: true
+      parent-head-sha:
+        type: string
+        required: true
+      runner:
+        type: string
+        required: true
+    outputs:
+      bundle-artifact-id:
+        value: ${{ jobs.fix.outputs.bundle-artifact-id }}
+      context-artifact-id:
+        value: ${{ jobs.fix.outputs.context-artifact-id }}
+      context-sha:
+        value: ${{ jobs.fix.outputs.context-sha }}
+      created:
+        value: ${{ jobs.fix.outputs.created }}
+      existing-head:
+        value: ${{ jobs.fix.outputs.existing-head }}
+      parent-head-sha:
+        value: ${{ jobs.fix.outputs.parent-head-sha }}
+      publish:
+        value: ${{ jobs.fix.outputs.publish }}
+      pull-request-title:
+        value: ${{ jobs.fix.outputs.pull-request-title }}
+      result:
+        value: ${{ jobs.fix.outputs.result }}
+
+permissions: {}
+
+env:
+  UV_LOCKED: 1
+
+jobs:
+  fix:
+    runs-on: ${{ inputs.runner }}
+    environment:
+      name: automations
+      deployment: false
+    timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: read
+      id-token: write # Authenticate Codex to OpenAI via OIDC.
+      issues: read
+    outputs:
+      bundle-artifact-id: ${{ steps.upload-fix.outputs.artifact-id }}
+      context-artifact-id: ${{ steps.upload-context.outputs.artifact-id }}
+      context-sha: ${{ steps.issue-context.outputs.head-sha }}
+      created: ${{ steps.commit-fix.outputs.created }}
+      existing-head: ${{ steps.prepare.outputs.existing-head }}
+      parent-head-sha: ${{ steps.prepare.outputs.parent-head-sha }}
+      publish: ${{ steps.commit-fix.outputs.publish }}
+      pull-request-title: ${{ steps.commit-fix.outputs.pull-request-title }}
+      result: ${{ steps.commit-fix.outputs.result }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: $/.github/actions/setup-uv-toolchain
+        with:
+          group: jaq
+
+      - name: "Load issue context"
+        id: issue-context
+        uses: $/.github/actions/load-issue-context
+        with:
+          issue-number: ${{ inputs.issue-number }}
+          path: ${{ runner.temp }}/fix-bug/issue-context
+
+      - name: "Load reproduction Codex thread"
+        id: reproduction-thread
+        uses: $/.github/actions/load-codex-thread
+        with:
+          repository: ${{ github.repository }}
+          run-id: ${{ github.run_id }}
+          artifact-id: ${{ inputs.reproduction-thread-artifact-id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/codex-home/sessions
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+
+      - name: "Install required Python versions"
+        env:
+          UV_PYTHON_DOWNLOADS_JSON_URL: crates/uv-python-managed/download-metadata.json
+        run: uv python install
+
+      - name: "Prepare trusted bug-fix context"
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ inputs.issue }}
+          ISSUE_NUMBER: ${{ inputs.issue-number }}
+          PARENT_HEAD_REF: ${{ inputs.parent-head-ref }}
+          PARENT_HEAD_SHA: ${{ inputs.parent-head-sha }}
+          PARENT_PULL_REQUEST: ${{ inputs.parent-pull-request }}
+          REPRODUCTION_RESULT: ${{ inputs.reproduction-result }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/codex-home"
+          cp agents/codex/config.toml "$RUNNER_TEMP/codex-home/config.toml"
+          cp agents/prompts/fix-reproduced-bug.md "$RUNNER_TEMP/fix-reproduced-bug.md"
+          cp agents/schemas/fix-reproduced-bug.json "$RUNNER_TEMP/fix-reproduced-bug.json"
+
+          gh issue view "$ISSUE" \
+            --repo "$GITHUB_REPOSITORY" \
+            --json number,title,body,author \
+            > "$RUNNER_TEMP/issue-triage-event.json"
+          printf '%s\n' "$REPRODUCTION_RESULT" > "$RUNNER_TEMP/bug-reproduction-result.json"
+
+          issue_number="$(jaq --raw-output '.number' "$RUNNER_TEMP/issue-triage-event.json")"
+          if ! [[ "$ISSUE_NUMBER" =~ ^[1-9][0-9]*$ ]] ||
+            [ "$issue_number" != "$ISSUE_NUMBER" ] ||
+            [ "$PARENT_HEAD_REF" != "automations/reproduce-bug/$issue_number" ] ||
+            ! [[ "$PARENT_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] ||
+            ! [[ "$PARENT_PULL_REQUEST" =~ ^https://github\.com/astral-sh/uv-dev/pull/[1-9][0-9]*$ ]]; then
+            echo "The regression-test pull request context is invalid." >&2
+            exit 1
+          fi
+
+          pull_request_number="${PARENT_PULL_REQUEST##*/}"
+          gh api "repos/astral-sh/uv-dev/pulls/$pull_request_number" \
+            > "$RUNNER_TEMP/bug-regression-pull-request.json"
+          if ! jaq --exit-status \
+            --arg head_ref "$PARENT_HEAD_REF" '
+              (.state == "open" or .state == "closed")
+              and .base.ref == "main"
+              and .base.repo.full_name == "astral-sh/uv-dev"
+              and .head.repo.full_name == "astral-sh/uv-dev"
+              and .head.ref == $head_ref
+              and (.head.sha | test("^[0-9a-f]{40}$"))
+            ' "$RUNNER_TEMP/bug-regression-pull-request.json" > /dev/null; then
+            echo "The regression-test pull request no longer matches its verified branch." >&2
+            exit 1
+          fi
+          expected_parent_head_sha="$PARENT_HEAD_SHA"
+          PARENT_HEAD_SHA="$(jaq --raw-output '.head.sha' \
+            "$RUNNER_TEMP/bug-regression-pull-request.json")"
+
+          if jaq --exit-status '.state == "closed"' \
+            "$RUNNER_TEMP/bug-regression-pull-request.json" > /dev/null; then
+            gh api repos/astral-sh/uv/pulls \
+              --method GET \
+              --raw-field state=all \
+              --raw-field head="astral-sh:$PARENT_HEAD_REF" \
+              --raw-field base=main \
+              > "$RUNNER_TEMP/promoted-regression-pull-requests.json"
+            if ! jaq --exit-status \
+              --arg head_ref "$PARENT_HEAD_REF" \
+              --arg head_sha "$PARENT_HEAD_SHA" '
+                length == 1
+                and (.[0].state == "open" or .[0].merged_at != null)
+                and .[0].base.ref == "main"
+                and .[0].base.repo.full_name == "astral-sh/uv"
+                and .[0].head.repo.full_name == "astral-sh/uv"
+                and .[0].head.ref == $head_ref
+                and .[0].head.sha == $head_sha
+              ' "$RUNNER_TEMP/promoted-regression-pull-requests.json" > /dev/null; then
+              echo "The closed regression-test pull request was not promoted at its verified head." >&2
+              exit 1
+            fi
+          fi
+
+          git -c core.hooksPath=/dev/null fetch --no-tags \
+            https://github.com/astral-sh/uv-dev.git "refs/heads/$PARENT_HEAD_REF"
+          if [ "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$PARENT_HEAD_SHA" ]; then
+            echo "The regression-test branch changed; refusing to use a stale revision." >&2
+            exit 1
+          fi
+
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" "$PARENT_HEAD_SHA" ||
+            ! git merge-base --is-ancestor "$expected_parent_head_sha" "$PARENT_HEAD_SHA"; then
+            echo "The regression-test branch does not extend its verified revision." >&2
+            exit 1
+          fi
+
+          while IFS= read -r -d '' path; do
+            case "$path" in
+              crates/uv/tests/*|crates/uv-client/tests/it/*) ;;
+              *)
+                echo "The regression-test commit changes a non-test file: $path" >&2
+                exit 1
+                ;;
+            esac
+          done < <(git diff --name-only -z "$GITHUB_SHA" "$PARENT_HEAD_SHA")
+
+          fix_branch="automations/fix-bug/$issue_number"
+          gh pr list \
+            --repo astral-sh/uv-dev \
+            --head "$fix_branch" \
+            --state open \
+            --json number \
+            --limit 2 \
+            > "$RUNNER_TEMP/bug-fix-pull-requests.json"
+          if [ "$(jaq 'length' "$RUNNER_TEMP/bug-fix-pull-requests.json")" -gt 1 ]; then
+            echo "Multiple open pull requests claim the bug-fix branch." >&2
+            exit 1
+          fi
+
+          fix_head="$(git ls-remote --heads \
+            https://github.com/astral-sh/uv-dev.git \
+            "refs/heads/$fix_branch" | cut -f 1)"
+          existing=false
+          if [ -n "$fix_head" ]; then
+            if ! [[ "$fix_head" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "The existing bug-fix branch head is invalid." >&2
+              exit 1
+            fi
+
+            gh api "repos/astral-sh/uv-dev/commits/$fix_head" \
+              > "$RUNNER_TEMP/bug-fix-commit.json"
+            if ! jaq --exit-status --arg head_sha "$fix_head" '
+              .sha == $head_sha
+              and .author.login == "astral-automations-bot[bot]"
+              and .committer.login == "astral-automations-bot[bot]"
+            ' "$RUNNER_TEMP/bug-fix-commit.json" > /dev/null; then
+              echo "The existing bug-fix branch is not owned by this automation." >&2
+              exit 1
+            fi
+
+            if [ "$(jaq 'length' "$RUNNER_TEMP/bug-fix-pull-requests.json")" = "1" ]; then
+              fix_pull_request_number="$(jaq '.[0].number' \
+                "$RUNNER_TEMP/bug-fix-pull-requests.json")"
+              gh api "repos/astral-sh/uv-dev/pulls/$fix_pull_request_number" \
+                > "$RUNNER_TEMP/bug-fix-pull-request.json"
+              if ! jaq --exit-status \
+                --arg head_ref "$fix_branch" \
+                --arg head_sha "$fix_head" \
+                --arg parent_ref "$PARENT_HEAD_REF" '
+                  .state == "open"
+                  and .user.login == "astral-automations-bot[bot]"
+                  and .base.repo.full_name == "astral-sh/uv-dev"
+                  and .base.ref == $parent_ref
+                  and .head.repo.full_name == "astral-sh/uv-dev"
+                  and .head.ref == $head_ref
+                  and .head.sha == $head_sha
+                ' "$RUNNER_TEMP/bug-fix-pull-request.json" > /dev/null; then
+                echo "The existing bug-fix pull request is not owned by this automation." >&2
+                exit 1
+              fi
+            fi
+
+            git -c core.hooksPath=/dev/null fetch --no-tags \
+              https://github.com/astral-sh/uv-dev.git "refs/heads/$fix_branch"
+            if [ "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$fix_head" ] ||
+              [ "$(git rev-parse "$fix_head^")" != "$PARENT_HEAD_SHA" ] ||
+              [ "$(git show --no-patch --format=%s "$fix_head")" != "Fix reproduced bug" ] ||
+              [ "$(git show --no-patch --format=%ae "$fix_head")" != \
+                "305554984+astral-automations-bot[bot]@users.noreply.github.com" ]; then
+              echo "The existing bug-fix branch is not the expected automated fix." >&2
+              exit 1
+            fi
+
+            existing=true
+          elif [ "$(jaq 'length' "$RUNNER_TEMP/bug-fix-pull-requests.json")" != "0" ]; then
+            echo "The bug-fix pull request exists, but its branch is missing." >&2
+            exit 1
+          fi
+
+          git -c core.hooksPath=/dev/null checkout --detach \
+            "$PARENT_HEAD_SHA"
+          if [ "$existing" = "true" ]; then
+            git -c core.hooksPath=/dev/null checkout --detach "$fix_head"
+          fi
+          {
+            echo "existing=$existing"
+            echo "existing-head=$fix_head"
+            echo "parent-head-sha=$PARENT_HEAD_SHA"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: "Fix reproduced bug"
+        id: fix-bug
+        if: steps.prepare.outputs.existing != 'true'
+        uses: openai/codex-action@7c536bb5d85a1862fb9196883f1e73ac7f857114 # v1.15
+        env:
+          CARGO_HOME: ${{ runner.temp }}/fix-bug/cargo-home
+          GH_TOKEN: ${{ github.token }}
+          INSTA_UPDATE: "no"
+          # The sandbox can write to TMPDIR. Runner executables live elsewhere under runner.temp.
+          TMPDIR: ${{ runner.temp }}/fix-bug
+          UV_CACHE_DIR: ${{ runner.temp }}/fix-bug/uv-cache
+        with:
+          codex-version: "0.172.0"
+          github-oidc: "true"
+          oidc-audience: https://api.openai.com/v1
+          identity-provider-id: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
+          service-account-id: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
+          codex-home: "${{ runner.temp }}/codex-home"
+          model: gpt-6.2-sol
+          effort: high
+          codex-args: >-
+            ["resume", "${{ steps.reproduction-thread.outputs.session-id }}", "-"]
+          permission-profile: "fix-reproduced-bug"
+          safety-strategy: drop-sudo
+          allow-users: "*"
+          prompt-file: "${{ runner.temp }}/fix-reproduced-bug.md"
+          output-schema-file: "${{ runner.temp }}/fix-reproduced-bug.json"
+
+      - name: "Upload Codex thread"
+        if: always() && steps.prepare.outputs.existing != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: codex-thread-fix-reproduced-bug-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/codex-home/sessions
+          if-no-files-found: warn
+
+      - name: "Commit verified bug fix"
+        id: commit-fix
+        env:
+          EXISTING_FIX: ${{ steps.prepare.outputs.existing }}
+          FIX_RESULT: ${{ steps.fix-bug.outputs.final-message }}
+          GIT_INDEX_FILE: ${{ runner.temp }}/fix-bug.index
+          PARENT_HEAD_SHA: ${{ steps.prepare.outputs.parent-head-sha }}
+        run: |
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_RUNTIME_TOKEN
+          if [ "$EXISTING_FIX" = "true" ]; then
+            FIX_RESULT="$(jaq --null-input --compact-output \
+              --arg issue_title "$(jaq --raw-output '.title' \
+                "$RUNNER_TEMP/issue-triage-event.json")" '{
+                outcome: "fixed",
+                summary: "Reused the existing verified automated bug fix.",
+                validation: ["Verified the production fix and existing regression test."],
+                pull_request_title: $issue_title
+              }')"
+          fi
+
+          printf '%s\n' "$FIX_RESULT" > "$RUNNER_TEMP/bug-fix-result.json"
+          fix_outcome="$(jaq --raw-output '.outcome' "$RUNNER_TEMP/bug-fix-result.json")"
+
+          # Start with a clean index and reject embedded repositories before Git can inspect them.
+          git read-tree HEAD
+          git -c core.hooksPath=/dev/null add -A
+          staged_modes="$(git ls-files --format='%(objectmode)')"
+          if grep -Fxq '160000' <<< "$staged_modes"; then
+            echo "The bug fix contains an embedded Git repository." >&2
+            exit 1
+          fi
+
+          if git diff --cached --quiet && [ "$EXISTING_FIX" != "true" ]; then
+            if [ "$fix_outcome" != "not_fixed" ]; then
+              echo "Codex reported a fix, but the checkout is unchanged." >&2
+              exit 1
+            fi
+            {
+              echo "created=false"
+              echo "publish=false"
+              jaq --raw-output '
+                del(.pull_request_title) | "result=\(tojson)"
+              ' "$RUNNER_TEMP/bug-fix-result.json"
+            } >> "$GITHUB_OUTPUT"
+            jaq --raw-output '.summary' "$RUNNER_TEMP/bug-fix-result.json" \
+              >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [ "$fix_outcome" != "fixed" ] || ! jaq --exit-status '
+            (.validation | length > 0)
+            and (.pull_request_title | type == "string" and length > 0
+              and (test("[\\r\\n]") | not))
+          ' "$RUNNER_TEMP/bug-fix-result.json" > /dev/null; then
+            echo "The modified checkout does not contain a validated bug fix and pull request." >&2
+            exit 1
+          fi
+
+          source_changed=false
+          regression_changed=false
+          changed_files=0
+          while IFS= read -r -d '' path; do
+            case "$path" in
+              crates/*/src/*)
+                source_changed=true
+                ;;
+              crates/uv/tests/*|crates/uv-client/tests/it/*)
+                if git diff --name-only "$GITHUB_SHA" "$PARENT_HEAD_SHA" -- "$path" |
+                  grep -Fxq "$path"; then
+                  regression_changed=true
+                fi
+                ;;
+              *)
+                echo "The bug fix changes a protected or unrelated file: $path" >&2
+                exit 1
+                ;;
+            esac
+            changed_files=$((changed_files + 1))
+          done < <(git diff --cached --name-only -z "$PARENT_HEAD_SHA")
+
+          if [ "$source_changed" != "true" ] || [ "$regression_changed" != "true" ] ||
+            [ "$changed_files" -gt 50 ]; then
+            echo "The fix must update production code and the existing regression test." >&2
+            exit 1
+          fi
+
+          if git diff --cached --raw "$PARENT_HEAD_SHA" |
+            grep -Eq '^:[0-7]+ (120000|160000) '; then
+            echo "The bug fix introduces a symbolic link or Git submodule." >&2
+            exit 1
+          fi
+
+          git diff --cached --check "$PARENT_HEAD_SHA"
+          created=false
+          if [ "$EXISTING_FIX" != "true" ]; then
+            git \
+              -c core.hooksPath=/dev/null \
+              -c user.name="astral-automations-bot[bot]" \
+              -c user.email="305554984+astral-automations-bot[bot]@users.noreply.github.com" \
+              commit --message "Fix reproduced bug"
+            created=true
+          fi
+
+          git -c core.hooksPath=/dev/null bundle create \
+            "$RUNNER_TEMP/fixed-bug.bundle" "$PARENT_HEAD_SHA..HEAD"
+          {
+            echo "created=$created"
+            echo "publish=true"
+            jaq --raw-output '"pull-request-title=\(.pull_request_title)"' \
+              "$RUNNER_TEMP/bug-fix-result.json"
+            jaq --raw-output '
+              del(.pull_request_title) | "result=\(tojson)"
+            ' "$RUNNER_TEMP/bug-fix-result.json"
+          } >> "$GITHUB_OUTPUT"
+          {
+            printf '%s\n\n' '### Reproduced bug fixed'
+            jaq --raw-output '.summary' "$RUNNER_TEMP/bug-fix-result.json"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "Collect updated README"
+        run: |
+          # Move the context out of the writable sandbox before checking the upload path.
+          context="$RUNNER_TEMP/issue-context"
+          mv "$RUNNER_TEMP/fix-bug/issue-context" "$context"
+          if [ -L "$context" ] || [ -L "$context/README.md" ] || [ ! -f "$context/README.md" ]; then
+            echo "The updated README must be a regular file." >&2
+            exit 1
+          fi
+
+      - name: "Upload issue context"
+        id: upload-context
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: issue-fix-context-${{ inputs.issue-number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/issue-context/README.md
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: "Upload verified bug fix"
+        id: upload-fix
+        if: steps.commit-fix.outputs.publish == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fixed-bug-${{ inputs.issue-number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fixed-bug.bundle
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1

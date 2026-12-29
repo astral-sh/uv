@@ -3,7 +3,7 @@ use std::process::Command;
 use anyhow::{Result, bail};
 use assert_cmd::assert::OutputAssertExt;
 use assert_fs::prelude::*;
-use indoc::indoc;
+use indoc::{formatdoc, indoc};
 use insta::assert_snapshot;
 use predicates::prelude::predicate;
 use serde_json::json;
@@ -14,8 +14,9 @@ use wiremock::{
 
 use uv_static::EnvVars;
 
-use uv_test::packse::{PackseServer, scenario::Scenario};
-use uv_test::{uv_snapshot, venv_bin_path};
+use uv_test::package_server::PackageServer;
+use uv_test::packse::PackseServer;
+use uv_test::{site_packages_path, uv_snapshot, venv_bin_path};
 
 #[test]
 fn tool_upgrade_empty() {
@@ -548,7 +549,6 @@ fn tool_upgrade_recomputes_relative_exclude_newer() {
     let context = uv_test::test_context!("3.12")
         .with_filtered_exe_suffix()
         .with_tool_dirs();
-    let tool_dir = context.temp_dir.child("tools");
     let bin_dir = context.temp_dir.child("bin");
 
     context
@@ -583,7 +583,7 @@ fn tool_upgrade_recomputes_relative_exclude_newer() {
     insta::with_settings!({
         filters => context.filters(),
     }, {
-        assert_snapshot!(fs_err::read_to_string(tool_dir.join("black").join("uv-receipt.toml")).unwrap(), @r#"
+        assert_snapshot!(context.read("tools/black/uv-receipt.toml"), @r#"
         [tool]
         requirements = [{ name = "black" }]
         entrypoints = [
@@ -594,6 +594,54 @@ fn tool_upgrade_recomputes_relative_exclude_newer() {
         [tool.options]
         exclude-newer = "2024-03-25T00:00:00Z"
         exclude-newer-span = "P3W"
+        "#);
+    });
+}
+
+/// An explicit settings override must be saved even when no packages need upgrading.
+#[test]
+fn tool_upgrade_noop_updates_options() {
+    let index = old_tool_index();
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+
+    uv_snapshot!(context.filters(), context.tool_install()
+        .arg("python-dotenv")
+        .arg("--index-url")
+        .arg(index.index_url())
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 1 package in [TIME]
+    Prepared 1 package in [TIME]
+    Installed 1 package in [TIME]
+     + python-dotenv==0.10.2.post2
+    Installed 1 executable: dotenv
+    ");
+
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("python-dotenv")
+        .arg("--exclude-newer")
+        .arg("false")
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Nothing to upgrade
+    ");
+
+    insta::with_settings!({ filters => context.filters() }, {
+        assert_snapshot!(context.read("tools/python-dotenv/uv-receipt.toml"), @r#"
+        [tool]
+        requirements = [{ name = "python-dotenv" }]
+        entrypoints = [
+            { name = "dotenv", install-path = "[TEMP_DIR]/bin/dotenv", from = "python-dotenv" },
+        ]
+
+        [tool.options]
+        index-url = "http://[LOCALHOST]/simple/"
+        exclude-newer = false
         "#);
     });
 }
@@ -817,22 +865,76 @@ fn tool_upgrade_all() -> Result<()> {
     Ok(())
 }
 
+/// With `tool-install-locks`, the installed versions are used as resolver preferences, which must
+/// not prevent the upgrade from selecting newer versions.
 #[test]
-fn tool_upgrade_non_existing_package() {
+fn tool_upgrade_all_tool_install_locks() {
+    let old_index = old_tool_index();
+    let new_index = new_tool_index();
+
     let context = uv_test::test_context!("3.12")
         .with_filtered_counts()
         .with_filtered_exe_suffix()
         .with_tool_dirs();
     let bin_dir = context.temp_dir.child("bin");
 
-    // Attempt to upgrade `black`.
+    // Install `babel` from the old index.
+    uv_snapshot!(context.filters(), context.tool_install()
+        .arg("babel")
+        .arg("--index-url")
+        .arg(old_index.index_url())
+        .env(EnvVars::UV_PREVIEW_FEATURES, "tool-install-locks")
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved [N] packages in [TIME]
+    Prepared [N] packages in [TIME]
+    Installed [N] packages in [TIME]
+     + babel==2.6.0
+     + pytz==2018.5
+    Installed 1 executable: pybabel
+    ");
+
+    // Upgrade all from the new index.
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("--all")
+        .arg("--index-url")
+        .arg(new_index.index_url())
+        .env(EnvVars::UV_PREVIEW_FEATURES, "tool-install-locks")
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Updated babel v2.6.0 -> v2.14.0
+     - babel==2.6.0
+     + babel==2.14.0
+     - pytz==2018.5
+    Installed 1 executable: pybabel
+    ");
+}
+
+#[test]
+fn tool_upgrade_missing_tools() {
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_counts()
+        .with_filtered_exe_suffix()
+        .with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+
+    // Attempt to upgrade `black` and `ruff`.
     uv_snapshot!(context.filters(), context.tool_upgrade()
         .arg("black")
+        .arg("ruff")
         .env(EnvVars::PATH, bin_dir.as_os_str()), @"
     exit_code: 1 (failure)
     ----- stderr -----
     error: Failed to upgrade black
-      cause: `black` is not installed; run `uv tool install black` to install
+      cause: `black` is not installed
+
+    hint: To install `black`, run `uv tool install black`.
+    error: Failed to upgrade ruff
+      cause: `ruff` is not installed
+
+    hint: To install `ruff`, run `uv tool install ruff`.
     ");
 
     // Attempt to upgrade all.
@@ -908,7 +1010,9 @@ fn tool_upgrade_not_stop_if_upgrade_fails() -> anyhow::Result<()> {
      - pytz==2018.5
     Installed 1 executable: pybabel
     error: Failed to upgrade python-dotenv
-      cause: `python-dotenv` is missing a valid receipt; run `uv tool install --force python-dotenv` to reinstall
+      cause: `python-dotenv` is missing a valid receipt
+
+    hint: To reinstall `python-dotenv`, run `uv tool install --force python-dotenv`.
     ");
 
     Ok(())
@@ -965,16 +1069,16 @@ fn tool_upgrade_settings() {
 }
 
 #[test]
-fn tool_upgrade_no_binary_package_env_var() {
+fn tool_upgrade_build_package_lists() {
     let context = uv_test::test_context!("3.12")
         .with_filtered_exe_suffix()
         .with_tool_dirs();
-    let tool_dir = context.temp_dir.child("tools");
     let bin_dir = context.temp_dir.child("bin");
 
     uv_snapshot!(context.filters(), context.tool_install()
         .arg("black>=23")
         .arg("--resolution=lowest-direct")
+        .args(["--no-build-package", "saved"])
         .env(EnvVars::PATH, bin_dir.as_os_str()), @"
     exit_code: 0 (success)
     ----- stderr -----
@@ -993,6 +1097,8 @@ fn tool_upgrade_no_binary_package_env_var() {
     uv_snapshot!(context.filters(), context.tool_upgrade()
         .arg("black")
         .arg("--resolution=highest")
+        .args(["--no-build-package", ":none:,kept"])
+        .args(["--no-binary-package", "cli"])
         .env(EnvVars::UV_NO_BINARY_PACKAGE, "iniconfig")
         .env(EnvVars::PATH, bin_dir.as_os_str()), @"
     exit_code: 0 (success)
@@ -1003,13 +1109,15 @@ fn tool_upgrade_no_binary_package_env_var() {
     Installed 2 executables: black, blackd
     ");
 
-    let receipt: toml::Value = toml::from_str(
-        &fs_err::read_to_string(tool_dir.join("black").join("uv-receipt.toml")).unwrap(),
-    )
-    .unwrap();
+    let receipt: toml::Value =
+        toml::from_str(&context.read("tools/black/uv-receipt.toml")).unwrap();
     assert_snapshot!(
         receipt["tool"]["options"]["no-binary-package"].to_string(),
-        @r#"["iniconfig"]"#
+        @r#"["cli", "iniconfig"]"#
+    );
+    assert_snapshot!(
+        receipt["tool"]["options"]["no-build-package"].to_string(),
+        @r#"["kept"]"#
     );
 }
 
@@ -1202,7 +1310,6 @@ fn tool_upgrade_python() {
         .with_filtered_counts()
         .with_filtered_exe_suffix()
         .with_tool_dirs();
-    let tool_dir = context.temp_dir.child("tools");
     let bin_dir = context.temp_dir.child("bin");
 
     uv_snapshot!(context.filters(), context.tool_install()
@@ -1240,9 +1347,9 @@ fn tool_upgrade_python() {
     insta::with_settings!({
         filters => context.filters(),
     }, {
-        let content = fs_err::read_to_string(tool_dir.join("babel").join("pyvenv.cfg")).unwrap();
+        let content = context.read("tools/babel/pyvenv.cfg");
         let lines: Vec<&str> = content.split('\n').collect();
-        assert_snapshot!(lines[lines.len() - 3], @"version_info = 3.12.[X]");
+        assert_snapshot!(lines[lines.len() - 4], @"version_info = 3.12.[X]");
     });
 }
 
@@ -1254,7 +1361,6 @@ fn tool_upgrade_python_with_all() {
         .with_filtered_counts()
         .with_filtered_exe_suffix()
         .with_tool_dirs();
-    let tool_dir = context.temp_dir.child("tools");
     let bin_dir = context.temp_dir.child("bin");
 
     uv_snapshot!(context.filters(), context.tool_install()
@@ -1311,17 +1417,17 @@ fn tool_upgrade_python_with_all() {
     insta::with_settings!({
         filters => context.filters(),
     }, {
-        let content = fs_err::read_to_string(tool_dir.join("babel").join("pyvenv.cfg")).unwrap();
+        let content = context.read("tools/babel/pyvenv.cfg");
         let lines: Vec<&str> = content.split('\n').collect();
-        assert_snapshot!(lines[lines.len() - 3], @"version_info = 3.12.[X]");
+        assert_snapshot!(lines[lines.len() - 4], @"version_info = 3.12.[X]");
     });
 
     insta::with_settings!({
         filters => context.filters(),
     }, {
-        let content = fs_err::read_to_string(tool_dir.join("python-dotenv").join("pyvenv.cfg")).unwrap();
+        let content = context.read("tools/python-dotenv/pyvenv.cfg");
         let lines: Vec<&str> = content.split('\n').collect();
-        assert_snapshot!(lines[lines.len() - 3], @"version_info = 3.12.[X]");
+        assert_snapshot!(lines[lines.len() - 4], @"version_info = 3.12.[X]");
     });
 }
 
@@ -1459,7 +1565,6 @@ async fn tool_upgrade_index_url_keyring_auth() -> Result<()> {
         .with_exclude_newer("2025-01-18T00:00:00Z")
         .with_filtered_exe_suffix()
         .with_tool_dirs();
-    let tool_dir = context.temp_dir.child("tools");
     let bin_dir = context.temp_dir.child("bin");
     let path = std::env::join_paths([venv_bin_path(&keyring_context.venv), bin_dir.to_path_buf()])?;
     let credentials = format!(
@@ -1489,11 +1594,7 @@ async fn tool_upgrade_index_url_keyring_auth() -> Result<()> {
         .assert()
         .success();
 
-    let receipt = fs_err::read_to_string(
-        tool_dir
-            .join("executable-application")
-            .join("uv-receipt.toml"),
-    )?;
+    let receipt = context.read("tools/executable-application/uv-receipt.toml");
     insta::with_settings!({
         filters => context.filters(),
     }, {
@@ -1540,8 +1641,8 @@ async fn tool_upgrade_invalid_auth() -> Result<()> {
         .with_exclude_newer("2025-01-18T00:00:00Z")
         .with_filtered_counts()
         .with_filtered_exe_suffix()
-        .with_tool_dirs();
-    let tool_dir = context.temp_dir.child("tools");
+        .with_tool_dirs()
+        .with_filtered_http_retries();
     let bin_dir = context.temp_dir.child("bin");
 
     // Install `executable-application` from an authenticated index using `--index`.
@@ -1565,7 +1666,7 @@ async fn tool_upgrade_invalid_auth() -> Result<()> {
     }, {
         // Verify the receipt has `authenticate = "always"` (promoted from "auto" because the
         // original URL had embedded credentials).
-        assert_snapshot!(fs_err::read_to_string(tool_dir.join("executable-application").join("uv-receipt.toml")).unwrap(), @r#"
+        assert_snapshot!(context.read("tools/executable-application/uv-receipt.toml"), @r#"
         [tool]
         requirements = [{ name = "executable-application" }]
         entrypoints = [
@@ -1584,11 +1685,11 @@ async fn tool_upgrade_invalid_auth() -> Result<()> {
     uv_snapshot!(context.filters(), context.tool_upgrade()
         .arg("executable-application")
         .env(EnvVars::PATH, bin_dir.as_os_str()), @"
-    exit_code: 1 (failure)
+    exit_code: 2 (failure)
     ----- stderr -----
     error: Failed to upgrade executable-application
-      cause: Failed to fetch: `http://[LOCALHOST]/basic-auth/simple/executable-application/`
-      cause: Missing credentials for http://[LOCALHOST]/basic-auth/simple/executable-application/
+      cause: Failed to fetch: http://[LOCALHOST]/basic-auth/simple/executable-application/
+      cause: Missing credentials for: http://[LOCALHOST]/basic-auth/simple/executable-application/
     ");
 
     Ok(())
@@ -1623,7 +1724,7 @@ fn tool_upgrade_writes_preview_lock() {
     insta::with_settings!({ filters => context.filters() }, {
         assert_snapshot!(context.read("tools/simple-launcher/uv.lock"), @r#"
         version = 1
-        revision = 3
+        revision = 5
         requires-python = ">=3.12"
 
         [options]
@@ -1648,65 +1749,358 @@ fn tool_upgrade_writes_preview_lock() {
 ///
 /// Serving the metadata separately lets the resolver record the advertised hash without
 /// downloading the wheel that the installer will later verify.
-async fn mount_simple_launcher_index(server: &MockServer, hash: &str, wheel: &[u8]) {
+async fn mount_simple_launcher_index(server: &PackageServer, hash: &str, wheel: &[u8]) {
     let wheel_filename = "simple_launcher-0.1.0-py3-none-any.whl";
-    let simple_index = json!({
-        "meta": {
-            "api-version": "1.1"
-        },
-        "name": "simple-launcher",
-        "files": [{
-            "filename": wheel_filename,
-            "url": format!("{}/files/{wheel_filename}", server.uri()),
-            "hashes": {
-                "sha256": hash
-            },
-            "core-metadata": true,
-            "upload-time": "2024-03-24T00:00:00Z"
-        }]
-    });
-    Mock::given(method("GET"))
-        .and(path("/simple/simple-launcher/"))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(
-            simple_index.to_string(),
-            "application/vnd.pypi.simple.v1+json",
-        ))
-        .mount(server)
+    server
+        .serve_with(
+            wheel_filename,
+            wheel,
+            Some(hash),
+            json!({ "core-metadata": true }),
+        )
         .await;
     Mock::given(method("GET"))
-        .and(path(format!("/files/{wheel_filename}.metadata")))
+        .and(path(format!("/{wheel_filename}.metadata")))
         .respond_with(ResponseTemplate::new(200).set_body_string(indoc! {"
             Metadata-Version: 2.1
             Name: simple-launcher
             Version: 0.1.0
             Requires-Python: >=3.8
         "}))
-        .mount(server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path(format!("/files/{wheel_filename}")))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(wheel.to_vec()))
-        .mount(server)
+        .mount(server.mock_server())
         .await;
 }
 
+/// When the default is a proxy, both receipt fields should identify the upstream.
 #[tokio::test]
-async fn tool_upgrade_resolution_hints() -> Result<()> {
-    let context = uv_test::test_context!("3.12").with_tool_dirs();
+async fn tool_upgrade_migrated_proxy_default() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs();
     let bin_dir = context.temp_dir.child("bin");
-    let wheel = fs_err::read(
+    let wheel = context.read_bytes(
         context
             .workspace_root
             .join("test/links/simple_launcher-0.1.0-py3-none-any.whl"),
-    )?;
-    let server = MockServer::start().await;
+    );
+    let server = PackageServer::new(&"simple-launcher".parse()?).await;
     mount_simple_launcher_index(
         &server,
         "5327e0bb67cdb46800999de6dcf034bf0a5335702883494af0d8b7f6ca48cee4",
         &wheel,
     )
     .await;
-    let index_url = format!("{}/simple", server.uri());
+    let proxy = format!("http://{}/simple/", server.mock_server().address());
+    let uv_toml = context.temp_dir.child("uv.toml");
+    uv_toml.write_str(&format!("index-url = \"{proxy}\"\n"))?;
+    context
+        .tool_install()
+        .arg("simple-launcher")
+        .arg("--config-file")
+        .arg(uv_toml.as_os_str())
+        .env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .env(EnvVars::UV_DEFAULT_INDEX, &proxy)
+        .env(EnvVars::UV_DEFAULT_INDEX_IS_PROXY, "1")
+        .env(EnvVars::UV_PROXY_INDEX, format!("mirror={proxy}"))
+        .env(
+            EnvVars::proxy_index_proxy_for("MIRROR"),
+            "https://pypi.org/simple/",
+        )
+        .env(
+            EnvVars::proxy_index_artifact_base_url("MIRROR"),
+            server.file_url(""),
+        )
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    insta::with_settings!({ filters => context.filters() }, {
+        assert_snapshot!(context.read("tools/simple-launcher/uv-receipt.toml"), @r#"
+        [tool]
+        requirements = [{ name = "simple-launcher" }]
+        entrypoints = [
+            { name = "simple_launcher", install-path = "[TEMP_DIR]/bin/simple_launcher", from = "simple-launcher" },
+        ]
+
+        [tool.options]
+        index = [{ url = "https://pypi.org/simple", explicit = false, default = true, format = "simple", authenticate = "auto" }]
+        index-url = "https://pypi.org/simple"
+        exclude-newer = "2024-03-25T00:00:00Z"
+        "#);
+    });
+
+    // Select the same upstream by name on upgrade.
+    uv_toml.write_str(indoc! {r#"
+        [[index]]
+        name = "pypi"
+        url = "https://pypi.org/simple"
+        default = true
+    "#})?;
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("simple-launcher")
+        .arg("--no-cache")
+        .arg("--config-file").arg(uv_toml.as_os_str())
+        .env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .env(EnvVars::UV_DEFAULT_INDEX, &proxy)
+        .env(EnvVars::UV_DEFAULT_INDEX_IS_PROXY, "1")
+        .env(EnvVars::UV_PROXY_INDEX, format!("mirror={proxy}"))
+        .env(EnvVars::proxy_index_proxy_for("MIRROR"), "pypi")
+        .env(EnvVars::proxy_index_artifact_base_url("MIRROR"), server.file_url(""))
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Nothing to upgrade
+    ");
+    Ok(())
+}
+
+/// Even a no-op upgrade should drop an old proxy from the receipt without contacting it.
+#[tokio::test]
+async fn tool_upgrade_ignores_saved_proxy() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+    let upstream = old_tool_index();
+
+    context
+        .tool_install()
+        .arg("python-dotenv")
+        .arg("--no-config")
+        .arg("--default-index")
+        .arg(format!("private={}", upstream.index_url()))
+        .env(
+            EnvVars::index_artifact_base_url("PRIVATE"),
+            upstream.file_url(""),
+        )
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    let proxy = MockServer::start().await;
+    let receipt_file = context
+        .temp_dir
+        .child("tools/python-dotenv/uv-receipt.toml");
+    let receipt = context.read(&receipt_file);
+    receipt_file.write_str(&formatdoc! {r#"
+        {receipt}
+        [[tool.options.proxy-index]]
+        name = "mirror"
+        url = "{url}/simple/"
+        artifact-base-url = "{url}/files/"
+        proxy-for = "private"
+        "#,
+        url = proxy.uri(),
+    })?;
+
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("python-dotenv")
+        .arg("--no-config")
+        .arg("--no-cache")
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Nothing to upgrade
+    ");
+
+    assert!(
+        proxy
+            .received_requests()
+            .await
+            .is_some_and(|requests| requests.is_empty())
+    );
+    assert_eq!(context.read(&receipt_file), receipt);
+    Ok(())
+}
+
+/// Only the newly configured proxy has the newer release. It requires credentials on upgrade.
+#[tokio::test]
+async fn tool_upgrade_uses_configured_proxy_without_saving_it() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_exe_suffix()
+        .with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+    let old_proxy = old_tool_index();
+    let new_proxy = new_tool_index();
+    let fallback = MockServer::start().await;
+
+    context
+        .tool_install()
+        .arg("python-dotenv")
+        .arg("--no-config")
+        .arg("--index")
+        .arg("private=https://private.example.com/simple/")
+        .arg("--default-index")
+        .arg(format!("fallback={}/simple/", fallback.uri()))
+        .env(
+            EnvVars::index_artifact_base_url("PRIVATE"),
+            "https://private.example.com/files/",
+        )
+        .env(
+            EnvVars::index_artifact_base_url("FALLBACK"),
+            "https://fallback.example.com/files/",
+        )
+        .env(EnvVars::UV_PREVIEW_FEATURES, "proxy-index")
+        .env(
+            EnvVars::UV_PROXY_INDEX,
+            format!("mirror={}", old_proxy.index_url()),
+        )
+        .env(EnvVars::proxy_index_proxy_for("MIRROR"), "private")
+        .env(
+            EnvVars::proxy_index_artifact_base_url("MIRROR"),
+            old_proxy.file_url(""),
+        )
+        .env(EnvVars::index_username("MIRROR"), "user")
+        .env(EnvVars::index_password("MIRROR"), "secret")
+        .env(EnvVars::PATH, bin_dir.as_os_str())
+        .assert()
+        .success();
+
+    let receipt_path = "tools/python-dotenv/uv-receipt.toml";
+    insta::with_settings!({ filters => context.filters() }, {
+        assert_snapshot!(context.read(receipt_path), @r#"
+        [tool]
+        requirements = [{ name = "python-dotenv" }]
+        entrypoints = [
+            { name = "dotenv", install-path = "[TEMP_DIR]/bin/dotenv", from = "python-dotenv" },
+        ]
+
+        [tool.options]
+        index = [{ name = "fallback", url = "http://[LOCALHOST]/simple/", artifact-base-url = "https://fallback.example.com/files/", explicit = false, default = true, format = "simple", authenticate = "auto" }, { name = "private", url = "https://private.example.com/simple/", artifact-base-url = "https://private.example.com/files/", explicit = false, default = false, format = "simple", authenticate = "auto" }]
+        exclude-newer = "2024-03-25T00:00:00Z"
+        "#);
+    });
+
+    let uv_toml = context.temp_dir.child("uv.toml");
+    uv_toml.write_str(&formatdoc! {r#"
+        preview-features = ["proxy-index"]
+
+        [[proxy-index]]
+        name = "mirror"
+        url = "{proxy_url}"
+        artifact-base-url = "{artifact_url}"
+        proxy-for = "https://private.example.com/simple"
+        authenticate = "always"
+        "#,
+        proxy_url = new_proxy.index_url(),
+        artifact_url = new_proxy.file_url(""),
+    })?;
+
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("python-dotenv")
+        .arg("--config-file")
+        .arg(uv_toml.as_os_str())
+        .arg("--no-cache")
+        .env_remove(EnvVars::index_username("MIRROR"))
+        .env_remove(EnvVars::index_password("MIRROR"))
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to upgrade python-dotenv
+      cause: Failed to fetch: http://[LOCALHOST]/simple/python-dotenv/
+      cause: Missing credentials for: http://[LOCALHOST]/simple/python-dotenv/
+    ");
+    assert!(
+        fallback
+            .received_requests()
+            .await
+            .is_some_and(|requests| requests.is_empty())
+    );
+
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("python-dotenv")
+        .arg("--config-file")
+        .arg(uv_toml.as_os_str())
+        .arg("--no-cache")
+        .env(EnvVars::index_username("MIRROR"), "user")
+        .env(EnvVars::index_password("MIRROR"), "secret")
+        .env(EnvVars::index_artifact_base_url("PRIVATE"), "https://private.example.com/packages/")
+        .env(EnvVars::PATH, bin_dir.as_os_str()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Updated python-dotenv v0.10.2.post2 -> v1.0.1
+     - python-dotenv==0.10.2.post2
+     + python-dotenv==1.0.1
+    Installed 1 executable: dotenv
+    ");
+
+    insta::with_settings!({ filters => context.filters() }, {
+        assert_snapshot!(context.read(receipt_path), @r#"
+        [tool]
+        requirements = [{ name = "python-dotenv" }]
+        entrypoints = [
+            { name = "dotenv", install-path = "[TEMP_DIR]/bin/dotenv", from = "python-dotenv" },
+        ]
+
+        [tool.options]
+        index = [{ name = "fallback", url = "http://[LOCALHOST]/simple/", artifact-base-url = "https://fallback.example.com/files/", explicit = false, default = true, format = "simple", authenticate = "auto" }, { name = "private", url = "https://private.example.com/simple/", artifact-base-url = "https://private.example.com/packages/", explicit = false, default = false, format = "simple", authenticate = "auto" }]
+        exclude-newer = "2024-03-25T00:00:00Z"
+        "#);
+    });
+    Ok(())
+}
+
+#[tokio::test]
+async fn tool_upgrade_mixed_failures() {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let server = MockServer::start().await;
+    let index = format!("{}/simple", server.uri());
+    context
+        .tool_install()
+        .arg("simple-launcher")
+        .arg("--find-links")
+        .arg(context.workspace_root.join("test/links"))
+        .arg("--index-url")
+        .arg(&index)
+        .assert()
+        .success();
+
+    Mock::given(method("GET"))
+        .and(path("/simple/simple-launcher/"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("simple-launcher")
+        .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to upgrade simple-launcher
+      cause: Failed to fetch: http://[LOCALHOST]/simple/simple-launcher/
+      cause: HTTP status server error (503 Service Unavailable) for url (http://[LOCALHOST]/simple/simple-launcher/)
+    ");
+
+    uv_snapshot!(context.filters(), context.tool_upgrade()
+        .arg("simple-launcher")
+        .arg("uninstalled")
+        .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to upgrade simple-launcher
+      cause: Failed to fetch: http://[LOCALHOST]/simple/simple-launcher/
+      cause: HTTP status server error (503 Service Unavailable) for url (http://[LOCALHOST]/simple/simple-launcher/)
+    error: Failed to upgrade uninstalled
+      cause: `uninstalled` is not installed
+
+    hint: To install `uninstalled`, run `uv tool install uninstalled`.
+    ");
+}
+
+#[tokio::test]
+async fn tool_upgrade_resolution_hints() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let bin_dir = context.temp_dir.child("bin");
+    let wheel = context.read_bytes(
+        context
+            .workspace_root
+            .join("test/links/simple_launcher-0.1.0-py3-none-any.whl"),
+    );
+    let server = PackageServer::new(&"simple-launcher".parse()?).await;
+    mount_simple_launcher_index(
+        &server,
+        "5327e0bb67cdb46800999de6dcf034bf0a5335702883494af0d8b7f6ca48cee4",
+        &wheel,
+    )
+    .await;
+    let index_url = server.index_url();
     context
         .tool_install()
         .arg("simple-launcher")
@@ -1716,11 +2110,11 @@ async fn tool_upgrade_resolution_hints() -> Result<()> {
         .assert()
         .success();
 
-    server.reset().await;
+    server.mock_server().reset().await;
     Mock::given(method("GET"))
         .and(path("/simple/simple-launcher/"))
         .respond_with(ResponseTemplate::new(401))
-        .mount(&server)
+        .mount(server.mock_server())
         .await;
 
     uv_snapshot!(context.filters(), context.tool_upgrade()
@@ -1732,6 +2126,7 @@ async fn tool_upgrade_resolution_hints() -> Result<()> {
     exit_code: 1 (failure)
     ----- stderr -----
     error: Failed to upgrade simple-launcher
+      cause: No solution found when resolving dependencies
       cause: Because simple-launcher was not found in the package registry and you require simple-launcher>0.1.0, we can conclude that your requirements are unsatisfiable.
 
     hint: An index URL (http://[LOCALHOST]/simple) could not be queried due to a lack of valid authentication credentials (401 Unauthorized)
@@ -1746,23 +2141,25 @@ async fn tool_upgrade_resolution_hints() -> Result<()> {
 /// source preference remains valid, while the index changes the advertised hash before upgrade.
 #[tokio::test]
 async fn tool_upgrade_lock_verifies_hashes() -> Result<()> {
-    let context = uv_test::test_context!("3.12").with_tool_dirs();
+    let context = uv_test::test_context!("3.12")
+        .with_tool_dirs()
+        .with_filtered_http_retries();
     let bin_dir = context.temp_dir.child("bin");
     let wheel_filename = "simple_launcher-0.1.0-py3-none-any.whl";
-    let wheel = fs_err::read(
+    let wheel = context.read_bytes(
         context
             .workspace_root
             .join("test/links")
             .join(wheel_filename),
-    )?;
-    let server = MockServer::start().await;
+    );
+    let server = PackageServer::new(&"simple-launcher".parse()?).await;
     mount_simple_launcher_index(
         &server,
         "5327e0bb67cdb46800999de6dcf034bf0a5335702883494af0d8b7f6ca48cee4",
         &wheel,
     )
     .await;
-    let index_url = format!("{}/simple", server.uri());
+    let index_url = server.index_url();
 
     context
         .tool_install()
@@ -1773,7 +2170,6 @@ async fn tool_upgrade_lock_verifies_hashes() -> Result<()> {
         .assert()
         .success();
 
-    server.reset().await;
     mount_simple_launcher_index(
         &server,
         "0000000000000000000000000000000000000000000000000000000000000000",
@@ -1805,6 +2201,37 @@ async fn tool_upgrade_lock_verifies_hashes() -> Result<()> {
     Ok(())
 }
 
+/// Repairing a missing marker alone does not upgrade the tool or its dependencies.
+#[test]
+fn tool_upgrade_lock_requested_metadata() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_tool_dirs()
+        .with_env(EnvVars::UV_PREVIEW_FEATURES, "tool-install-locks")
+        .with_env(EnvVars::UV_OFFLINE, "1");
+
+    context
+        .tool_install()
+        .args(["simple-launcher", "--no-index", "--find-links"])
+        .arg(context.workspace_root.join("test/links"))
+        .assert()
+        .success();
+
+    let tool = context.temp_dir.child("tools/simple-launcher");
+    let site_packages = site_packages_path(&tool, "python3.12");
+    let marker = site_packages.join("simple_launcher-0.1.0.dist-info/REQUESTED");
+    fs_err::remove_file(&marker)?;
+
+    uv_snapshot!(context.filters(), context.tool_upgrade().arg("simple-launcher"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Nothing to upgrade
+    ");
+
+    assert!(marker.is_file());
+
+    Ok(())
+}
+
 /// Ensure that a lock-backed upgrade recreates the environment for a requested Python version.
 #[test]
 fn tool_upgrade_lock_uses_requested_python() -> Result<()> {
@@ -1812,7 +2239,6 @@ fn tool_upgrade_lock_uses_requested_python() -> Result<()> {
         .with_filtered_counts()
         .with_filtered_exe_suffix()
         .with_tool_dirs();
-    let tool_dir = context.temp_dir.child("tools");
     let bin_dir = context.temp_dir.child("bin");
     let local_package = context.temp_dir.child("simple-launcher");
     local_package.create_dir_all()?;
@@ -1855,7 +2281,7 @@ fn tool_upgrade_lock_uses_requested_python() -> Result<()> {
         .assert()
         .success();
 
-    let pyvenv = fs_err::read_to_string(tool_dir.join("simple-launcher").join("pyvenv.cfg"))?;
+    let pyvenv = context.read("tools/simple-launcher/pyvenv.cfg");
     let Some(version_info) = pyvenv
         .lines()
         .find(|line| line.starts_with("version_info = "))
@@ -1871,14 +2297,7 @@ fn tool_upgrade_lock_uses_requested_python() -> Result<()> {
 
 /// An index containing earlier synthetic tool releases and their dependencies.
 fn old_tool_index() -> PackseServer {
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "old-tool-index"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    PackseServer::from_inline_toml(indoc! {r#"
         [packages.babel.versions."2.6.0"]
         requires_python = ">=3.11"
         sdist = false
@@ -1894,20 +2313,12 @@ fn old_tool_index() -> PackseServer {
         sdist = false
         entry_points = ["dotenv"]
     "#})
-    .expect("old tool scenario should parse");
-    PackseServer::from_scenario(&scenario)
+    .expect("old tool scenario should parse")
 }
 
 /// Later synthetic releases change dependencies to exercise upgrade and removal behavior.
 fn new_tool_index() -> PackseServer {
-    let scenario = toml::from_str::<Scenario>(indoc! {r#"
-        name = "new-tool-index"
-
-        [root]
-
-        [expected]
-        satisfiable = true
-
+    PackseServer::from_inline_toml(indoc! {r#"
         [packages.babel.versions."2.6.0"]
         requires_python = ">=3.11"
         sdist = false
@@ -1955,6 +2366,5 @@ fn new_tool_index() -> PackseServer {
         sdist = false
         entry_points = ["dotenv"]
     "#})
-    .expect("new tool scenario should parse");
-    PackseServer::from_scenario(&scenario)
+    .expect("new tool scenario should parse")
 }

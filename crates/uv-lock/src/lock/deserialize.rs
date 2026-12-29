@@ -1,10 +1,8 @@
-//! Deserializes the canonical lockfile layout without building a TOML tree.
-//!
-//! This parser is deliberately limited to the syntax emitted by the lockfile
-//! serializer. The public entry point falls back to the general TOML parser
-//! when a lock uses another valid representation.
+//! The canonical lockfile reader avoids building a TOML tree. Other layouts fall back
+//! to the general TOML parser.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::fmt;
 
 use memchr::memchr3;
@@ -16,7 +14,40 @@ use smallvec::SmallVec;
 use toml_parser::decoder::{Encoding, IntegerRadix, ScalarKind};
 use toml_parser::{Raw, Span};
 
-use super::Lock;
+use super::{Lock, LockParseError, LockPreviewError, VERSION, check_preview_features};
+
+/// Parse noncanonical TOML once, retaining the header for diagnostics if deserializing fails.
+pub(super) fn from_general_toml(input: &str) -> Result<Lock, LockParseError> {
+    let document = toml::de::DeTable::parse(input)?;
+    let version = document.get_ref().get("version").cloned();
+    let previews = document.get_ref().get("requires-preview-features").cloned();
+
+    Lock::deserialize(toml::Deserializer::from(document)).map_err(|mut source| {
+        source.set_input(Some(input));
+        let Some(version) = version
+            .and_then(|value| u32::deserialize(toml::de::ValueDeserializer::from(value)).ok())
+        else {
+            return LockParseError::Toml(source);
+        };
+        if version != VERSION {
+            return LockParseError::UnparsableVersion {
+                supported: VERSION,
+                version,
+                source,
+            };
+        }
+        if let Some(previews) = previews
+            && let Ok(features) = BTreeSet::deserialize(toml::de::ValueDeserializer::from(previews))
+            && let Err(reason) = check_preview_features(&features)
+        {
+            return LockParseError::Preview(LockPreviewError {
+                reason,
+                unreadable: true,
+            });
+        }
+        LockParseError::Toml(source)
+    })
+}
 
 /// Parses a canonical lock directly into its existing, validated wire format.
 pub(super) fn from_str(input: &str) -> Result<Lock, Error> {
@@ -342,9 +373,11 @@ enum MapKind {
     Manifest,
     ManifestDependencyGroups,
     ManifestDependencyMetadata,
+    ManifestGroupRequiresPython,
     Package,
     PackageOptionalDependencies,
     PackageDevDependencies,
+    PackageGroupRequiresPython,
     PackageMetadata,
     PackageMetadataRequiresDev,
 }
@@ -466,6 +499,19 @@ impl<'de> DocumentMapAccess<'_, 'de> {
             (MapKind::Root, "[manifest]") => {
                 Some(("manifest", Pending::Map(MapKind::Manifest), "[manifest]"))
             }
+            (
+                MapKind::Root,
+                "[manifest.dependency-groups]"
+                | "[[manifest.dependency-metadata]]"
+                | "[manifest.group-requires-python]",
+            ) => {
+                // The manifest map consumes the first subtable when its parent is implicit.
+                self.track_key("manifest")?;
+                self.pending = Some(Pending::Map(MapKind::Manifest));
+                return seed
+                    .deserialize(de::value::BorrowedStrDeserializer::new("manifest"))
+                    .map(Some);
+            }
             (MapKind::Root, "[[package]]") => Some((
                 "package",
                 Pending::Sequence(SequenceKind::Packages),
@@ -481,6 +527,11 @@ impl<'de> DocumentMapAccess<'_, 'de> {
                 Pending::Map(MapKind::ManifestDependencyGroups),
                 "[manifest.dependency-groups]",
             )),
+            (MapKind::Manifest, "[manifest.group-requires-python]") => Some((
+                "group-requires-python",
+                Pending::Map(MapKind::ManifestGroupRequiresPython),
+                "[manifest.group-requires-python]",
+            )),
             (MapKind::Manifest, "[[manifest.dependency-metadata]]") => Some((
                 "dependency-metadata",
                 Pending::Sequence(SequenceKind::ManifestDependencyMetadata),
@@ -490,6 +541,11 @@ impl<'de> DocumentMapAccess<'_, 'de> {
                 "optional-dependencies",
                 Pending::Map(MapKind::PackageOptionalDependencies),
                 "[package.optional-dependencies]",
+            )),
+            (MapKind::Package, "[package.group-requires-python]") => Some((
+                "group-requires-python",
+                Pending::Map(MapKind::PackageGroupRequiresPython),
+                "[package.group-requires-python]",
             )),
             (MapKind::Package, "[package.dev-dependencies]") => Some((
                 "dev-dependencies",
@@ -872,7 +928,9 @@ mod tests {
     use std::assert_matches;
     use std::fmt::Write as _;
 
+    use indoc::{formatdoc, indoc};
     use serde::Deserialize;
+    use test_case::test_case;
 
     use super::super::{LockParseError, VERSION};
     use super::{Cursor, Error, Lock, ValueDeserializer, from_str};
@@ -965,6 +1023,38 @@ dev = [{ name = "dependency", specifier = ">=1" }]
         assert_eq!(actual, expected);
     }
 
+    #[test_case(r#"[manifest.dependency-groups]
+dev = [{ name = "dependency", specifier = ">=1" }]
+"#; "groups")]
+    #[test_case(r#"[[manifest.dependency-metadata]]
+name = "dependency"
+version = "1.0.0"
+"#; "metadata")]
+    #[test_case(r#"[manifest.dependency-groups]
+dev = [{ name = "dependency", specifier = ">=1" }]
+
+[[manifest.dependency-metadata]]
+name = "dependency"
+version = "1.0.0"
+"#; "groups and metadata")]
+    fn implicit_manifest_matches_toml(subtable: &str) {
+        let input = String::from(indoc! {r#"
+            version = 1
+            revision = 3
+            requires-python = ">=3.12"
+
+        "#}) + subtable;
+        let expected: Lock =
+            toml::from_str(&input).expect("valid TOML lock with an implicit manifest");
+        let actual = from_str(&input).expect("implicit manifest uses the direct parser");
+
+        assert_eq!(actual, expected);
+        assert_eq!(
+            actual.to_toml().expect("lock serializes canonically"),
+            input
+        );
+    }
+
     #[test]
     fn escaped_strings_match_toml() {
         let input = CANONICAL_LOCK.replace(
@@ -1002,7 +1092,13 @@ dev = [{ name = "dependency", specifier = ">=1" }]
     fn noncanonical_lock_falls_back() {
         let input = CANONICAL_LOCK
             .replace("requires-python = \">=3.12\"", "requires-python = '>=3.12'")
-            .replace("[[package]]", "# A hand-edited package.\n[[package]]");
+            .replace(
+                "[[package]]\n",
+                indoc! {"
+                    # A hand-edited package.
+                    [[package]]
+                "},
+            );
         let expected: Lock = toml::from_str(&input).expect("valid noncanonical lock");
 
         assert!(
@@ -1045,9 +1141,13 @@ dev = [{ name = "dependency", specifier = ">=1" }]
     #[test]
     fn unparsable_unsupported_lock_version_is_identified() {
         let version = VERSION + 1;
-        let input = CANONICAL_LOCK
-            .replacen("version = 1", &format!("version = {version}"), 1)
-            .replacen("name = \"dependency\"", "name = false", 1);
+        let input = formatdoc! {r#"
+            version = {version}
+            requires-python = ">=3.12"
+
+            [[package]]
+            name = false
+        "#};
         let error =
             Lock::from_toml(&input).expect_err("unparsable unsupported lock versions are rejected");
 
@@ -1079,95 +1179,99 @@ dev = [{ name = "dependency", specifier = ">=1" }]
         );
     }
 
-    #[test]
-    fn inline_unit_variants_without_values_preserve_toml_error() {
-        for variant in ["highest", "lowest", "lowest-direct"] {
-            let input = CANONICAL_LOCK.replacen(
-                "\n\n[[package]]",
-                &format!("\n\n[options]\nresolution-mode = {{ {variant} = }}\n\n[[package]]"),
-                1,
-            );
-            let expected = toml::from_str::<Lock>(&input)
-                .expect_err("TOML rejects an inline unit variant without a value");
+    #[test_case("highest"; "highest")]
+    #[test_case("lowest"; "lowest")]
+    #[test_case("lowest-direct"; "lowest direct")]
+    fn inline_unit_variants_without_values_preserve_toml_error(variant: &str) {
+        let input = CANONICAL_LOCK.replacen(
+            "[[package]]\n",
+            &formatdoc! {"
+                [options]
+                resolution-mode = {{ {variant} = }}
 
-            assert!(
-                from_str(&input).is_err(),
-                "the direct parser must reject an inline `{variant}` without a value"
-            );
+                [[package]]
+            "},
+            1,
+        );
+        let expected = toml::from_str::<Lock>(&input)
+            .expect_err("TOML rejects an inline unit variant without a value");
 
-            let actual = Lock::from_toml(&input)
-                .expect_err("the lock reader rejects an inline unit variant without a value");
+        assert!(
+            from_str(&input).is_err(),
+            "the direct parser must reject an inline `{variant}` without a value"
+        );
 
-            assert_eq!(actual.to_string(), expected.to_string());
-        }
+        let actual = Lock::from_toml(&input)
+            .expect_err("the lock reader rejects an inline unit variant without a value");
+
+        assert_eq!(actual.to_string(), expected.to_string());
     }
 
-    #[test]
-    fn leading_zero_integers_preserve_toml_error() {
-        for (valid, invalid) in [
-            ("version = 1", "version = 01"),
-            ("revision = 3", "revision = 03"),
-        ] {
-            let input = CANONICAL_LOCK.replace(valid, invalid);
-            let expected = toml::from_str::<Lock>(&input)
-                .expect_err("TOML rejects decimal integers with leading zeros");
+    #[test_case("version = 1", "version = 01"; "version")]
+    #[test_case("revision = 3", "revision = 03"; "revision")]
+    fn leading_zero_integers_preserve_toml_error(valid: &str, invalid: &str) {
+        let input = CANONICAL_LOCK.replace(valid, invalid);
+        let expected = toml::from_str::<Lock>(&input)
+            .expect_err("TOML rejects decimal integers with leading zeros");
 
-            assert!(
-                from_str(&input).is_err(),
-                "the direct parser must reject `{invalid}`"
-            );
+        assert!(
+            from_str(&input).is_err(),
+            "the direct parser must reject `{invalid}`"
+        );
 
-            let actual = Lock::from_toml(&input)
-                .expect_err("the lock reader rejects decimal integers with leading zeros");
+        let actual = Lock::from_toml(&input)
+            .expect_err("the lock reader rejects decimal integers with leading zeros");
 
-            assert_eq!(actual.to_string(), expected.to_string());
-        }
+        assert_eq!(actual.to_string(), expected.to_string());
     }
 
-    #[test]
-    fn invalid_numeric_syntax_preserves_toml_error() {
-        for number in [
-            "-01", "00.1", "1.", "1.e2", "1e", "1e+", "1__0", "1_", "0_1",
-        ] {
-            let input = CANONICAL_LOCK.replace(
-                "requires-python = \">=3.12\"",
-                &format!("requires-python = \">=3.12\"\nunknown-number = {number}"),
-            );
-            let expected = toml::from_str::<Lock>(&input)
-                .expect_err("TOML rejects invalid decimal number syntax");
+    #[test_case("-01"; "negative leading zero")]
+    #[test_case("00.1"; "fractional leading zero")]
+    #[test_case("1."; "missing fraction")]
+    #[test_case("1.e2"; "exponent after decimal point")]
+    #[test_case("1e"; "missing exponent")]
+    #[test_case("1e+"; "exponent sign only")]
+    #[test_case("1__0"; "consecutive underscores")]
+    #[test_case("1_"; "trailing underscore")]
+    #[test_case("0_1"; "underscored leading zero")]
+    fn invalid_numeric_syntax_preserves_toml_error(number: &str) {
+        let input = CANONICAL_LOCK.replace(
+            "requires-python = \">=3.12\"\n",
+            &formatdoc! {r#"
+                requires-python = ">=3.12"
+                unknown-number = {number}
+            "#},
+        );
+        let expected =
+            toml::from_str::<Lock>(&input).expect_err("TOML rejects invalid decimal number syntax");
 
-            assert!(
-                from_str(&input).is_err(),
-                "the direct parser must reject `{number}`"
-            );
+        assert!(
+            from_str(&input).is_err(),
+            "the direct parser must reject `{number}`"
+        );
 
-            let actual = Lock::from_toml(&input)
-                .expect_err("the lock reader rejects invalid decimal number syntax");
+        let actual = Lock::from_toml(&input)
+            .expect_err("the lock reader rejects invalid decimal number syntax");
 
-            assert_eq!(actual.to_string(), expected.to_string());
-        }
+        assert_eq!(actual.to_string(), expected.to_string());
     }
 
-    #[test]
-    fn json_only_string_escapes_preserve_toml_error() {
-        for source in [
-            r"https:\/\/example.com\/simple",
-            r"https://example.com/\uD83D\uDE00",
-        ] {
-            let input = CANONICAL_LOCK.replace("https://example.com/simple", source);
-            let expected =
-                toml::from_str::<Lock>(&input).expect_err("TOML rejects JSON-only string escapes");
+    #[test_case(r"https:\/\/example.com\/simple"; "escaped slashes")]
+    #[test_case(r"https://example.com/\uD83D\uDE00"; "surrogate pair")]
+    fn json_only_string_escapes_preserve_toml_error(source: &str) {
+        let input = CANONICAL_LOCK.replace("https://example.com/simple", source);
+        let expected =
+            toml::from_str::<Lock>(&input).expect_err("TOML rejects JSON-only string escapes");
 
-            assert!(
-                from_str(&input).is_err(),
-                "the direct parser must reject JSON-only escapes in `{source}`"
-            );
+        assert!(
+            from_str(&input).is_err(),
+            "the direct parser must reject JSON-only escapes in `{source}`"
+        );
 
-            let actual = Lock::from_toml(&input)
-                .expect_err("the lock reader rejects JSON-only string escapes");
+        let actual =
+            Lock::from_toml(&input).expect_err("the lock reader rejects JSON-only string escapes");
 
-            assert_eq!(actual.to_string(), expected.to_string());
-        }
+        assert_eq!(actual.to_string(), expected.to_string());
     }
 
     #[test]
@@ -1182,21 +1286,17 @@ dev = [{ name = "dependency", specifier = ">=1" }]
         assert_eq!(actual, expected);
     }
 
-    #[test]
-    fn toml_only_string_escapes_deserialize_directly() {
-        for source in [
-            r"https://example.com/simpl\x65",
-            r"https://example.com/simpl\U00000065",
-        ] {
-            let input = CANONICAL_LOCK.replace("https://example.com/simple", source);
-            let expected: Lock = toml::from_str(&input).expect("valid TOML-only string escape");
+    #[test_case(r"https://example.com/simpl\x65"; "hex byte")]
+    #[test_case(r"https://example.com/simpl\U00000065"; "long unicode escape")]
+    fn toml_only_string_escapes_deserialize_directly(source: &str) {
+        let input = CANONICAL_LOCK.replace("https://example.com/simple", source);
+        let expected: Lock = toml::from_str(&input).expect("valid TOML-only string escape");
 
-            assert_eq!(
-                from_str(&input).expect("valid TOML-only string escape uses the direct parser"),
-                expected,
-                "the TOML decoder correctly handles escapes in `{source}`"
-            );
-        }
+        assert_eq!(
+            from_str(&input).expect("valid TOML-only string escape uses the direct parser"),
+            expected,
+            "the TOML decoder correctly handles escapes in `{source}`"
+        );
     }
 
     #[test]
@@ -1224,14 +1324,13 @@ dev = [{ name = "dependency", specifier = ">=1" }]
     fn canonical_relative_exclude_newer_uses_fast_path() {
         let input = CANONICAL_LOCK.replace(
             "requires-python = \">=3.12\"\n",
-            concat!(
-                "requires-python = \">=3.12\"\n\n",
-                "[options]\n",
-                "exclude-newer = \"0001-01-01T00:00:00Z\" ",
-                "# This has no effect and is included for backwards compatibility ",
-                "when using relative exclude-newer values.\n",
-                "exclude-newer-span = \"P3W\"\n",
-            ),
+            indoc! {r#"
+                requires-python = ">=3.12"
+
+                [options]
+                exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for backwards compatibility when using relative exclude-newer values.
+                exclude-newer-span = "P3W"
+            "#},
         );
         let expected: Lock =
             toml::from_str(&input).expect("canonical relative exclude-newer lock is valid TOML");
@@ -1255,51 +1354,48 @@ dev = [{ name = "dependency", specifier = ">=1" }]
         assert_eq!(actual, expected);
     }
 
-    #[test]
-    fn invalid_comment_characters_preserve_toml_error() {
-        for character in ['\u{0}', '\u{7}', '\u{b}', '\u{7f}'] {
-            let input = CANONICAL_LOCK.replace(
-                "version = 1\n",
-                &format!("version = 1 # invalid{character}comment\n"),
-            );
-            let expected = toml::from_str::<Lock>(&input)
-                .expect_err("TOML rejects control characters in comments");
+    #[test_case('\u{0}'; "null")]
+    #[test_case('\u{7}'; "bell")]
+    #[test_case('\u{b}'; "vertical tab")]
+    #[test_case('\u{7f}'; "delete")]
+    fn invalid_comment_characters_preserve_toml_error(character: char) {
+        let input = CANONICAL_LOCK.replace(
+            "version = 1\n",
+            &format!("version = 1 # invalid{character}comment\n"),
+        );
+        let expected = toml::from_str::<Lock>(&input)
+            .expect_err("TOML rejects control characters in comments");
 
-            assert!(
-                from_str(&input).is_err(),
-                "the direct parser must reject U+{:04X} in a comment",
-                u32::from(character)
-            );
+        assert!(
+            from_str(&input).is_err(),
+            "the direct parser must reject U+{:04X} in a comment",
+            u32::from(character)
+        );
 
-            let actual = Lock::from_toml(&input)
-                .expect_err("the lock reader rejects control characters in comments");
+        let actual = Lock::from_toml(&input)
+            .expect_err("the lock reader rejects control characters in comments");
 
-            assert_eq!(actual.to_string(), expected.to_string());
-        }
+        assert_eq!(actual.to_string(), expected.to_string());
     }
 
-    #[test]
-    fn bare_carriage_returns_preserve_toml_error() {
-        for input in [
-            format!("\r{CANONICAL_LOCK}"),
-            format!("{CANONICAL_LOCK}\r"),
-            CANONICAL_LOCK.replace("revision = 3\n", "revision = 3\n\r"),
-            CANONICAL_LOCK.replace("dependencies = [\n", "dependencies = [\r"),
-            format!("{CANONICAL_LOCK}[options]\r"),
-        ] {
-            let expected = toml::from_str::<Lock>(&input)
-                .expect_err("TOML rejects standalone carriage returns");
+    #[test_case(&format!("\r{CANONICAL_LOCK}"); "leading")]
+    #[test_case(&format!("{CANONICAL_LOCK}\r"); "trailing")]
+    #[test_case(&CANONICAL_LOCK.replace("revision = 3\n", "revision = 3\n\r"); "before root key")]
+    #[test_case(&CANONICAL_LOCK.replace("dependencies = [\n", "dependencies = [\r"); "inside array")]
+    #[test_case(&format!("{CANONICAL_LOCK}[options]\r"); "after table header")]
+    fn bare_carriage_returns_preserve_toml_error(input: &str) {
+        let expected =
+            toml::from_str::<Lock>(input).expect_err("TOML rejects standalone carriage returns");
 
-            assert!(
-                from_str(&input).is_err(),
-                "the direct parser must reject standalone carriage returns"
-            );
+        assert!(
+            from_str(input).is_err(),
+            "the direct parser must reject standalone carriage returns"
+        );
 
-            let actual = Lock::from_toml(&input)
-                .expect_err("the lock reader rejects standalone carriage returns");
+        let actual = Lock::from_toml(input)
+            .expect_err("the lock reader rejects standalone carriage returns");
 
-            assert_eq!(actual.to_string(), expected.to_string());
-        }
+        assert_eq!(actual.to_string(), expected.to_string());
     }
 
     #[test]
@@ -1351,46 +1447,50 @@ dev = [{ name = "dependency", specifier = ">=1" }]
         }
     }
 
-    #[test]
-    fn duplicate_keys_preserve_toml_error() {
-        for (kind, input) in [
-            (
-                "unknown root keys",
-                CANONICAL_LOCK.replace(
-                    "requires-python = \">=3.12\"\n",
-                    "requires-python = \">=3.12\"\nunknown = 1\nunknown = 2\n",
-                ),
-            ),
-            (
-                "unknown inline-table keys",
-                CANONICAL_LOCK.replace(
-                    "requires-python = \">=3.12\"\n",
-                    "requires-python = \">=3.12\"\nunknown = { nested = 1, nested = 2 }\n",
-                ),
-            ),
-            (
-                "dependency-group keys",
-                format!("{CANONICAL_LOCK}\n[package.dev-dependencies]\ndev = []\ndev = []\n"),
-            ),
-            (
-                "section headers",
-                format!(
-                    "{CANONICAL_LOCK}\n[package.metadata]\nunknown = 1\n\n[package.metadata]\nunknown = 2\n"
-                ),
-            ),
-        ] {
-            let expected = toml::from_str::<Lock>(&input).expect_err("TOML rejects duplicate keys");
+    #[test_case(
+        &CANONICAL_LOCK.replace(
+            "requires-python = \">=3.12\"\n",
+            indoc! {r#"
+                requires-python = ">=3.12"
+                unknown = 1
+                unknown = 2
+            "#},
+        ); "unknown root keys"
+    )]
+    #[test_case(
+        &CANONICAL_LOCK.replace(
+            "requires-python = \">=3.12\"\n",
+            indoc! {r#"
+                requires-python = ">=3.12"
+                unknown = { nested = 1, nested = 2 }
+            "#},
+        ); "unknown inline-table keys"
+    )]
+    #[test_case(&formatdoc! {"
+        {CANONICAL_LOCK}
+        [package.dev-dependencies]
+        dev = []
+        dev = []
+    "}; "dependency-group keys")]
+    #[test_case(&formatdoc! {"
+        {CANONICAL_LOCK}
+        [package.metadata]
+        unknown = 1
 
-            assert!(
-                from_str(&input).is_err(),
-                "the direct parser must reject duplicate {kind}"
-            );
+        [package.metadata]
+        unknown = 2
+    "}; "section headers")]
+    fn duplicate_keys_preserve_toml_error(input: &str) {
+        let expected = toml::from_str::<Lock>(input).expect_err("TOML rejects duplicate keys");
 
-            let actual =
-                Lock::from_toml(&input).expect_err("the lock reader rejects duplicate keys");
+        assert!(
+            from_str(input).is_err(),
+            "the direct parser must reject duplicate keys"
+        );
 
-            assert_eq!(actual.to_string(), expected.to_string());
-        }
+        let actual = Lock::from_toml(input).expect_err("the lock reader rejects duplicate keys");
+
+        assert_eq!(actual.to_string(), expected.to_string());
     }
 
     #[test]
@@ -1415,7 +1515,10 @@ dev = [{ name = "dependency", specifier = ">=1" }]
         ] {
             let input = CANONICAL_LOCK.replace(
                 "requires-python = \">=3.12\"\n",
-                &format!("requires-python = \">=3.12\"\n{entries}"),
+                &formatdoc! {r#"
+                    requires-python = ">=3.12"
+                    {entries}"#
+                },
             );
             let expected: Lock = toml::from_str(&input).expect("wide lock is valid TOML");
             let actual = from_str(&input).expect("wide lock uses the direct parser");
@@ -1449,7 +1552,10 @@ dev = [{ name = "dependency", specifier = ">=1" }]
         ] {
             let input = CANONICAL_LOCK.replace(
                 "requires-python = \">=3.12\"\n",
-                &format!("requires-python = \">=3.12\"\n{entries}"),
+                &formatdoc! {r#"
+                    requires-python = ">=3.12"
+                    {entries}"#
+                },
             );
             let expected = toml::from_str::<Lock>(&input)
                 .expect_err("TOML rejects duplicate keys in wide maps");
@@ -1497,35 +1603,35 @@ dev = [{ name = "dependency", specifier = ">=1" }]
         }
     }
 
-    #[test]
-    fn excessive_container_depth_preserves_toml_error() {
-        for nested in [
-            format!("{}0{}", "[".repeat(81), "]".repeat(81)),
-            (0..81).fold(String::from("0"), |nested, index| {
-                if index % 2 == 0 {
-                    format!("[{nested}]")
-                } else {
-                    format!("{{ nested = {nested} }}")
-                }
-            }),
-        ] {
-            let input = CANONICAL_LOCK.replace(
-                "requires-python = \">=3.12\"\n",
-                &format!("requires-python = \">=3.12\"\nunknown = {nested}\n"),
-            );
-            let expected =
-                toml::from_str::<Lock>(&input).expect_err("TOML rejects excessive nesting");
+    #[test_case(&format!("{}0{}", "[".repeat(81), "]".repeat(81)); "arrays")]
+    #[test_case(
+        &(0..81).fold(String::from("0"), |nested, index| {
+            if index % 2 == 0 {
+                format!("[{nested}]")
+            } else {
+                format!("{{ nested = {nested} }}")
+            }
+        }); "alternating arrays and tables"
+    )]
+    fn excessive_container_depth_preserves_toml_error(nested: &str) {
+        let input = CANONICAL_LOCK.replace(
+            "requires-python = \">=3.12\"\n",
+            &formatdoc! {r#"
+                requires-python = ">=3.12"
+                unknown = {nested}
+            "#},
+        );
+        let expected = toml::from_str::<Lock>(&input).expect_err("TOML rejects excessive nesting");
 
-            assert!(
-                from_str(&input).is_err(),
-                "the direct parser must reject excessive inline-container nesting"
-            );
+        assert!(
+            from_str(&input).is_err(),
+            "the direct parser must reject excessive inline-container nesting"
+        );
 
-            let actual = Lock::from_toml(&input)
-                .expect_err("the lock reader rejects excessive inline-container nesting");
+        let actual = Lock::from_toml(&input)
+            .expect_err("the lock reader rejects excessive inline-container nesting");
 
-            assert_eq!(actual.to_string(), expected.to_string());
-        }
+        assert_eq!(actual.to_string(), expected.to_string());
     }
 
     #[test]
@@ -1533,7 +1639,10 @@ dev = [{ name = "dependency", specifier = ">=1" }]
         let nested = format!("{}0{}", "[".repeat(80), "]".repeat(80));
         let input = CANONICAL_LOCK.replace(
             "requires-python = \">=3.12\"\n",
-            &format!("requires-python = \">=3.12\"\nunknown = {nested}\n"),
+            &formatdoc! {r#"
+                requires-python = ">=3.12"
+                unknown = {nested}
+            "#},
         );
         let expected: Lock = toml::from_str(&input).expect("TOML supports 80 nested containers");
         let actual = from_str(&input).expect("the direct parser supports 80 nested containers");

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt::{self, Debug, Formatter};
 use std::io::BufReader;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -12,33 +12,38 @@ use http::{HeaderMap, StatusCode};
 use itertools::Either;
 use reqwest::{Proxy, Response};
 use rustc_hash::FxHashMap;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Semaphore};
 use tracing::{Instrument, Span, debug, info_span, instrument, trace, warn};
-use url::Url;
 
 use uv_auth::{CredentialsCache, Indexes};
 use uv_cache::{Cache, CacheBucket, CacheEntry, WheelCache};
+use uv_cache_key::cache_digest;
 use uv_configuration::IndexStrategy;
 use uv_configuration::KeyringProviderType;
-use uv_distribution_filename::{DistFilename, WheelFilename};
+use uv_distribution_filename::{DistFilename, DistFilenameError, WheelFilename};
 use uv_distribution_types::{
-    BuiltDist, File, FileLocation, IndexCapabilities, IndexFormat, IndexLocations,
-    IndexMetadataRef, IndexStatusCodeDecision, IndexStatusCodeStrategy, IndexUrl, Name,
-    RegistryBuiltWheel,
+    BuiltDist, DirectUrlBuiltDist, FileLocation, Index, IndexCapabilities, IndexEntryFilename,
+    IndexFormat, IndexLocations, IndexMetadataRef, IndexStatusCodeDecision,
+    IndexStatusCodeStrategy, IndexUrl, Name, RegistryBuiltWheel, VariantsJsonContent, VerbatimFile,
 };
 use uv_extract::hash::Hasher;
-use uv_git::{GIT_LFS, GitError, GitHttpSettings, GitResolver, Reporter};
-use uv_metadata::{read_archive_metadata, read_metadata_async_stream};
+use uv_git::{GitHttpSettings, GitResolver, Reporter};
+use uv_metadata::{WheelMetadata, read_archive_metadata, read_metadata_async_stream};
 use uv_normalize::PackageName;
 use uv_pep440::{Version, VersionSpecifiers};
 use uv_pep508::MarkerEnvironment;
 use uv_platform_tags::Platform;
+use uv_preview::PreviewFeature;
 use uv_pypi_types::{Digest, HashDigest, HashDigests, ProjectStatus, Yanked};
 use uv_pypi_types::{PypiSimpleDetail, PypiSimpleIndex, ResolutionMetadata};
-use uv_redacted::DisplaySafeUrl;
+use uv_redacted::SafeUrl;
 use uv_small_str::SmallString;
 use uv_torch::TorchStrategy;
+use uv_warnings::warn_user_once;
 
+use self::registry_wheel_request::RegistryWheelRequest;
 use crate::base_client::{BaseClientBuilder, ClientBuildError, ExtraMiddleware, RedirectPolicy};
 use crate::cached_client::CacheControl;
 use crate::flat_index::FlatIndexEntry;
@@ -46,9 +51,28 @@ use crate::html::SimpleDetailHTML;
 use crate::remote_metadata::wheel_metadata_from_remote_zip;
 use crate::rkyvutil::OwnedArchive;
 use crate::{
-    BaseClient, CachedClient, Error, ErrorKind, FlatIndexClient, RedirectClientWithMiddleware,
-    RetryState,
+    BaseClient, BoundedDownload, CachedClient, DownloadTooLarge, Error, ErrorKind, FlatIndexClient,
+    RedirectClientWithMiddleware, RetryState,
 };
+
+mod registry_wheel_request;
+
+/// Cache parsed core metadata and variant requirements from the same wheel.
+#[derive(Serialize, Deserialize)]
+struct CachedVariantWheelMetadata {
+    core: ResolutionMetadata,
+    variant: Box<VariantsJsonContent>,
+}
+
+impl CachedVariantWheelMetadata {
+    fn new(
+        core: ResolutionMetadata,
+        variant: Option<Box<VariantsJsonContent>>,
+    ) -> Result<Self, uv_metadata::Error> {
+        let variant = variant.ok_or(uv_metadata::Error::MissingVariantMetadata)?;
+        Ok(Self { core, variant })
+    }
+}
 
 /// A builder for an [`RegistryClient`].
 #[derive(Debug, Clone)]
@@ -146,29 +170,6 @@ impl<'a> RegistryClientBuilder<'a> {
         self
     }
 
-    /// Add all authenticated sources to the cache.
-    fn cache_index_credentials(&mut self) -> Result<(), ClientBuildError> {
-        for index in self.index_locations.known_indexes() {
-            if let Some(credentials) = index.credentials()? {
-                trace!(
-                    "Read credentials for index {}",
-                    index
-                        .name
-                        .as_ref()
-                        .map(ToString::to_string)
-                        .unwrap_or_else(|| index.url.to_string())
-                );
-                if let Some(root_url) = index.root_url() {
-                    self.base_client_builder
-                        .store_credentials(&root_url, credentials.clone());
-                }
-                self.base_client_builder
-                    .store_credentials(index.raw_url(), credentials);
-            }
-        }
-        Ok(())
-    }
-
     pub fn build(self) -> Result<RegistryClient, ClientBuildError> {
         self.build_inner(None)
     }
@@ -178,10 +179,61 @@ impl<'a> RegistryClientBuilder<'a> {
         self.build_inner(Some(existing))
     }
 
+    /// Cache explicitly configured credentials for indexes and proxy artifact hosts.
+    fn cache_index_credentials(&self) -> Result<(), ClientBuildError> {
+        for index in self
+            .index_locations
+            .known_indexes()
+            .filter(|index| self.index_locations.proxy_route_for(index.url()).is_none())
+        {
+            self.cache_credentials_for_index(index)?;
+        }
+
+        for proxy in self.index_locations.proxy_routes() {
+            self.cache_credentials_for_index(proxy.index())?;
+            self.base_client_builder
+                .store_credentials_from_url(proxy.artifact_base_url())?;
+        }
+
+        Ok(())
+    }
+
+    fn cache_credentials_for_index(&self, index: &Index) -> Result<(), ClientBuildError> {
+        if let Some(credentials) = index.credentials()? {
+            trace!(
+                "Read credentials for index `{}`",
+                index
+                    .name
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| index.url().to_string())
+            );
+            if let Some(root_url) = index.root_url() {
+                self.base_client_builder
+                    .store_credentials(&root_url, credentials.clone());
+            }
+            self.base_client_builder
+                .store_credentials(index.raw_url(), credentials);
+        }
+        Ok(())
+    }
+
     fn build_inner(
-        mut self,
+        self,
         existing: Option<&BaseClient>,
     ) -> Result<RegistryClient, ClientBuildError> {
+        if self.index_locations.proxy_indexes().next().is_some()
+            && !self
+                .base_client_builder
+                .preview()
+                .is_enabled(PreviewFeature::ProxyIndex)
+        {
+            warn_user_once!(
+                "Proxy indexes are experimental and may change without warning. Pass `--preview-features {}` to disable this warning.",
+                PreviewFeature::ProxyIndex
+            );
+        }
+
         self.cache_index_credentials()?;
 
         // Wrap in any relevant middleware and handle connectivity.
@@ -275,18 +327,23 @@ pub enum MetadataFormat {
 }
 
 impl RegistryClient {
+    /// Return the configured package index locations.
+    pub fn index_locations(&self) -> &IndexLocations {
+        &self.indexes
+    }
+
     /// Return the [`CachedClient`] used by this client.
     pub fn cached_client(&self) -> &CachedClient {
         &self.client
     }
 
     /// Return the [`BaseClient`] used by this client.
-    pub fn uncached_client(&self, url: &DisplaySafeUrl) -> &RedirectClientWithMiddleware {
+    pub fn uncached_client(&self, url: &SafeUrl) -> &RedirectClientWithMiddleware {
         self.client.uncached().for_host(url)
     }
 
     /// Return the [`GitHttpSettings`] for fetching from the given URL.
-    pub fn git_http_settings(&self, url: &DisplaySafeUrl) -> GitHttpSettings {
+    pub fn git_http_settings(&self, url: &SafeUrl) -> GitHttpSettings {
         self.client.uncached().git_http_settings(url)
     }
 
@@ -371,14 +428,16 @@ impl RegistryClient {
                     let _permit = download_concurrency.acquire().await;
                     match index.format {
                         IndexFormat::Simple => {
-                            let status_code_strategy =
-                                self.indexes.status_code_strategy_for(index.url);
+                            let status_code_strategy = self
+                                .indexes
+                                .request_policy(index.url)
+                                .status_code_strategy();
                             match self
                                 .simple_detail_single_index(
                                     package_name,
-                                    index.url,
+                                    self.indexes.effective_url(index.url),
                                     capabilities,
-                                    &status_code_strategy,
+                                    status_code_strategy,
                                 )
                                 .await?
                             {
@@ -400,7 +459,10 @@ impl RegistryClient {
                         }
                         IndexFormat::Flat => {
                             let entries = self.flat_single_index(package_name, index.url).await?;
-                            if !entries.is_empty() {
+                            if entries
+                                .iter()
+                                .any(|entry| entry.filename().is_distribution())
+                            {
                                 results.push((index.url, MetadataFormat::Flat(entries)));
                                 break;
                             }
@@ -422,9 +484,9 @@ impl RegistryClient {
                                 let metadata = match self
                                     .simple_detail_single_index(
                                         package_name,
-                                        index.url,
+                                        self.indexes.effective_url(index.url),
                                         capabilities,
-                                        &status_code_strategy,
+                                        status_code_strategy,
                                     )
                                     .await?
                                 {
@@ -539,7 +601,7 @@ impl RegistryClient {
         package_name: &PackageName,
         index: &IndexUrl,
         capabilities: &IndexCapabilities,
-        status_code_strategy: &IndexStatusCodeStrategy,
+        status_code_strategy: IndexStatusCodeStrategy<'_>,
     ) -> Result<SimpleMetadataSearchOutcome, Error> {
         // Format the URL for PyPI.
         let mut url = index.url().clone();
@@ -551,7 +613,7 @@ impl RegistryClient {
             // ref https://github.com/servo/rust-url/issues/333
             .push("");
 
-        trace!("Fetching metadata for {package_name} from {url}");
+        trace!("Fetching metadata for `{package_name}` from `{url}`");
 
         let cache_entry = self.cache.entry(
             CacheBucket::Simple,
@@ -560,7 +622,10 @@ impl RegistryClient {
         );
         let cache_control = match self.connectivity {
             Connectivity::Online
-                if let Some(header) = self.indexes.simple_api_cache_control_for(index) =>
+                if let Some(header) = self
+                    .indexes
+                    .request_policy(index)
+                    .simple_api_cache_control() =>
             {
                 CacheControl::Override(header)
             }
@@ -622,13 +687,13 @@ impl RegistryClient {
     async fn fetch_remote_simple_detail(
         &self,
         package_name: &PackageName,
-        url: &DisplaySafeUrl,
+        url: &SafeUrl,
         cache_entry: &CacheEntry,
         cache_control: CacheControl,
     ) -> Result<OwnedArchive<SimpleDetailMetadata>, Error> {
         let simple_request = self
             .uncached_client(url)
-            .get(Url::from(url.clone()))
+            .get(url.clone())
             .header("Accept-Encoding", "gzip, deflate, zstd")
             .header("Accept", MediaType::pypi())
             .build()
@@ -639,7 +704,7 @@ impl RegistryClient {
             async {
                 // Use the response URL, rather than the request URL, as the base for relative URLs.
                 // This ensures that we handle redirects and other URL transformations correctly.
-                let url = DisplaySafeUrl::from_url(response.url().clone());
+                let url = SafeUrl::from_url(response.url().clone());
 
                 let content_type = response
                     .headers()
@@ -727,7 +792,8 @@ impl RegistryClient {
         if body_size < 512 * 1024 {
             return parse();
         }
-        // Oversized permit requests are invalid on 32-bit platforms.
+        // On 32-bit targets the semaphore limit is below `u32::MAX`, so parse inline if the
+        // body would require too many permits.
         if body_size > Semaphore::MAX_PERMITS {
             return parse();
         }
@@ -755,7 +821,7 @@ impl RegistryClient {
     async fn fetch_local_simple_detail(
         &self,
         package_name: &PackageName,
-        url: &DisplaySafeUrl,
+        url: &SafeUrl,
     ) -> Result<OwnedArchive<SimpleDetailMetadata>, Error> {
         let path = url
             .to_file_path()
@@ -805,7 +871,7 @@ impl RegistryClient {
     /// Fetch the list of projects from a remote Simple API index.
     async fn fetch_remote_simple_index(
         &self,
-        url: &DisplaySafeUrl,
+        url: &SafeUrl,
         index: &IndexUrl,
     ) -> Result<OwnedArchive<SimpleIndexMetadata>, Error> {
         let cache_entry = self.cache.entry(
@@ -815,7 +881,10 @@ impl RegistryClient {
         );
         let cache_control = match self.connectivity {
             Connectivity::Online
-                if let Some(header) = self.indexes.simple_api_cache_control_for(index) =>
+                if let Some(header) = self
+                    .indexes
+                    .request_policy(index)
+                    .simple_api_cache_control() =>
             {
                 CacheControl::Override(header)
             }
@@ -831,7 +900,7 @@ impl RegistryClient {
             async {
                 // Use the response URL, rather than the request URL, as the base for relative URLs.
                 // This ensures that we handle redirects and other URL transformations correctly.
-                let url = DisplaySafeUrl::from_url(response.url().clone());
+                let url = SafeUrl::from_url(response.url().clone());
 
                 let content_type = response
                     .headers()
@@ -879,7 +948,7 @@ impl RegistryClient {
 
         let simple_request = self
             .uncached_client(url)
-            .get(Url::from(url.clone()))
+            .get(url.clone())
             .header("Accept-Encoding", "gzip, deflate, zstd")
             .header("Accept", MediaType::pypi())
             .build()
@@ -903,7 +972,7 @@ impl RegistryClient {
     /// Fetch the list of projects from a local Simple API index.
     async fn fetch_local_simple_index(
         &self,
-        url: &DisplaySafeUrl,
+        url: &SafeUrl,
     ) -> Result<OwnedArchive<SimpleIndexMetadata>, Error> {
         let path = url
             .to_file_path()
@@ -922,6 +991,84 @@ impl RegistryClient {
         OwnedArchive::from_unarchived(&metadata)
     }
 
+    /// Fetch an index-level variant metadata file from the cache, a URL, or a local path.
+    pub async fn fetch_variants_json(
+        &self,
+        package_name: &PackageName,
+        file: &VerbatimFile,
+        index: &IndexUrl,
+    ) -> Result<Vec<u8>, Error> {
+        let url = file.location.to_url().map_err(ErrorKind::InvalidUrl)?;
+
+        if url.scheme() == "file" {
+            let path = url
+                .to_file_path()
+                .map_err(|()| ErrorKind::NonFileUrl(url.clone()))?;
+            let bytes = fs_err::tokio::read(path).await.map_err(ErrorKind::Io)?;
+            verify_metadata_hashes(&url, &bytes, &file.hashes)?;
+            return Ok(bytes);
+        }
+
+        let cache_key = format!(
+            "variants-json-{}",
+            cache_digest(&(
+                url.as_str(),
+                file.hashes
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+            ))
+        );
+        let cache_entry = self.cache.entry(
+            CacheBucket::Wheels,
+            WheelCache::Index(self.indexes.effective_url(index)).wheel_dir(package_name.as_ref()),
+            format!("{cache_key}.msgpack"),
+        );
+        // TODO(konsti): Revisit cache freshness once variant metadata mutability is specified.
+        let cache_control = match self.connectivity {
+            Connectivity::Online
+                if let Some(header) = self
+                    .indexes
+                    .request_policy(index)
+                    .configured_files_cache_control() =>
+            {
+                CacheControl::Override(header)
+            }
+            Connectivity::Online => CacheControl::from(
+                self.cache
+                    .freshness(&cache_entry, Some(package_name), None)
+                    .map_err(ErrorKind::Io)?,
+            ),
+            Connectivity::Offline => CacheControl::AllowStale,
+        };
+
+        // Acquire an advisory lock, to guard against concurrent writes.
+        #[cfg(windows)]
+        let _lock = {
+            let lock_entry = cache_entry.with_file(format!("{cache_key}.lock"));
+            lock_entry.lock().await.map_err(ErrorKind::CacheLock)?
+        };
+
+        let response_callback = async |response: Response, _: &mut RetryState| {
+            let bytes = response.bytes().await.map_err(|err| {
+                ErrorKind::from_reqwest(url.clone(), err, self.client.certificate_source())
+            })?;
+            verify_metadata_hashes(&url, &bytes, &file.hashes)?;
+            Ok::<Vec<u8>, Error>(bytes.to_vec())
+        };
+        let request = self
+            .uncached_client(&url)
+            .get(url.clone())
+            .build()
+            .map_err(|err| {
+                ErrorKind::from_reqwest(url.clone(), err, self.client.certificate_source())
+            })?;
+        Ok(self
+            .cached_client()
+            .get_serde_with_retry(request, &cache_entry, cache_control, response_callback)
+            .await?)
+    }
+
     /// Fetch the metadata for a remote wheel file.
     ///
     /// For a remote wheel, we try the following ways to fetch the metadata:
@@ -938,46 +1085,35 @@ impl RegistryClient {
     ) -> Result<ResolutionMetadata, Error> {
         let metadata = match &built_dist {
             BuiltDist::Registry(wheels) => {
-                #[derive(Debug, Clone)]
-                enum WheelLocation {
-                    /// A local file path.
-                    Path(PathBuf),
-                    /// A remote URL.
-                    Url(DisplaySafeUrl),
-                }
-
                 let wheel = wheels.best_wheel();
 
-                let url = wheel.file.url.to_url().map_err(ErrorKind::InvalidUrl)?;
-                let location = if url.scheme() == "file" {
-                    let path = url
+                let request = RegistryWheelRequest::for_wheel(wheel, &self.indexes)?;
+                if request.as_url().scheme() == "file" {
+                    let path = request
+                        .as_url()
                         .to_file_path()
-                        .map_err(|()| ErrorKind::NonFileUrl(url.clone()))?;
-                    WheelLocation::Path(path)
+                        .map_err(|()| ErrorKind::NonFileUrl(request.into_url()))?;
+                    Self::wheel_metadata_local(&path, &path, &wheel.filename, built_dist).await?
                 } else {
-                    WheelLocation::Url(url)
-                };
-
-                match location {
-                    WheelLocation::Path(path) => {
-                        Self::wheel_metadata_local(&path, &path, &wheel.filename, built_dist)
-                            .await?
-                    }
-                    WheelLocation::Url(url) => {
-                        self.wheel_metadata_registry(wheel, &url, capabilities)
-                            .await?
-                    }
+                    self.wheel_metadata_registry(wheel, request, capabilities)
+                        .await?
                 }
             }
             BuiltDist::DirectUrl(wheel) => {
-                self.wheel_metadata_no_pep658(
-                    &wheel.filename,
-                    &wheel.url,
-                    None,
-                    WheelCache::Url(&wheel.url),
-                    capabilities,
-                )
-                .await?
+                if wheel.filename.variant().is_some() {
+                    self.direct_url_variant_wheel_metadata(wheel, capabilities)
+                        .await?
+                        .core
+                } else {
+                    self.wheel_metadata_no_pep658(
+                        &wheel.filename,
+                        &wheel.url,
+                        None,
+                        wheel.size,
+                        capabilities,
+                    )
+                    .await?
+                }
             }
             BuiltDist::Path(wheel) => {
                 Self::wheel_metadata_local(
@@ -1000,20 +1136,9 @@ impl RegistryClient {
                     .await
                     .map_err(ErrorKind::Git)?;
 
-                if wheel.git.lfs().enabled() && !fetch.lfs_ready() {
-                    if GIT_LFS.is_err() {
-                        return Err(ErrorKind::MissingWheelGitLfsArtifacts(
-                            wheel.url.to_url(),
-                            GitError::GitLfsNotFound,
-                        )
-                        .into());
-                    }
-                    return Err(ErrorKind::MissingWheelGitLfsArtifacts(
-                        wheel.url.to_url(),
-                        GitError::GitLfsNotConfigured,
-                    )
-                    .into());
-                }
+                fetch.check_lfs().map_err(|error| {
+                    ErrorKind::MissingWheelGitLfsArtifacts(wheel.url.to_url(), error)
+                })?;
 
                 // Read the metadata.
                 Self::wheel_metadata_local(
@@ -1061,49 +1186,39 @@ impl RegistryClient {
         .map_err(|err| ErrorKind::Io(err.into()))?
     }
 
-    /// Fetch the metadata from a wheel file.
+    /// Fetch registry wheel metadata using its prepared URL and effective index.
     async fn wheel_metadata_registry(
         &self,
         wheel: &RegistryBuiltWheel,
-        url: &DisplaySafeUrl,
+        request: RegistryWheelRequest<'_>,
         capabilities: &IndexCapabilities,
     ) -> Result<ResolutionMetadata, Error> {
-        let RegistryBuiltWheel {
-            filename,
-            file,
-            index,
-            ..
-        } = wheel;
+        let RegistryBuiltWheel { filename, file, .. } = wheel;
+        let (url, effective_index) = request.into_parts();
 
         // If the metadata file is available at its own url (PEP 658), download it from there.
         if let Some(hashes) = &file.dist_info_metadata {
-            let mut url = url.clone();
+            let mut url = url;
             let path = format!("{}.metadata", url.path());
             url.set_path(&path);
 
             let cache_entry = self.cache.entry(
                 CacheBucket::Wheels,
-                WheelCache::Index(index).wheel_dir(filename.name.as_ref()),
+                WheelCache::Index(effective_index).wheel_dir(filename.name.as_ref()),
                 format!("{}.msgpack", filename.cache_key()),
             );
-            let cache_control = match self.connectivity {
-                Connectivity::Online
-                    if let Some(header) = self.indexes.artifact_cache_control_for(index) =>
-                {
-                    CacheControl::Override(header)
-                }
-                Connectivity::Online => CacheControl::from(
-                    self.cache
-                        .freshness(&cache_entry, Some(&filename.name), None)
-                        .map_err(ErrorKind::Io)?,
-                ),
-                Connectivity::Offline => CacheControl::AllowStale,
-            };
+            // Select the sidecar policy through the original index, even if another index shares
+            // the proxy's URL. The cache entry itself belongs to the effective endpoint.
+            let cache_control = self.wheel_metadata_cache_control(
+                &cache_entry,
+                &filename.name,
+                Some(&wheel.index),
+            )?;
 
             // Acquire an advisory lock, to guard against concurrent writes.
             #[cfg(windows)]
             let _lock = {
-                let lock_entry = cache_entry.with_file(format!("{}.lock", filename.stem()));
+                let lock_entry = cache_entry.with_file(format!("{}.lock", filename.cache_key()));
                 lock_entry.lock().await.map_err(ErrorKind::CacheLock)?
             };
 
@@ -1113,18 +1228,7 @@ impl RegistryClient {
                 })?;
 
                 // Verify the downloaded bytes before parsing or caching the metadata.
-                for expected in hashes.iter() {
-                    let mut hasher = Hasher::from(expected.algorithm());
-                    hasher.update(&bytes);
-                    let actual = HashDigest::from(hasher);
-                    if &actual != expected {
-                        return Err(Error::from(ErrorKind::MetadataHashMismatch {
-                            url: url.clone(),
-                            expected: expected.clone(),
-                            actual,
-                        }));
-                    }
-                }
+                verify_metadata_hashes(&url, &bytes, hashes)?;
 
                 info_span!("parse_metadata21")
                     .in_scope(|| ResolutionMetadata::parse_metadata(bytes.as_ref()))
@@ -1138,7 +1242,7 @@ impl RegistryClient {
             };
             let req = self
                 .uncached_client(&url)
-                .get(Url::from(url.clone()))
+                .get(url.clone())
                 .build()
                 .map_err(|err| {
                     ErrorKind::from_reqwest(url.clone(), err, self.client.certificate_source())
@@ -1148,61 +1252,128 @@ impl RegistryClient {
                 .get_serde_with_retry(req, &cache_entry, cache_control, response_callback)
                 .await?)
         } else {
-            // If we lack PEP 658 support, try using HTTP range requests to read only the
-            // `.dist-info/METADATA` file from the zip, and if that also fails, download the whole wheel
-            // into the cache and read from there
+            // Without PEP 658, read the metadata from the wheel using HTTP range requests.
+            // If the server doesn't support range requests, fall back to streaming the wheel.
             self.wheel_metadata_no_pep658(
                 filename,
-                url,
-                Some(index),
-                WheelCache::Index(index),
+                &url,
+                Some(effective_index),
+                wheel.download_limit(&self.indexes),
                 capabilities,
             )
             .await
         }
     }
 
-    /// Get the wheel metadata if it isn't available in an index through PEP 658
-    async fn wheel_metadata_no_pep658<'data>(
+    /// Read the wheel's embedded variant requirements.
+    ///
+    /// Even with a `dependency-metadata` override, the wheel's `METADATA` must be parseable
+    /// because the cache stores the parsed core metadata and `variant.json` together.
+    pub async fn direct_url_wheel_variant(
         &self,
-        filename: &'data WheelFilename,
-        url: &'data DisplaySafeUrl,
-        index: Option<&'data IndexUrl>,
-        cache_shard: WheelCache<'data>,
-        capabilities: &'data IndexCapabilities,
+        wheel: &DirectUrlBuiltDist,
+        capabilities: &IndexCapabilities,
+    ) -> Result<VariantsJsonContent, Error> {
+        let metadata = self
+            .direct_url_variant_wheel_metadata(wheel, capabilities)
+            .await?;
+        Ok(*metadata.variant)
+    }
+
+    /// Read core metadata and variant requirements together from the same direct URL wheel.
+    async fn direct_url_variant_wheel_metadata(
+        &self,
+        wheel: &DirectUrlBuiltDist,
+        capabilities: &IndexCapabilities,
+    ) -> Result<CachedVariantWheelMetadata, Error> {
+        // The caching situation between non-variant and variant wheels is a bit messy. For
+        // non-variant wheels, we only need the core metadata, which we store in `<wheel>.msgpack`.
+        // Direct URL variant wheels use one `<wheel>.variant.msgpack` entry for both `METADATA`
+        // and `variant.json`, cause we're getting them in the same (range) read and need to
+        // invalidate them at the same time.
+        // Index variants wheels get variant requirements from a separate index file, which has its
+        // separate cache entry. Except when the file is missing, in that case (TODO(konsti):
+        // implement) the index wheel will use that same case.
+        let entry = self.cache.entry(
+            CacheBucket::Wheels,
+            WheelCache::Url(&wheel.url).wheel_dir(wheel.filename.name.as_ref()),
+            format!("{}.variant.msgpack", wheel.filename.cache_key()),
+        );
+        self.fetch_wheel_metadata(
+            &wheel.filename,
+            &wheel.url,
+            None,
+            wheel.size,
+            entry,
+            capabilities,
+            CachedVariantWheelMetadata::new,
+        )
+        .await
+    }
+
+    /// Read wheel metadata using range requests or by streaming the wheel.
+    async fn wheel_metadata_no_pep658(
+        &self,
+        filename: &WheelFilename,
+        url: &SafeUrl,
+        effective_index: Option<&IndexUrl>,
+        download_limit: Option<u64>,
+        capabilities: &IndexCapabilities,
     ) -> Result<ResolutionMetadata, Error> {
+        let cache_shard = effective_index.map_or(WheelCache::Url(url), WheelCache::Index);
         let cache_entry = self.cache.entry(
             CacheBucket::Wheels,
             cache_shard.wheel_dir(filename.name.as_ref()),
             format!("{}.msgpack", filename.cache_key()),
         );
-        let cache_control = match self.connectivity {
-            Connectivity::Online
-                if let Some(index) = index
-                    && let Some(header) = self.indexes.artifact_cache_control_for(index) =>
-            {
-                CacheControl::Override(header)
-            }
-            Connectivity::Online => CacheControl::from(
-                self.cache
-                    .freshness(&cache_entry, Some(&filename.name), None)
-                    .map_err(ErrorKind::Io)?,
-            ),
-            Connectivity::Offline => CacheControl::AllowStale,
+        self.fetch_wheel_metadata(
+            filename,
+            url,
+            effective_index,
+            download_limit,
+            cache_entry,
+            capabilities,
+            |core, _| Ok(core),
+        )
+        .await
+    }
+
+    async fn fetch_wheel_metadata<T: Serialize + DeserializeOwned + Send + 'static>(
+        &self,
+        filename: &WheelFilename,
+        url: &SafeUrl,
+        effective_index: Option<&IndexUrl>,
+        download_limit: Option<u64>,
+        cache_entry: CacheEntry,
+        capabilities: &IndexCapabilities,
+        cache_metadata: impl Fn(
+            ResolutionMetadata,
+            Option<Box<VariantsJsonContent>>,
+        ) -> Result<T, uv_metadata::Error>,
+    ) -> Result<T, Error> {
+        let prepare_metadata = |metadata: WheelMetadata| {
+            let core = ResolutionMetadata::parse_metadata(&metadata.core).map_err(|err| {
+                ErrorKind::MetadataParseError(filename.clone(), url.to_string(), Box::new(err))
+            })?;
+            cache_metadata(core, metadata.variant)
+                .map_err(|err| Error::from(ErrorKind::Metadata(url.to_string(), err)))
         };
+
+        let cache_control =
+            self.wheel_metadata_cache_control(&cache_entry, &filename.name, effective_index)?;
 
         // Acquire an advisory lock, to guard against concurrent writes.
         #[cfg(windows)]
         let _lock = {
-            let lock_entry = cache_entry.with_file(format!("{}.lock", filename.stem()));
+            let lock_entry = cache_entry.with_file(format!("{}.lock", filename.cache_key()));
             lock_entry.lock().await.map_err(ErrorKind::CacheLock)?
         };
 
         // Attempt to fetch via a range request.
-        if index.is_none_or(|index| capabilities.supports_range_requests(index)) {
+        if effective_index.is_none_or(|index| capabilities.supports_range_requests(index)) {
             let req = self
                 .uncached_client(url)
-                .head(Url::from(url.clone()))
+                .head(url.clone())
                 .header(
                     "accept-encoding",
                     http::HeaderValue::from_static("identity"),
@@ -1236,20 +1407,27 @@ impl RegistryClient {
                     let mut reader = AsyncHttpRangeReader::from_head_response(
                         self.uncached_client(url).clone(),
                         response,
-                        Url::from(url.clone()),
+                        url.clone().into_unsafe_url(),
                         headers.clone(),
                     )
                     .await
                     .map_err(|err| ErrorKind::AsyncHttpRangeReader(url.clone(), err))?;
-                    trace!("Getting metadata for {filename} by range request");
-                    let text = wheel_metadata_from_remote_zip(filename, url, &mut reader).await?;
-                    ResolutionMetadata::parse_metadata(text.as_bytes()).map_err(|err| {
-                        Error::from(ErrorKind::MetadataParseError(
-                            filename.clone(),
-                            url.to_string(),
-                            Box::new(err),
-                        ))
-                    })
+                    // The range reader bounds every request by the length from HEAD.
+                    // Check it before prefetching the ZIP directory.
+                    if let Some(expected) = download_limit
+                        && reader.len() > expected
+                    {
+                        return Err(ErrorKind::MismatchedContentLength {
+                            url: url.clone(),
+                            expected,
+                            actual: reader.len(),
+                        }
+                        .into());
+                    }
+                    trace!("Getting metadata for `{filename}` by range request");
+                    let metadata =
+                        wheel_metadata_from_remote_zip(filename, url, &mut reader).await?;
+                    prepare_metadata(metadata)
                 }
                 .boxed_local()
                 .instrument(info_span!("read_metadata_range_request", wheel = %filename))
@@ -1269,7 +1447,7 @@ impl RegistryClient {
             match result {
                 Ok(metadata) => return Ok(metadata),
                 Err(err) => {
-                    if err.is_http_range_requests_unsupported(url, index) {
+                    if err.is_http_range_requests_unsupported(url, effective_index) {
                         if self.metadata_range_request == MetadataRangeRequest::Require {
                             return Err(ErrorKind::MetadataRangeRequestsRequired(
                                 url.clone(),
@@ -1280,10 +1458,10 @@ impl RegistryClient {
 
                         // The range request version failed. Fall back to streaming the file to search
                         // for the METADATA file.
-                        warn!("Range requests not supported for {filename}; streaming wheel");
+                        warn!("Range requests not supported for `{filename}`; streaming wheel");
 
                         // Mark the index as not supporting range requests.
-                        if let Some(index) = index {
+                        if let Some(index) = effective_index {
                             capabilities.set_no_range_requests(index.clone());
                         }
                     } else {
@@ -1296,7 +1474,7 @@ impl RegistryClient {
         // Create a request to stream the file.
         let req = self
             .uncached_client(url)
-            .get(Url::from(url.clone()))
+            .get(url.clone())
             .header(
                 // `reqwest` defaults to accepting compressed responses.
                 // Specify identity encoding to get consistent .whl downloading
@@ -1317,9 +1495,14 @@ impl RegistryClient {
                     .map_err(|err| self.handle_response_errors(err))
                     .into_async_read();
 
-                read_metadata_async_stream(filename, url.as_ref(), reader)
-                    .await
-                    .map_err(|err| ErrorKind::Metadata(url.to_string(), err))
+                let reader = BoundedDownload::new(reader, download_limit);
+                match read_metadata_async_stream(filename, reader).await {
+                    Ok(metadata) => prepare_metadata(metadata),
+                    Err(err) if let Some(err) = DownloadTooLarge::from_error(&err) => {
+                        Err(ErrorKind::DownloadTooLarge(url.clone(), err).into())
+                    }
+                    Err(err) => Err(ErrorKind::Metadata(url.to_string(), err).into()),
+                }
             }
             .instrument(info_span!("read_metadata_stream", wheel = %filename))
         };
@@ -1328,6 +1511,30 @@ impl RegistryClient {
             .get_serde_with_retry(req, &cache_entry, cache_control, read_metadata_stream)
             .await
             .map_err(crate::Error::from)
+    }
+
+    /// Choose the cache policy for a wheel metadata HTTP request.
+    fn wheel_metadata_cache_control(
+        &self,
+        cache_entry: &CacheEntry,
+        package_name: &PackageName,
+        policy_index: Option<&IndexUrl>,
+    ) -> Result<CacheControl, Error> {
+        Ok(match self.connectivity {
+            Connectivity::Online
+                if let Some(index) = policy_index
+                    && let Some(header) =
+                        self.indexes.request_policy(index).artifact_cache_control() =>
+            {
+                CacheControl::Override(header)
+            }
+            Connectivity::Online => CacheControl::from(
+                self.cache
+                    .freshness(cache_entry, Some(package_name), None)
+                    .map_err(ErrorKind::Io)?,
+            ),
+            Connectivity::Offline => CacheControl::AllowStale,
+        })
     }
 
     /// Handle a specific `reqwest` error, and convert it to [`io::Error`].
@@ -1382,6 +1589,23 @@ impl FlatIndexCache {
     }
 }
 
+/// Verify all hashes advertised for a metadata file.
+fn verify_metadata_hashes(url: &SafeUrl, bytes: &[u8], hashes: &HashDigests) -> Result<(), Error> {
+    for expected in hashes.iter() {
+        let mut hasher = Hasher::from(expected.algorithm());
+        hasher.update(bytes);
+        let actual = HashDigest::from(hasher);
+        if &actual != expected {
+            return Err(Error::from(ErrorKind::MetadataHashMismatch {
+                url: url.clone(),
+                expected: expected.clone(),
+                actual,
+            }));
+        }
+    }
+    Ok(())
+}
+
 type FlatIndexEntriesByPackage = FxHashMap<PackageName, Vec<FlatIndexEntry>>;
 type FlatIndexSlot = Arc<Mutex<Option<FlatIndexEntriesByPackage>>>;
 
@@ -1390,24 +1614,48 @@ type FlatIndexSlot = Arc<Mutex<Option<FlatIndexEntriesByPackage>>>;
 pub struct VersionFiles {
     pub wheels: Vec<CachedFile>,
     pub source_dists: Vec<CachedFile>,
+    pub variant_jsons: Vec<CachedFile>,
 }
 
 impl VersionFiles {
-    fn push(&mut self, filename: &DistFilename, file: File) {
+    fn push(&mut self, filename: &IndexEntryFilename, file: VerbatimFile) {
         let file = CachedFile::from(file);
         match filename {
-            DistFilename::WheelFilename(_) => self.wheels.push(file),
-            DistFilename::SourceDistFilename(_) => self.source_dists.push(file),
+            IndexEntryFilename::DistFilename(DistFilename::WheelFilename(_)) => {
+                self.wheels.push(file);
+            }
+            IndexEntryFilename::DistFilename(DistFilename::SourceDistFilename(_)) => {
+                self.source_dists.push(file);
+            }
+            IndexEntryFilename::VariantJson(_) => self.variant_jsons.push(file),
         }
     }
 
-    pub fn all(self, package_name: &PackageName) -> impl Iterator<Item = (DistFilename, File)> {
+    pub fn all(
+        self,
+        package_name: &PackageName,
+    ) -> impl Iterator<Item = (DistFilename, VerbatimFile)> {
         self.source_dists
             .into_iter()
             .chain(self.wheels)
             .filter_map(|file| {
-                let file = File::from(file);
+                let file = VerbatimFile::from(file);
                 let filename = DistFilename::try_from_filename(&file.filename, package_name)?;
+                Some((filename, file))
+            })
+    }
+
+    pub fn all_entries(
+        self,
+        package_name: &PackageName,
+    ) -> impl Iterator<Item = (IndexEntryFilename, VerbatimFile)> {
+        self.source_dists
+            .into_iter()
+            .chain(self.wheels)
+            .chain(self.variant_jsons)
+            .filter_map(|file| {
+                let file = VerbatimFile::from(file);
+                let filename = IndexEntryFilename::try_from_filename(&file.filename, package_name)?;
                 Some((filename, file))
             })
     }
@@ -1416,7 +1664,7 @@ impl VersionFiles {
 /// A compact, cache-local representation of a registry file from the Simple API.
 ///
 /// Filenames recoverable from the URL and false `yanked` markers are omitted, while optional
-/// scalar values use presence bits. Converting back to [`File`] restores equivalent Simple API
+/// scalar values use presence bits. Converting back to [`VerbatimFile`] restores equivalent Simple API
 /// metadata.
 #[derive(Debug, rkyv::Archive, rkyv::Deserialize, rkyv::Serialize)]
 #[rkyv(derive(Debug))]
@@ -1459,10 +1707,10 @@ impl CachedFile {
     }
 }
 
-impl From<File> for CachedFile {
-    fn from(file: File) -> Self {
-        let filename =
-            (file.url.raw_filename() != file.filename.as_ref()).then(|| Box::new(file.filename));
+impl From<VerbatimFile> for CachedFile {
+    fn from(file: VerbatimFile) -> Self {
+        let filename = (file.location.raw_filename() != file.filename.as_ref())
+            .then(|| Box::new(file.filename));
         let has_size = file.size.is_some();
         let has_upload_time = file.upload_time_utc_ms.is_some();
         let dist_info_metadata = file.dist_info_metadata.is_some();
@@ -1481,13 +1729,13 @@ impl From<File> for CachedFile {
             upload_time_utc_ms: file.upload_time_utc_ms.unwrap_or_default(),
             has_size,
             has_upload_time,
-            url: file.url,
+            url: file.location,
             yanked: file.yanked.filter(|yanked| yanked.is_yanked()),
         }
     }
 }
 
-impl From<CachedFile> for File {
+impl From<CachedFile> for VerbatimFile {
     fn from(file: CachedFile) -> Self {
         let filename = SmallString::from(file.filename());
         let dist_info_metadata = file.dist_info_metadata.then(|| {
@@ -1501,7 +1749,7 @@ impl From<CachedFile> for File {
             requires_python: file.requires_python,
             size: file.has_size.then_some(file.size),
             upload_time_utc_ms: file.has_upload_time.then_some(file.upload_time_utc_ms),
-            url: file.url,
+            location: file.url,
             yanked: file.yanked,
         }
     }
@@ -1605,7 +1853,7 @@ impl SimpleIndexMetadata {
     }
 
     /// Create a [`SimpleIndexMetadata`] from HTML content.
-    fn from_html(text: &str, url: &DisplaySafeUrl) -> Result<Self, Error> {
+    fn from_html(text: &str, url: &SafeUrl) -> Result<Self, Error> {
         let html = crate::html::SimpleIndexHtml::parse(text).map_err(|err| {
             Error::from(ErrorKind::BadHtml {
                 source: err,
@@ -1626,6 +1874,9 @@ impl SimpleIndexMetadata {
 pub struct SimpleDetailMetadata {
     project_status: ProjectStatus,
     versions: Vec<SimpleDetailMetadatum>,
+    /// One rejected wheel name, for diagnostics if resolution fails.
+    #[rkyv(with = rkyv::with::Niche)]
+    mismatched_wheel_name: Option<Box<PackageName>>,
 }
 
 #[derive(Debug, rkyv::Archive, rkyv::Deserialize, rkyv::Serialize)]
@@ -1646,27 +1897,37 @@ impl SimpleDetailMetadata {
         files: Vec<uv_pypi_types::PypiFile>,
         package_name: &PackageName,
         project_status: ProjectStatus,
-        base: &Url,
+        base: &SafeUrl,
     ) -> Self {
         let mut version_map: BTreeMap<Version, VersionFiles> = BTreeMap::default();
+        let mut mismatched_wheel_name: Option<Box<PackageName>> = None;
 
         // Convert to a reference-counted string.
         let base = SmallString::from(base.as_str());
 
         // Group the distributions by version and kind
         for file in files {
-            let filename =
-                match DistFilename::try_from_filename_with_reason(&file.filename, package_name) {
-                    Ok(filename) => filename,
-                    Err(err) => {
-                        debug!(
-                            "Skipping file for {package_name}: {:?} ({err})",
-                            file.filename
-                        );
-                        continue;
+            let filename = match IndexEntryFilename::try_from_filename_with_reason(
+                &file.filename,
+                package_name,
+            ) {
+                Ok(filename) => filename,
+                Err(err) => {
+                    if let DistFilenameError::WheelNameMismatch { actual, .. } = &err
+                        && mismatched_wheel_name
+                            .as_deref()
+                            .is_none_or(|name| actual < name)
+                    {
+                        mismatched_wheel_name = Some(Box::new(actual.clone()));
                     }
-                };
-            let file = match File::try_from_pypi(file, &base) {
+                    debug!(
+                        "Skipping file for {package_name}: {:?} ({err})",
+                        file.filename
+                    );
+                    continue;
+                }
+            };
+            let file = match VerbatimFile::try_from_pypi(file, &base) {
                 Ok(file) => file,
                 Err(err) => {
                     // Ignore files with unparsable version specifiers.
@@ -1694,6 +1955,9 @@ impl SimpleDetailMetadata {
             files
                 .source_dists
                 .sort_unstable_by(|left, right| left.filename().cmp(right.filename()));
+            files
+                .variant_jsons
+                .sort_unstable_by(|left, right| left.filename().cmp(right.filename()));
         }
 
         Self {
@@ -1706,15 +1970,12 @@ impl SimpleDetailMetadata {
                 })
                 .collect(),
             project_status,
+            mismatched_wheel_name,
         }
     }
 
     /// Read the [`SimpleDetailMetadata`] from an HTML index.
-    fn from_html(
-        text: &str,
-        package_name: &PackageName,
-        url: &DisplaySafeUrl,
-    ) -> Result<Self, Error> {
+    fn from_html(text: &str, package_name: &PackageName, url: &SafeUrl) -> Result<Self, Error> {
         let SimpleDetailHTML {
             project_status,
             base,
@@ -1747,6 +2008,14 @@ impl ArchivedSimpleDetailMetadata {
 
     pub fn datum(&self, i: usize) -> Option<&rkyv::Archived<SimpleDetailMetadatum>> {
         self.versions.get(i)
+    }
+
+    /// Return an example of a wheel name that did not match the requested project.
+    pub fn mismatched_wheel_name(&self) -> Option<PackageName> {
+        self.mismatched_wheel_name.as_deref().map(|name| {
+            rkyv::deserialize::<PackageName, rkyv::rancor::Error>(name)
+                .expect("archived package name always deserializes")
+        })
     }
 
     /// Return the project-level [PEP 792] status marker for this package.
@@ -1804,10 +2073,6 @@ pub enum Connectivity {
 }
 
 impl Connectivity {
-    pub fn is_online(&self) -> bool {
-        matches!(self, Self::Online)
-    }
-
     pub fn is_offline(&self) -> bool {
         matches!(self, Self::Offline)
     }
@@ -1818,24 +2083,29 @@ mod tests {
     use std::assert_matches;
     use std::str::FromStr;
 
+    use http::StatusCode;
+    use http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
+    use insta::{assert_debug_snapshot, assert_snapshot};
     use tokio::sync::Semaphore;
-    use url::Url;
+    use uv_auth::AuthPolicy;
     use uv_normalize::PackageName;
     use uv_pypi_types::{HashDigest, HashDigests, PypiSimpleDetail};
-    use uv_redacted::DisplaySafeUrl;
+    use uv_redacted::SafeUrl;
+    use uv_redacted::policy::Stripped;
     use uv_torch::{TorchBackend, TorchStrategy};
 
     use crate::{
-        BaseClientBuilder, Connectivity, RegistryClient, RegistryClientBuilder,
+        BaseClientBuilder, Connectivity, OwnedArchive, RegistryClient, RegistryClientBuilder,
         SimpleDetailMetadata, SimpleDetailMetadatum, html::SimpleDetailHTML,
     };
     use uv_cache::Cache;
     use uv_distribution_types::{
-        FileLocation, Index, IndexCapabilities, IndexFormat, IndexLocations, IndexMetadataRef,
-        IndexUrl, ToUrlError,
+        CanonicalFileLocation, FileLocation, Index, IndexCapabilities, IndexFormat, IndexLocations,
+        IndexMetadataRef, IndexName, IndexUrl, ProxyIndex, ProxyIndexUpstream, ToUrlError,
+        VariantsJsonFilename,
     };
     use uv_small_str::SmallString;
-    use wiremock::matchers::{basic_auth, method, path_regex};
+    use wiremock::matchers::{basic_auth, method, path, path_regex};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     type Error = Box<dyn std::error::Error>;
@@ -1860,7 +2130,7 @@ mod tests {
     fn no_index_client(flat_indexes: Vec<Index>) -> Result<RegistryClient, Error> {
         Ok(
             RegistryClientBuilder::new(BaseClientBuilder::default(), Cache::temp()?)
-                .index_locations(IndexLocations::new(vec![], flat_indexes, true))
+                .index_locations(IndexLocations::new(vec![], vec![], flat_indexes, true)?)
                 .build()?,
         )
     }
@@ -1895,6 +2165,43 @@ mod tests {
                 .expect("request recording should be enabled")
                 .is_empty()
         );
+    }
+
+    /// Create [`IndexLocations`] with a default index and a proxy hosted by `proxy_server`.
+    ///
+    /// The proxy serves package listings from `/simple/` and package files from `/files/`.
+    fn proxy_index_locations(
+        canonical: &IndexUrl,
+        proxy_server: &MockServer,
+    ) -> Result<IndexLocations, Error> {
+        let canonical_name = IndexName::from_str("canonical")?;
+
+        let canonical_index = Index {
+            name: Some(canonical_name.clone()),
+            artifact_base_url: Some(canonical.url().join("../files/")?.with_policy(Stripped)),
+            ..Index::from_index_url(canonical.clone())
+        };
+        let proxy_index = ProxyIndex {
+            name: Some(IndexName::from_str("proxy")?),
+            ..ProxyIndex::new(
+                IndexUrl::from_str(&format!("{}/simple/", proxy_server.uri()))?,
+                ProxyIndexUpstream::Name(canonical_name),
+                SafeUrl::parse(&format!("{}/files/", proxy_server.uri()))?.with_policy(Stripped),
+            )
+        };
+
+        Ok(IndexLocations::new(
+            vec![canonical_index],
+            vec![proxy_index],
+            vec![],
+            false,
+        )?)
+    }
+
+    fn simple_response(body: impl Into<String>) -> ResponseTemplate {
+        ResponseTemplate::new(200)
+            .set_body_raw(body.into(), "application/vnd.pypi.simple.v1+json")
+            .insert_header("cache-control", "max-age=3600")
     }
 
     #[tokio::test]
@@ -1947,7 +2254,7 @@ mod tests {
             BaseClientBuilder::default().connectivity(Connectivity::Offline),
             Cache::temp()?,
         )
-        .index_locations(IndexLocations::new(vec![], vec![flat_index], true))
+        .index_locations(IndexLocations::new(vec![], vec![], vec![flat_index], true)?)
         .torch_backend(Some(TorchStrategy::Backend {
             backend: TorchBackend::Cpu,
         }))
@@ -1969,12 +2276,162 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn simple_detail_cache_is_keyed_by_proxy_url() -> Result<(), Error> {
+        let canonical_server = MockServer::start().await;
+        let first_proxy_server = MockServer::start().await;
+        let second_proxy_server = MockServer::start().await;
+        let canonical = IndexUrl::from_str(&format!("{}/simple/", canonical_server.uri()))?;
+        let cache = Cache::temp()?;
+
+        for proxy_server in [&first_proxy_server, &second_proxy_server] {
+            Mock::given(method("GET"))
+                .and(path("/simple/example/"))
+                .respond_with(simple_response(r#"{"files":[]}"#))
+                .expect(1)
+                .mount(proxy_server)
+                .await;
+
+            let client = RegistryClientBuilder::new(BaseClientBuilder::default(), cache.clone())
+                .index_locations(proxy_index_locations(&canonical, proxy_server)?)
+                .build()?;
+
+            let results = client
+                .simple_detail(
+                    &PackageName::from_str("example")?,
+                    None,
+                    &IndexCapabilities::default(),
+                    &Semaphore::new(1),
+                )
+                .await?;
+
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].0, &canonical);
+        }
+
+        assert_no_requests(&canonical_server).await;
+
+        Mock::given(method("GET"))
+            .and(path("/simple/"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"<html><body><a href="example-1.0.0-py3-none-any.whl">example-1.0.0-py3-none-any.whl</a></body></html>"#,
+                "text/html",
+            ))
+            .expect(1)
+            .mount(&canonical_server)
+            .await;
+
+        let client = RegistryClientBuilder::new(BaseClientBuilder::default(), cache)
+            .index_locations(proxy_index_locations(&canonical, &first_proxy_server)?)
+            .build()?;
+        let results = client
+            .simple_detail(
+                &PackageName::from_str("example")?,
+                Some(IndexMetadataRef {
+                    url: &canonical,
+                    format: IndexFormat::Flat,
+                }),
+                &IndexCapabilities::default(),
+                &Semaphore::new(1),
+            )
+            .await?;
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0, &canonical);
+        for proxy_server in [&first_proxy_server, &second_proxy_server] {
+            let requests = proxy_server
+                .received_requests()
+                .await
+                .ok_or("mock server should record requests")?;
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].url.path(), "/simple/example/");
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn proxy_artifact_does_not_retry_with_index_credentials() -> Result<(), Error> {
+        let canonical_server = MockServer::start().await;
+        let proxy_server = MockServer::start().await;
+        let artifact_server = MockServer::start().await;
+        let canonical = IndexUrl::from_str(&format!("{}/simple/", canonical_server.uri()))?;
+        let canonical_artifacts = SafeUrl::parse(&format!("{}/files/", canonical_server.uri()))?;
+        let canonical_artifact = canonical_artifacts.join("example-1.0.0-py3-none-any.whl")?;
+
+        Mock::given(method("GET"))
+            .and(path("/files/example-1.0.0-py3-none-any.whl"))
+            .respond_with(
+                ResponseTemplate::new(StatusCode::UNAUTHORIZED)
+                    .insert_header(WWW_AUTHENTICATE, "Basic realm=\"artifact\""),
+            )
+            .mount(&artifact_server)
+            .await;
+
+        let canonical_name = IndexName::from_str("canonical")?;
+        let canonical_index = Index {
+            name: Some(canonical_name.clone()),
+            artifact_base_url: Some(canonical_artifacts.with_policy(Stripped)),
+            ..Index::from_index_url(canonical.clone())
+        };
+        let proxy_index = ProxyIndex {
+            name: Some(IndexName::from_str("proxy")?),
+            authenticate: AuthPolicy::Always,
+            ..ProxyIndex::new(
+                IndexUrl::from_str(&format!(
+                    "http://proxy-user:proxy-password@{}/simple/",
+                    proxy_server.address()
+                ))?,
+                ProxyIndexUpstream::Name(canonical_name),
+                SafeUrl::parse(&format!("{}/files/", artifact_server.uri()))?.with_policy(Stripped),
+            )
+        };
+
+        let locations =
+            IndexLocations::new(vec![canonical_index], vec![proxy_index], vec![], false)?;
+        let client = RegistryClientBuilder::new(BaseClientBuilder::default(), Cache::temp()?)
+            .index_locations(locations)
+            .build()?;
+        let route = client
+            .index_locations()
+            .proxy_route_for(&canonical)
+            .ok_or("missing proxy route")?;
+        let physical_artifact = route.artifact_url_for_request(
+            &CanonicalFileLocation::from_lockfile(canonical_artifact.into()),
+        )?;
+
+        let response = client
+            .uncached_client(&physical_artifact)
+            .get(physical_artifact)
+            .send()
+            .await?;
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let requests = artifact_server
+            .received_requests()
+            .await
+            .ok_or("artifact server should record requests")?;
+        assert_eq!(
+            requests.len(),
+            1,
+            "unexpected artifact requests: {requests:?}"
+        );
+        assert!(
+            !requests[0].headers.contains_key(AUTHORIZATION),
+            "artifact request inherited proxy index credentials"
+        );
+
+        assert_no_requests(&canonical_server).await;
+        assert_no_requests(&proxy_server).await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_redirect_to_server_with_credentials() -> Result<(), Error> {
         let username = "user";
         let password = "password";
 
         let auth_server = start_test_server(username, password).await;
-        let auth_base_url = DisplaySafeUrl::parse(&auth_server.uri())?;
+        let auth_base_url = SafeUrl::parse(&auth_server.uri())?;
 
         let redirect_server = MockServer::start().await;
 
@@ -1986,7 +2443,7 @@ mod tests {
             .mount(&redirect_server)
             .await;
 
-        let redirect_server_url = DisplaySafeUrl::parse(&redirect_server.uri())?;
+        let redirect_server_url = SafeUrl::parse(&redirect_server.uri())?;
 
         let cache = Cache::temp()?;
         let registry_client = RegistryClientBuilder::new(BaseClientBuilder::default(), cache)
@@ -1998,7 +2455,7 @@ mod tests {
         assert_eq!(
             client
                 .for_host(&redirect_server_url)
-                .get(redirect_server.uri())
+                .get(redirect_server_url.clone())
                 .send()
                 .await?
                 .status(),
@@ -2013,7 +2470,7 @@ mod tests {
         assert_eq!(
             client
                 .for_host(&redirect_server_url)
-                .get(Url::from(url))
+                .get(url)
                 .send()
                 .await?
                 .status(),
@@ -2047,7 +2504,7 @@ mod tests {
             .mount(&redirect_server)
             .await;
 
-        let redirect_server_url = DisplaySafeUrl::parse(&redirect_server.uri())?.join("foo/")?;
+        let redirect_server_url = SafeUrl::parse(&redirect_server.uri())?.join("foo/")?;
 
         let cache = Cache::temp()?;
         let registry_client = RegistryClientBuilder::new(BaseClientBuilder::default(), cache)
@@ -2061,12 +2518,7 @@ mod tests {
         let _ = url.set_password(Some(password));
 
         assert_eq!(
-            client
-                .for_host(&url)
-                .get(Url::from(url))
-                .send()
-                .await?
-                .status(),
+            client.for_host(&url).get(url).send().await?.status(),
             200,
             "Requests should succeed for relative URL"
         );
@@ -2105,18 +2557,13 @@ mod tests {
             .expect("failed to build registry client");
         let client = registry_client.cached_client().uncached();
 
-        let redirect_server_url = DisplaySafeUrl::parse(&redirect_server.uri())?.join("foo/")?;
+        let redirect_server_url = SafeUrl::parse(&redirect_server.uri())?.join("foo/")?;
         let mut url = redirect_server_url.clone();
         let _ = url.set_username(username);
         let _ = url.set_password(Some(password));
 
         assert_eq!(
-            client
-                .for_host(&url)
-                .get(Url::from(url))
-                .send()
-                .await?
-                .status(),
+            client.for_host(&url).get(url).send().await?.status(),
             200,
             "Requests should succeed for relative URL"
         );
@@ -2160,7 +2607,7 @@ mod tests {
     }
     "#;
         let data: PypiSimpleDetail = serde_json::from_str(response).unwrap();
-        let base = DisplaySafeUrl::parse("https://pypi.org/simple/pyflyby/").unwrap();
+        let base = SafeUrl::parse("https://pypi.org/simple/pyflyby/").unwrap();
         let simple_metadata = SimpleDetailMetadata::from_pypi_files(
             data.files,
             &PackageName::from_str("pyflyby").unwrap(),
@@ -2172,6 +2619,92 @@ mod tests {
             .map(|SimpleDetailMetadatum { version, .. }| version.to_string())
             .collect();
         assert_eq!(versions, ["1.7.8".to_string()]);
+    }
+
+    #[test]
+    fn mismatched_project_files() -> Result<(), Error> {
+        let expected = PackageName::from_str("example")?;
+        let actual = PackageName::from_str("other")?;
+        let base = SafeUrl::parse("https://example.com/simple/example/")?;
+        let wrong_files = vec![
+            serde_json::json!({
+                "filename": "zother-1-py3-none-any.whl",
+                "url": "/download",
+                "hashes": {}
+            }),
+            serde_json::json!({
+                "filename": "other-1-py3-none-any.whl",
+                "url": "/download",
+                "hashes": {}
+            }),
+            serde_json::json!({
+                "filename": "other-2-py3-none-any.whl",
+                "url": "https://example.com/files/other-2-py3-none-any.whl#fragment",
+                "hashes": {}
+            }),
+        ];
+        let parse = |files, name: &PackageName| -> Result<SimpleDetailMetadata, Error> {
+            let data: PypiSimpleDetail =
+                serde_json::from_value(serde_json::json!({ "files": files }))?;
+            Ok(SimpleDetailMetadata::from_pypi_files(
+                data.files,
+                name,
+                data.project_status,
+                &base,
+            ))
+        };
+
+        let json = parse(wrong_files.clone(), &expected)?;
+        assert_eq!(json.iter().count(), 0);
+        assert_eq!(json.mismatched_wheel_name.as_deref(), Some(&actual));
+        let archived = super::OwnedArchive::from_unarchived(&json)?;
+        assert_eq!(archived.mismatched_wheel_name(), Some(actual.clone()));
+
+        let html = SimpleDetailMetadata::from_html(
+            r#"<base href="https://cdn.example.com/files/"><a href="other-1-py3-none-any.whl">other-1-py3-none-any.whl</a>"#,
+            &expected,
+            &base,
+        )?;
+        assert_eq!(html.iter().count(), 0);
+        assert_eq!(html.mismatched_wheel_name.as_deref(), Some(&actual));
+
+        // Archived files are validated against the requested project when read.
+        let mut cached = parse(wrong_files.clone(), &actual)?;
+        let archived = super::OwnedArchive::from_unarchived(&cached)?;
+        let cached_files = super::OwnedArchive::deserialize(&archived);
+        assert_eq!(
+            cached_files
+                .versions
+                .into_iter()
+                .flat_map(|datum| datum.files.all(&expected))
+                .count(),
+            0
+        );
+
+        let valid_file = serde_json::json!({
+            "filename": "example-3.tar.gz",
+            "url": "example-3.tar.gz",
+            "hashes": {}
+        });
+        let mut mixed_files = wrong_files;
+        mixed_files.push(valid_file.clone());
+        let mixed = parse(mixed_files, &expected)?;
+        assert_eq!(mixed.iter().count(), 1);
+        assert_eq!(mixed.mismatched_wheel_name.as_deref(), Some(&actual));
+
+        cached
+            .versions
+            .extend(parse(vec![valid_file], &expected)?.versions);
+        let archived = super::OwnedArchive::from_unarchived(&cached)?;
+        let cached = super::OwnedArchive::deserialize(&archived);
+        let filenames: Vec<_> = cached
+            .versions
+            .into_iter()
+            .flat_map(|datum| datum.files.all(&expected))
+            .map(|(filename, _)| filename.to_string())
+            .collect();
+        assert_eq!(filenames, ["example-3.tar.gz"]);
+        Ok(())
     }
 
     #[test]
@@ -2197,15 +2730,15 @@ mod tests {
         "#;
         let package_name = PackageName::from_str("example-1")?;
         let data: PypiSimpleDetail = serde_json::from_str(response)?;
-        let base = DisplaySafeUrl::parse("https://pypi.org/simple/example-1/")?;
+        let base = SafeUrl::parse("https://pypi.org/simple/example-1/")?;
         let simple_metadata = SimpleDetailMetadata::from_pypi_files(
             data.files,
             &package_name,
             data.project_status,
             &base,
         );
-        let archived = super::OwnedArchive::from_unarchived(&simple_metadata)?;
-        let simple_metadata = super::OwnedArchive::deserialize(&archived);
+        let archived = OwnedArchive::from_unarchived(&simple_metadata)?;
+        let simple_metadata = OwnedArchive::deserialize(&archived);
 
         let files: Vec<_> = simple_metadata
             .versions
@@ -2229,6 +2762,112 @@ mod tests {
             Some(&metadata_hashes)
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn variants_json_filename() -> Result<(), Error> {
+        let filename = VariantsJsonFilename::from_str("some_package-1.21.0-variants.json")?;
+        assert_debug_snapshot!(filename, @r#"
+        VariantsJsonFilename {
+            name: PackageName(
+                "some-package",
+            ),
+            version: "1.21.0",
+        }
+        "#);
+        assert_snapshot!(filename, @"some_package-1.21.0-variants.json");
+        let error = VariantsJsonFilename::from_str("some_package-invalid-variants.json")
+            .expect_err("invalid version");
+        assert_snapshot!(
+            error,
+            @"Invalid `variants.json` version `invalid`: expected version to start with a number, but no leading ASCII digits were found"
+        );
+        let error =
+            VariantsJsonFilename::from_str("some_package-1.21.0.json").expect_err("invalid suffix");
+        assert_snapshot!(error, @"Invalid `variants.json` filename: `some_package-1.21.0.json`");
+        let error = VariantsJsonFilename::from_str("some_package-variants.json")
+            .expect_err("missing version");
+        assert_snapshot!(error, @"Invalid `variants.json` filename: `some_package-variants.json`");
+        Ok(())
+    }
+
+    #[test]
+    fn variant_json_simple_api() -> Result<(), Error> {
+        let response = r#"{
+            "files": [
+                {"filename": "example-1.0-py3-none-any.whl", "hashes": {}, "url": "example-1.0-py3-none-any.whl"},
+                {"filename": "example-1.0-variants.json", "hashes": {}, "url": "metadata/1.0"},
+                {"filename": "other-2.0-variants.json", "hashes": {}, "url": "other-2.0-variants.json"}
+            ]
+        }"#;
+        let data: PypiSimpleDetail = serde_json::from_str(response)?;
+        let package_name = PackageName::from_str("example")?;
+        let base = SafeUrl::parse("https://example.com/simple/example/")?;
+        let metadata = SimpleDetailMetadata::from_pypi_files(
+            data.files,
+            &package_name,
+            data.project_status,
+            &base,
+        );
+        let archived = OwnedArchive::from_unarchived(&metadata)?;
+        let metadata = OwnedArchive::deserialize(&archived);
+        let entries: Vec<_> = metadata
+            .versions
+            .into_iter()
+            .flat_map(|datum| datum.files.all_entries(&package_name))
+            .collect();
+
+        assert_debug_snapshot!(
+            entries
+                .iter()
+                .map(|(filename, _)| filename.to_string())
+                .collect::<Vec<_>>(),
+            @r#"
+        [
+            "example-1.0-py3-none-any.whl",
+            "example-1.0-variants.json",
+        ]
+        "#);
+        let sidecar = &entries[1].1;
+        assert_snapshot!(
+            sidecar.location.to_url()?,
+            @"https://example.com/simple/example/metadata/1.0"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn variant_json_html_index() -> Result<(), Error> {
+        let html = r#"
+            <a href="example-1.0-py3-none-any.whl">example-1.0-py3-none-any.whl</a>
+            <a href="example-1.0-variants.json">example-1.0-variants.json</a>
+        "#;
+        let package_name = PackageName::from_str("example")?;
+        let base = SafeUrl::parse("https://example.com/simple/example/")?;
+        let metadata = SimpleDetailMetadata::from_html(html, &package_name, &base)?;
+        let entries: Vec<_> = metadata
+            .versions
+            .into_iter()
+            .flat_map(|datum| datum.files.all_entries(&package_name))
+            .collect();
+
+        assert_debug_snapshot!(
+            entries
+                .iter()
+                .map(|(filename, _)| filename.to_string())
+                .collect::<Vec<_>>(),
+            @r#"
+        [
+            "example-1.0-py3-none-any.whl",
+            "example-1.0-variants.json",
+        ]
+        "#);
+        let sidecar = &entries[1].1;
+        assert_snapshot!(
+            sidecar.location.to_url()?,
+            @"https://example.com/simple/example/example-1.0-variants.json"
+        );
         Ok(())
     }
 
@@ -2270,7 +2909,7 @@ mod tests {
         "#;
 
         let data: PypiSimpleDetail = serde_json::from_str(json).unwrap();
-        let base = DisplaySafeUrl::parse("https://pypi.org/simple/pepy/").unwrap();
+        let base = SafeUrl::parse("https://pypi.org/simple/pepy/").unwrap();
         let simple_metadata = SimpleDetailMetadata::from_pypi_files(
             data.files,
             &PackageName::from_str("pepy").unwrap(),
@@ -2278,7 +2917,7 @@ mod tests {
             &base,
         );
 
-        insta::assert_debug_snapshot!(simple_metadata, @r#"
+        assert_debug_snapshot!(simple_metadata, @r#"
         SimpleDetailMetadata {
             project_status: ProjectStatus {
                 status: Archived,
@@ -2300,6 +2939,7 @@ mod tests {
                                     UrlString(
                                         "https://files.pythonhosted.org/packages/78/7e/123d89ce0e999e957e53f0b985f734565c93b9a698af53586fc2a1be0dbf/pepy-2.1.1.tar.gz",
                                     ),
+                                    PhantomData<uv_distribution_types::file::provenance::Verbatim>,
                                 ),
                                 requires_python: Some(
                                     VersionSpecifiers(
@@ -2319,10 +2959,12 @@ mod tests {
                                 has_upload_time: true,
                             },
                         ],
+                        variant_jsons: [],
                     },
                     metadata: None,
                 },
             ],
+            mismatched_wheel_name: None,
         }
         "#);
     }
@@ -2346,11 +2988,11 @@ mod tests {
         <!--SERIAL 15765070-->
         "#;
 
-        let base = DisplaySafeUrl::parse("https://pypi.org/simple/pepy/").unwrap();
+        let base = SafeUrl::parse("https://pypi.org/simple/pepy/").unwrap();
         let simple_metadata =
             SimpleDetailMetadata::from_html(html, &PackageName::from_str("pepy").unwrap(), &base)
                 .unwrap();
-        insta::assert_debug_snapshot!(simple_metadata, @r#"
+        assert_debug_snapshot!(simple_metadata, @r#"
         SimpleDetailMetadata {
             project_status: ProjectStatus {
                 status: Archived,
@@ -2372,6 +3014,7 @@ mod tests {
                                     UrlString(
                                         "https://files.pythonhosted.org/packages/78/7e/123d89ce0e999e957e53f0b985f734565c93b9a698af53586fc2a1be0dbf/pepy-2.1.1.tar.gz",
                                     ),
+                                    PhantomData<uv_distribution_types::file::provenance::Verbatim>,
                                 ),
                                 requires_python: Some(
                                     VersionSpecifiers(
@@ -2391,10 +3034,12 @@ mod tests {
                                 has_upload_time: false,
                             },
                         ],
+                        variant_jsons: [],
                     },
                     metadata: None,
                 },
             ],
+            mismatched_wheel_name: None,
         }
         "#);
     }
@@ -2423,7 +3068,7 @@ mod tests {
     "#;
 
         // Note the lack of a trailing `/` here is important for coverage of url-join behavior
-        let base = DisplaySafeUrl::parse("https://account.d.codeartifact.us-west-2.amazonaws.com/pypi/shared-packages-pypi/simple/flask")
+        let base = SafeUrl::parse("https://account.d.codeartifact.us-west-2.amazonaws.com/pypi/shared-packages-pypi/simple/flask")
             .unwrap();
         let SimpleDetailHTML {
             project_status: _,
@@ -2437,11 +3082,8 @@ mod tests {
             .into_iter()
             .map(|file| FileLocation::new(file.url, &base).to_url())
             .collect::<Result<Vec<_>, _>>()?;
-        let urls = urls
-            .iter()
-            .map(DisplaySafeUrl::to_string)
-            .collect::<Vec<_>>();
-        insta::assert_debug_snapshot!(urls, @r#"
+        let urls = urls.iter().map(SafeUrl::to_string).collect::<Vec<_>>();
+        assert_debug_snapshot!(urls, @r#"
         [
             "https://account.d.codeartifact.us-west-2.amazonaws.com/pypi/shared-packages-pypi/simple/0.1/Flask-0.1.tar.gz",
             "https://account.d.codeartifact.us-west-2.amazonaws.com/pypi/shared-packages-pypi/simple/0.10.1/Flask-0.10.1.tar.gz",

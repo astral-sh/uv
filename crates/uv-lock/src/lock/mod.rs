@@ -2,14 +2,12 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
-use std::fmt::{Debug, Display};
+use std::fmt::{Debug, Display, Write as _};
 use std::io;
 use std::iter;
 use std::path::{Path, PathBuf};
-use std::slice;
 use std::str::FromStr;
 use std::sync::{Arc, LazyLock};
-use uv_distribution_types::RequirementScope;
 
 use itertools::Itertools;
 use jiff::Timestamp;
@@ -18,14 +16,15 @@ use petgraph::graph::NodeIndex;
 use petgraph::visit::EdgeRef;
 use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::{debug, instrument, trace};
-use url::Url;
 
-use uv_cache_key::RepositoryUrl;
+use uv_cache_key::GitUpstreamUrl;
 use uv_configuration::{
-    BuildOptions, Constraints, DependencyGroupsWithDefaults, ExcludeDependency, ExcludeNewer,
-    ExcludeNewerPackage, Excludes, ExtrasSpecificationWithDefaults, ForkStrategy, InstallTarget,
-    Override, Overrides, PackageOverride, Prerelease, PrereleaseMode, PrereleasePackage,
-    ResolutionMode, ScopedOverrideSourceError,
+    BuildOptions, Constraints, DependencyGroupsWithDefaults, DependencyModifierScope,
+    DependencyModifiers, ExcludeDependency, ExcludeNewer, ExcludeNewerPackage, Excludes,
+    ExtrasSpecificationWithDefaults, ForkStrategy, InstallTarget, NormalizedConstraints,
+    NormalizedExcludes, NormalizedOverrideEntries, NormalizedRequirements, Override, Overrides,
+    PackageOverride, Prerelease, PrereleaseMode, PrereleasePackage, ResolutionMode,
+    ScopedOverrideSourceError, Upgrade,
 };
 use uv_distribution::{
     DistributionDatabase, FlatRequiresDist, Metadata as DistributionMetadata, RequiresDist,
@@ -34,19 +33,21 @@ use uv_distribution_filename::{
     BuildTag, DistExtension, ExtensionError, SourceDistExtension, WheelFilename,
 };
 use uv_distribution_types::{
-    ArchiveHashPolicy, BuiltDist, DependencyMetadata, DirectUrlBuiltDist, DirectUrlSourceDist,
-    DirectorySourceDist, Dist, ExcludeNewerOverride, ExcludeNewerSpan, ExcludeNewerValue,
-    FileLocation, FirstParty, GitDirectorySourceDist, GitPathBuiltDist, GitPathSourceDist,
-    HashValidation, Identifier, IndexLocations, IndexMetadata, IndexUrl, MetadataHashPolicy,
+    ArchiveHashOptions, BuiltDist, CanonicalFileLocation, DependencyMetadata, DirectUrlBuiltDist,
+    DirectUrlSourceDist, DirectorySourceDist, Dist, ExcludeNewerOverride, ExcludeNewerSpan,
+    ExcludeNewerValue, ExpectedHashes, FileLocation, FirstParty, GitDirectorySourceDist,
+    GitPathBuiltDist, GitPathSourceDist, Identifier, IndexLocations, IndexMetadata, IndexUrl,
     MinimumLibcVersion, Name, NameRequirementSpecification, PYPI_URL, PathBuiltDist,
     PathSourceDist, RegistryBuiltDist, RegistryBuiltWheel, RegistrySourceDist, RemoteSource,
     Requirement, RequirementSource, RequiresPython, ResolvedDist, SimplifiedMarkerTree,
     StaticMetadata, ToUrlError, UrlString, VersionId,
 };
+use uv_errors::{Hinted, Hints};
 use uv_fs::{PortablePath, PortablePathBuf, Simplified, normalize_path, try_relative_to_if};
 use uv_git::{RepositoryReference, ResolvedRepositoryReference};
 use uv_git_types::{GitLfs, GitOid, GitReference, GitUrl, GitUrlParseError};
-use uv_normalize::{ExtraName, GroupName, PackageName};
+use uv_macros::DebugNoInline;
+use uv_normalize::{DEV_DEPENDENCIES, DefaultGroups, ExtraName, GroupName, PackageName};
 use uv_pep440::{Version, VersionSpecifiers};
 use uv_pep508::{
     MarkerEnvironment, MarkerTree, Scheme, VerbatimUrl, VerbatimUrlError, split_scheme,
@@ -59,14 +60,15 @@ use uv_pypi_types::{
     ConflictItem, ConflictKindRef, ConflictSet, Conflicts, HashAlgorithm, HashDigest, HashDigests,
     ParsedArchiveUrl, ParsedGitDirectoryUrl, ParsedGitPathUrl, PyProjectToml,
 };
-use uv_redacted::{DisplaySafeUrl, DisplaySafeUrlError};
+use uv_redacted::{SafeUrl, SafeUrlError};
 use uv_resolver_types::{
-    AnnotatedDist, ConflictMarker, DistributionMetadataIndex, MetadataResponse,
+    AnnotatedDist, ConflictMarker, DistributionMetadataIndex, MetadataResponse, PackageRole,
     ResolutionGraphNode, ResolverOutput, UniversalMarker,
 };
 use uv_small_str::SmallString;
 use uv_types::{BuildContext, HashStrategy};
-use uv_warnings::warn_user_once;
+use uv_warnings::{warn_user_once, warn_user_once_with_chain};
+use uv_workspace::dependency_groups::{DependencyGroupError, FlatDependencyGroups};
 use uv_workspace::{Editability, WorkspaceMember};
 
 pub use crate::lock::deserialize::Error as CanonicalLockError;
@@ -74,23 +76,77 @@ pub use crate::lock::export::RequirementsTxtExport;
 pub use crate::lock::export::{
     Metadata, PylockToml, PylockTomlError, PylockTomlErrorKind, PythonReport, cyclonedx_json,
 };
+pub use crate::lock::hash_error::LockHashError;
+use crate::lock::inputs::ManifestFilter;
 pub use crate::lock::installable::{Installable, InstallableRootKind};
 pub use crate::lock::map::PackageMap;
 pub use crate::lock::tree::{TreeDisplay, TreeJsonTarget};
 
+use self::requirements::{RequirementNormalizer, normalize_collection, normalize_requirement};
+use self::versions::VersionChecker;
+
 mod deserialize;
 pub(crate) mod export;
+mod hash_error;
+mod inputs;
 mod installable;
 mod map;
+mod requirements;
 mod serialize;
 mod tree;
+mod versions;
+#[cfg(test)]
+mod windows_emulation_tests;
 
 /// The current version of the lockfile format.
 const VERSION: u32 = 1;
 
+/// A lockfile requires a preview that is unavailable in the current configuration.
+#[derive(Debug, thiserror::Error)]
+#[error("{reason}")]
+pub struct LockPreviewError {
+    reason: PreviewRequirement,
+    /// The preview header was readable, but the full lockfile failed to deserialize.
+    unreadable: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum PreviewRequirement {
+    #[error(
+        "The lockfile requires {}: `{}`",
+        if .0.len() == 1 { "an unknown preview feature" } else { "unknown preview features" },
+        .0.join("`, `")
+    )]
+    Unknown(Vec<String>),
+    #[error("The lockfile requires preview features that are not enabled: `{}`", .0.join("`, `"))]
+    Disabled(Vec<String>),
+}
+
+impl uv_errors::Hinted for LockPreviewError {
+    fn hints(&self) -> uv_errors::Hints<'_> {
+        let regenerate = if self.unreadable {
+            "run `uv sync --refresh --upgrade` to regenerate the lockfile without the locked hashes"
+        } else {
+            "run `uv sync --refresh` to regenerate the lockfile"
+        };
+        uv_errors::Hints::from(match &self.reason {
+            PreviewRequirement::Unknown(_) => format!(
+                "Upgrade to a version of uv that supports the required preview features, or {regenerate}."
+            ),
+            PreviewRequirement::Disabled(features) => format!(
+                "Pass `--preview-features {}` to use this lockfile, or {regenerate}.",
+                features.join(",")
+            ),
+        })
+    }
+}
+
 /// An error returned when parsing a lockfile.
 #[derive(Debug, thiserror::Error)]
 pub enum LockParseError {
+    #[error(transparent)]
+    Preview(#[from] LockPreviewError),
+
     /// The lockfile uses an unsupported schema version.
     #[error("unsupported lockfile schema version (v{version}, but only v{supported} is supported)")]
     UnsupportedVersion { supported: u32, version: u32 },
@@ -112,10 +168,21 @@ pub enum LockParseError {
 }
 
 /// The current revision of the lockfile format.
-const REVISION: u32 = 3;
+///
+/// Version 1 revisions:
+/// - 0: The original format; a missing `revision` is read as 0.
+/// - 1: Record `provides-extras` and empty dependency group metadata.
+/// - 2: Record distribution upload times.
+/// - 3: Record package-specific `exclude-newer` values.
+/// - 4: Support omitting package declaration metadata and record empty extras and groups.
+/// - 5: Record default groups and dependency group metadata for workspace members and roots.
+const REVISION: u32 = 5;
 
-/// The first lockfile revision that supports omitting package declaration metadata.
-const METADATA_FREE_REVISION: u32 = 4;
+/// The first lockfile revision that records default groups for workspace members and roots.
+const DEFAULT_GROUPS_REVISION: u32 = 5;
+
+/// The first lockfile revision that records workspace member dependency group metadata.
+const MEMBER_GROUP_METADATA_REVISION: u32 = 5;
 
 static LINUX_MARKERS: LazyLock<UniversalMarker> = LazyLock::new(|| {
     let pep508 = MarkerTree::from_str("os_name == 'posix' and sys_platform == 'linux'").unwrap();
@@ -305,6 +372,8 @@ pub struct Lock {
     /// In other words, versions of uv that only support revision 1 _will_ be able to read lockfiles
     /// with a revision greater than 1 (though they may ignore newer fields).
     revision: u32,
+    /// Names, rather than enum values, so an unknown feature also prevents reuse.
+    requires_preview_features: BTreeSet<String>,
     /// If this lockfile was built from a forking resolution with non-identical forks, store the
     /// forks in the lockfile so we can recreate them in subsequent resolutions.
     fork_markers: Vec<UniversalMarker>,
@@ -332,6 +401,8 @@ pub struct Lock {
     /// that exists in this map. That is, there are no dependencies that don't
     /// have a corresponding locked package entry in the same lockfile.
     by_id: FxHashMap<PackageId, PackageIndex>,
+    /// Workspace members indexed by name, including the implicit single-project root.
+    workspace_members: BTreeMap<PackageName, PackageIndex>,
     /// The input requirements to the resolution.
     manifest: ResolverManifest,
 }
@@ -423,7 +494,7 @@ impl<'lock> DependencySelectionContext<'lock> {
 }
 
 /// The dependency section in which a locked edge is stored.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum DependencyContext<'a> {
     Production,
     Extra(&'a ExtraName),
@@ -431,17 +502,43 @@ enum DependencyContext<'a> {
 }
 
 impl DependencyContext<'_> {
+    /// Groups use global overrides and package-scoped exclusions. Without a parent version,
+    /// only global modifiers apply in any section.
+    fn modifier_scope<'a>(
+        self,
+        package: &'a PackageName,
+        version: Option<&'a Version>,
+    ) -> DependencyModifierScope<'a> {
+        version.map_or(DependencyModifierScope::Global, |version| match self {
+            Self::Production | Self::Extra(_) => DependencyModifierScope::Package(package, version),
+            Self::Group(_) => DependencyModifierScope::DependencyGroup(package, version),
+        })
+    }
+
     /// Specialize a requirement to the dependency section that can activate it.
     fn requirement_marker(self, marker: MarkerTree) -> MarkerTree {
-        let production_marker = marker.simplify_not_extras_with(|_| true);
-        match self {
-            Self::Production | Self::Group(_) => production_marker,
-            Self::Extra(extra) => marker
-                .simplify_extras(slice::from_ref(extra))
-                .simplify_not_extras_with(|candidate| candidate != extra)
-                // Production requirements already belong to the base distribution.
-                .and(production_marker.negate()),
-        }
+        let extra = match self {
+            Self::Production | Self::Group(_) => None,
+            Self::Extra(extra) => Some(extra),
+        };
+        marker.for_dependency_extra(extra)
+    }
+
+    /// Return the environments where this section requests the given package extra.
+    fn requested_extra_marker(
+        self,
+        requirements: &BTreeSet<Requirement>,
+        package: &PackageName,
+        extra: &ExtraName,
+    ) -> MarkerTree {
+        requirements
+            .iter()
+            .filter(|requirement| {
+                &requirement.name == package && requirement.extras.contains(extra)
+            })
+            .fold(MarkerTree::FALSE, |marker, requirement| {
+                marker.or(self.requirement_marker(requirement.marker))
+            })
     }
 
     /// Return the conflict item selected by this extra or dependency-group node, if any.
@@ -581,6 +678,17 @@ impl<'a> LockedDependencyBuilder<'a> {
             BTreeMap::new();
         let mut complete = true;
 
+        // Plain group requirements only need a coverage check when their package has an extra edge.
+        let extra_edge_packages = match context {
+            DependencyContext::Group(_) => context
+                .dependencies(expected.package)
+                .iter()
+                .filter(|dependency| !dependency.extra.is_empty())
+                .map(|dependency| &dependency.package_id)
+                .collect::<FxHashSet<_>>(),
+            DependencyContext::Production | DependencyContext::Extra(_) => FxHashSet::default(),
+        };
+
         for requirement in requirements {
             let mut requirement_marker = context.requirement_marker(requirement.marker);
             // Keep conflicting extras of the same dependency in separate marker branches. A
@@ -594,14 +702,8 @@ impl<'a> LockedDependencyBuilder<'a> {
                     })
                 })
             {
-                let selected_marker = requirements
-                    .iter()
-                    .filter(|candidate| {
-                        candidate.name == requirement.name && candidate.extras.contains(selected)
-                    })
-                    .fold(MarkerTree::FALSE, |marker, candidate| {
-                        marker.or(context.requirement_marker(candidate.marker))
-                    });
+                let selected_marker =
+                    context.requested_extra_marker(requirements, &requirement.name, selected);
                 requirement_marker = requirement_marker.and(selected_marker.negate());
             }
 
@@ -883,15 +985,10 @@ impl<'a> LockedDependencyBuilder<'a> {
                 base_edge_marker.and(UniversalMarker::from_combined(source_marker));
                 requested_edge_marker.and(UniversalMarker::from_combined(source_marker));
                 if !dependency.fork_markers.is_empty() {
-                    let dependency_marker = dependency
-                        .fork_markers
-                        .iter()
-                        .fold(MarkerTree::FALSE, |marker, fork_marker| {
-                            marker.or(fork_marker.combined())
-                        });
-                    marker.and(UniversalMarker::from_combined(dependency_marker));
-                    base_edge_marker.and(UniversalMarker::from_combined(dependency_marker));
-                    requested_edge_marker.and(UniversalMarker::from_combined(dependency_marker));
+                    let dependency_marker = dependency.fork_marker();
+                    marker.and(dependency_marker);
+                    base_edge_marker.and(dependency_marker);
+                    requested_edge_marker.and(dependency_marker);
                 }
                 if matches!(dependency.id.source, Source::Registry(_))
                     && candidates.iter().any(|candidate| {
@@ -1137,10 +1234,22 @@ impl<'a> LockedDependencyBuilder<'a> {
                     {
                         marker.or(standalone_base_edge_marker);
                     }
-                    edges
-                        .entry((dependency.id.clone(), extras))
-                        .and_modify(|existing| existing.or(marker))
-                        .or_insert(marker);
+                    // A separate declaration without extras can also be satisfied by an extra
+                    // edge, even when its version specifier prevents merging the declarations.
+                    if !extra_edge_packages.contains(&dependency.id)
+                        || !self.base_covered_by_extra_edges(
+                            expected,
+                            context,
+                            &dependency.id,
+                            &extras,
+                            marker,
+                        )
+                    {
+                        edges
+                            .entry((dependency.id.clone(), extras))
+                            .and_modify(|existing| existing.or(marker))
+                            .or_insert(marker);
+                    }
                 } else {
                     for extra in extras {
                         let mut extra_marker = base_edge_marker;
@@ -1504,6 +1613,33 @@ impl<'lock> PackageMarkers<'lock> {
         self.markers.get(&(package, Some(extra))).copied()
     }
 
+    /// Return the conditions under which this package's source requirement applies.
+    /// An extra can activate a requirement in `Requires-Dist`, but dependency groups
+    /// are evaluated without extras.
+    fn source_requirement_marker(
+        &self,
+        package: &Package,
+        package_marker: MarkerTree,
+        context: DependencyContext<'_>,
+        marker: MarkerTree,
+        conflicts: &Conflicts,
+    ) -> MarkerTree {
+        let mut requirement_marker = package_marker
+            .and(context.conflict_marker(&package.id.name, conflicts))
+            .and(context.requirement_marker(marker));
+        if let DependencyContext::Production = context {
+            for extra in package.optional_dependencies.keys() {
+                let Some(extra_marker) = self.get_extra(&package.id, extra) else {
+                    continue;
+                };
+                let extra_requirement = DependencyContext::Extra(extra).requirement_marker(marker);
+                requirement_marker =
+                    requirement_marker.or(extra_marker.only_extras().and(extra_requirement));
+            }
+        }
+        requirement_marker
+    }
+
     /// Merge a reachable environment, returning the combined marker only when it grows.
     fn merge(
         &mut self,
@@ -1610,8 +1746,7 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
         provides_extra: &'lock [ExtraName],
         dependency_groups: &BTreeMap<GroupName, BTreeSet<Requirement>>,
         source_requirements: &'lock DependencySources<'lock>,
-        overrides: &Overrides,
-        excludes: &Excludes,
+        modifiers: &DependencyModifiers,
         package_requires_python: Option<&VersionSpecifiers>,
         package_version: Option<&Version>,
         package: &'lock Package,
@@ -1620,14 +1755,19 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
         declarations_preprocessed: bool,
     ) -> Self {
         let package_context = package_version.map(|version| (&package.id.name, version));
+        let package_scope = package_context
+            .map_or(DependencyModifierScope::Global, |(name, version)| {
+                DependencyModifierScope::Package(name, version)
+            });
+        let dependency_group_scope = package_context
+            .map_or(DependencyModifierScope::Global, |(name, version)| {
+                DependencyModifierScope::DependencyGroup(name, version)
+            });
         let declarations = if declarations_preprocessed {
             declarations.clone()
         } else {
-            overrides
-                .apply_for_package(package_context, declarations)
-                .filter(|requirement| {
-                    !excludes.contains_for_package(package_context, &requirement.name)
-                })
+            modifiers
+                .apply(package_scope, declarations)
                 .map(Cow::into_owned)
                 .collect::<BTreeSet<_>>()
         };
@@ -1636,11 +1776,8 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
             .map(|(group, requirements)| {
                 // Groups inherit global overrides but are not distribution dependencies, so
                 // overrides scoped to the owning package must not rewrite their requirements.
-                let requirements = overrides
-                    .apply_for_package(None, requirements)
-                    .filter(|requirement| {
-                        !excludes.contains_for_package(package_context, &requirement.name)
-                    })
+                let requirements = modifiers
+                    .apply(dependency_group_scope, requirements)
                     .map(Cow::into_owned)
                     .collect::<BTreeSet<_>>();
                 (group.clone(), requirements)
@@ -1659,15 +1796,7 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
         if let Some(marker) = source_requirements.package_markers.get(&package.id) {
             package_marker.and(UniversalMarker::from_combined(marker));
         }
-        if !package.fork_markers.is_empty() {
-            let fork_marker = package
-                .fork_markers
-                .iter()
-                .fold(MarkerTree::FALSE, |fork_marker, marker| {
-                    fork_marker.or(marker.combined())
-                });
-            package_marker.and(UniversalMarker::from_combined(fork_marker));
-        }
+        package_marker.and(package.fork_marker());
         Self {
             lock,
             package,
@@ -1789,10 +1918,7 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
             return None;
         }
 
-        let source_conflict = match &requirement.source {
-            RequirementSource::Registry { conflict, .. } => conflict.as_ref(),
-            _ => None,
-        };
+        let source_conflict = requirement.source.index_selector();
         let requested_conflicts = requirement
             .extras
             .iter()
@@ -2113,7 +2239,6 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
         dependencies: &[Dependency],
         context: DependencyContext<'_>,
         activation: UniversalMarker,
-        conflicts: ConflictMarker,
     ) -> BTreeMap<(PackageId, BTreeSet<ExtraName>), DependencyMarkers> {
         let mut comparable: BTreeMap<_, DependencyMarkers> = BTreeMap::new();
         for dependency in dependencies {
@@ -2135,20 +2260,17 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
             {
                 forbidden_conflict.or(self.conflicting_alternatives(&selected));
             }
-            for extra in &dependency.extra {
-                if self
-                    .lock
-                    .conflicts
-                    .contains(&dependency.package_id.name, extra)
-                {
-                    forbidden_conflict.or(self.conflicting_alternatives(&ConflictItem::from((
-                        dependency.package_id.name.clone(),
-                        extra.clone(),
-                    ))));
-                }
+            let mut marker = dependency.complexified_marker;
+            let package = &dependency.package_id.name;
+            for extra in dependency
+                .extra
+                .iter()
+                .filter(|extra| self.lock.conflicts.contains(package, *extra))
+            {
+                let selected = ConflictItem::from((package.clone(), extra.clone()));
+                forbidden_conflict.or(self.conflicting_alternatives(&selected));
             }
 
-            let mut marker = dependency.complexified_marker;
             marker.and(activation);
             let target = self.lock.package(self.lock.by_id[&dependency.package_id]);
             for alternative in self
@@ -2180,9 +2302,6 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
             marker.and(UniversalMarker::from_combined(
                 self.lock.requires_python.to_marker_tree(),
             ));
-            if !conflicts.is_true() {
-                marker.and(UniversalMarker::new(MarkerTree::TRUE, conflicts));
-            }
             if matches!(context, DependencyContext::Extra(_))
                 && (self
                     .lock
@@ -2258,14 +2377,12 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
         &self,
         generated: &[Dependency],
         actual: &[Dependency],
-        parent_marker: UniversalMarker,
+        activation: UniversalMarker,
         context: DependencyContext<'_>,
     ) -> bool {
         if generated.is_empty() && actual.is_empty() {
             return true;
         }
-
-        let activation = self.context_activation_marker(context, parent_marker);
 
         let conflicts = ConflictMarker::from_relevant_conflicts(
             &self.lock.conflicts,
@@ -2276,10 +2393,17 @@ impl<'lock> ExpectedPackageDependencies<'lock> {
                     .map(|dependency| dependency.complexified_marker),
             ),
         );
+        // Exclude invalid selections before normalization assumes an extra is active.
+        // Otherwise, assuming `a` turns `a and b` into `b` even when `a` and `b` conflict.
+        let mut restricted_activation = activation;
+        if !conflicts.is_true() {
+            restricted_activation.and(UniversalMarker::new(MarkerTree::TRUE, conflicts));
+        }
+
         let generated_comparable =
-            self.normalize_dependency_edges(generated, context, activation, conflicts);
+            self.normalize_dependency_edges(generated, context, restricted_activation);
         let actual_comparable =
-            self.normalize_dependency_edges(actual, context, activation, conflicts);
+            self.normalize_dependency_edges(actual, context, restricted_activation);
         if generated_comparable.len() != actual_comparable.len() {
             return false;
         }
@@ -2425,7 +2549,8 @@ impl Lock {
     /// retain their incoming edges even if they resolve to no dependencies, and Git packages
     /// retain their declaration metadata for offline source discovery.
     ///
-    /// Returns an error if an artifact does not advertise its index's required algorithm.
+    /// Returns an error if a proxied artifact has no hash or an artifact does not
+    /// advertise its index's required algorithm.
     pub fn from_resolution(
         resolution: &ResolverOutput,
         manifest: ResolverManifest,
@@ -2477,33 +2602,67 @@ impl Lock {
                     .filter(|fork_markers| !fork_markers.is_disjoint(dist.marker))
                     .copied()
                     .collect::<Vec<_>>();
-                canonicalize_universal_markers(&fork_markers, &requires_python)
+                // A non-project root records group requirements by name, without a
+                // versioned edge. Keep the conflict conditions that distinguish two
+                // versions selected in the same Python and platform environment.
+                let policy = if dist.marker.has_conflict_marker()
+                    && manifest
+                        .dependency_groups
+                        .values()
+                        .flatten()
+                        .any(|requirement| &requirement.name == dist.name())
+                {
+                    ForkMarkerPolicy::PreserveConflicts
+                } else {
+                    ForkMarkerPolicy::PreferPep508
+                };
+                canonicalize_universal_markers(&fork_markers, &requires_python, policy)
             } else {
                 vec![]
             };
 
-            let mut package =
-                Package::from_annotated_dist(dist, fork_markers, root, index_locations)?;
-            // Git declarations can introduce direct sources needed by offline freshness checks.
-            if metadata_free
-                && matches!(package.id.source, Source::Git(..))
-                && let Some(metadata) = dist.metadata.as_ref()
-            {
-                package.metadata = PackageMetadata::from_distribution(metadata, root)?;
-            }
             let mut wheel_marker = dist.marker;
             if let Some(supported_environments_marker) = supported_environments_marker {
                 wheel_marker.and(supported_environments_marker);
             }
-            let wheels = &mut package.wheels;
-            wheels.retain(|wheel| {
-                !is_wheel_unreachable_for_marker(
-                    &wheel.filename,
-                    &requires_python,
-                    &wheel_marker,
-                    None,
+            let mut package = Package::from_annotated_dist(
+                dist,
+                fork_markers,
+                root,
+                index_locations,
+                &requires_python,
+                &wheel_marker,
+            )?;
+            // Git declarations can introduce direct sources needed by offline freshness checks.
+            if metadata_free
+                && matches!(package.id.source, Source::Git(..))
+                && let Some(metadata) = dist.metadata()
+            {
+                package.metadata = PackageMetadata::from_distribution(metadata, root, dist.role)?;
+            }
+
+            if let Some(index) = dist.index()
+                && let Some(route) = index_locations.proxy_route_for(index)
+                && let Some(filename) = package
+                    .wheels
+                    .iter()
+                    .find_map(|wheel| wheel.hash.is_none().then(|| wheel.filename.to_string()))
+                    .or_else(|| {
+                        package
+                            .sdist
+                            .as_ref()
+                            .filter(|sdist| sdist.hash().is_none())
+                            .and_then(SourceDist::filename)
+                            .map(Cow::into_owned)
+                    })
+            {
+                return Err(LockHashError::missing_proxy_hash(
+                    package.id.name.clone(),
+                    filename,
+                    route.effective_url().without_credentials().into_owned(),
                 )
-            });
+                .into());
+            }
 
             package.add_dependencies(
                 DependencyContext::Production,
@@ -2588,11 +2747,15 @@ impl Lock {
         // `uv.lock`. In particular, conflict-only fork markers can serialize to
         // nothing at the top level, and `uv lock --check` should compare against
         // that canonical form rather than the raw resolver output.
-        let fork_markers =
-            canonicalize_universal_markers(&resolution.fork_markers, &requires_python);
+        let fork_markers = canonicalize_universal_markers(
+            &resolution.fork_markers,
+            &requires_python,
+            ForkMarkerPolicy::PreferPep508,
+        );
         let lock = Self::new(
             VERSION,
             REVISION,
+            BTreeSet::new(),
             packages,
             requires_python,
             options,
@@ -2602,6 +2765,14 @@ impl Lock {
             vec![],
             fork_markers,
         )?;
+        lock.validate_dynamic_version_scopes(uv_preview::is_enabled(
+            PreviewFeature::RejectDynamicVersionExact,
+        ))?;
+        let lock = if uv_preview::is_enabled(PreviewFeature::ResolutionInputs) {
+            lock.prune_constraints()
+        } else {
+            lock
+        };
         Ok(if metadata_free {
             lock.without_package_metadata()
         } else {
@@ -2613,6 +2784,7 @@ impl Lock {
     fn new(
         version: u32,
         revision: u32,
+        mut requires_preview_features: BTreeSet<String>,
         mut packages: Vec<Package>,
         requires_python: RequiresPython,
         options: ResolverOptions,
@@ -2668,15 +2840,24 @@ impl Lock {
         }
         packages.sort_by(|dist1, dist2| dist1.id.cmp(&dist2.id));
 
-        // Check for duplicate package IDs and also build up the map for
-        // packages keyed by their ID.
+        // Check for duplicate package IDs and index packages by ID and workspace member name.
         let mut by_id = FxHashMap::default();
+        let mut workspace_members = BTreeMap::new();
         for (index, dist) in packages.iter().enumerate() {
             if by_id.insert(dist.id.clone(), PackageIndex(index)).is_some() {
                 return Err(LockErrorKind::DuplicatePackage {
                     id: dist.id.clone(),
                 }
                 .into());
+            }
+
+            // A single-project lockfile can omit its root from the manifest's member list.
+            let is_member = manifest.members.contains(&dist.id.name)
+                || (manifest.members.is_empty()
+                    && workspace_members.is_empty()
+                    && dist.id.source.is_implicit_root());
+            if is_member {
+                workspace_members.insert(dist.id.name.clone(), PackageIndex(index));
             }
         }
 
@@ -2732,19 +2913,29 @@ impl Lock {
             if let Some(requires_hash) = dist.id.source.requires_hash() {
                 for wheel in &dist.wheels {
                     if requires_hash != wheel.hash.is_some() {
-                        return Err(LockErrorKind::Hash {
-                            id: dist.id.clone(),
-                            artifact_type: "wheel",
-                            expected: requires_hash,
-                        }
+                        return Err(LockHashError::source_requirement(
+                            dist.id.clone(),
+                            "wheel",
+                            requires_hash,
+                        )
                         .into());
                     }
                 }
             }
         }
+
+        if packages
+            .iter()
+            .flat_map(|package| &package.wheels)
+            .any(|wheel| wheel.filename.variant().is_some())
+        {
+            requires_preview_features.insert(PreviewFeature::WheelVariants.to_string());
+        }
+
         let lock = Self {
             version,
             revision,
+            requires_preview_features,
             fork_markers,
             conflicts,
             supported_environments,
@@ -2753,6 +2944,7 @@ impl Lock {
             options,
             packages,
             by_id,
+            workspace_members,
             manifest,
         };
         Ok(lock)
@@ -2775,14 +2967,62 @@ impl Lock {
         self
     }
 
+    /// Record the default groups for workspace members in a revision 5 or newer lockfile.
+    ///
+    /// The implicit `["dev"]` default is omitted.
+    #[must_use]
+    pub fn with_member_default_groups(
+        mut self,
+        groups: BTreeMap<PackageName, DefaultGroups>,
+    ) -> Self {
+        let mut groups = nonstandard_member_default_groups(groups);
+        for (name, index) in &self.workspace_members {
+            self.packages[index.0].default_groups = groups.remove(name);
+        }
+        self
+    }
+
+    /// Record the default groups for a workspace root without a `[project]` table.
+    #[must_use]
+    pub fn with_workspace_default_groups(mut self, groups: Option<DefaultGroups>) -> Self {
+        self.manifest.default_groups = groups.filter(|groups| match groups {
+            DefaultGroups::All => true,
+            DefaultGroups::List(groups) => groups.as_slice() != [DEV_DEPENDENCIES.clone()],
+        });
+        self
+    }
+
+    /// Record member group metadata, including Python requirements inherited from included groups.
+    pub fn with_member_group_metadata(
+        mut self,
+        packages: &BTreeMap<PackageName, WorkspaceMember>,
+    ) -> Result<Self, LockError> {
+        let mut metadata = collect_member_group_metadata(packages)?;
+        for (name, index) in &self.workspace_members {
+            self.packages[index.0].group_requires_python =
+                metadata.remove(name).unwrap_or_default();
+        }
+        Ok(self)
+    }
+
+    /// Record dependency group metadata for a workspace root without a `[project]` table.
+    #[must_use]
+    pub fn with_workspace_group_metadata(
+        mut self,
+        groups: BTreeMap<GroupName, GroupMetadata>,
+    ) -> Self {
+        self.manifest.group_requires_python = groups;
+        self
+    }
+
     /// Omit package metadata except for remote URL and Git dependencies.
     ///
     /// Local declarations can be reread from disk. Remote URL and Git declarations remain in the
     /// lockfile so freshness checks can determine offline whether a source is requested or stale.
     #[must_use]
     fn without_package_metadata(mut self) -> Self {
-        self.revision = METADATA_FREE_REVISION;
         let workspace_root = self.root().map(|package| package.id.clone());
+        let mut omitted_metadata = false;
         for package in &mut self.packages {
             if matches!(package.id.source, Source::Direct(..) | Source::Git(..)) {
                 continue;
@@ -2800,7 +3040,12 @@ impl Lock {
                     package.dependency_groups.entry(group.clone()).or_default();
                 }
             }
+            omitted_metadata |= package.has_metadata();
             package.metadata = PackageMetadata::default();
+        }
+        if omitted_metadata {
+            self.requires_preview_features
+                .insert(PreviewFeature::LockWithoutMetadata.to_string());
         }
 
         self
@@ -2816,15 +3061,20 @@ impl Lock {
         self
     }
 
+    /// Retain cutoffs for locked packages and names whose cutoffs are already stored in the lock.
+    pub fn filter_exclude_newer(&self, exclude_newer: ExcludeNewer) -> ExcludeNewer {
+        exclude_newer.filter_packages(
+            self.packages
+                .iter()
+                .map(Package::name)
+                .chain(self.options.exclude_newer.package.keys()),
+        )
+    }
+
     /// Returns `true` if this [`Lock`] includes `provides-extra` metadata.
     pub fn supports_provides_extra(&self) -> bool {
         // `provides-extra` was added in Version 1 Revision 1.
         (self.version(), self.revision()) >= (1, 1)
-    }
-
-    /// Returns `true` if this [`Lock`] can validate packages without declaration metadata.
-    pub fn supports_missing_package_metadata(&self) -> bool {
-        (self.version(), self.revision()) >= (VERSION, METADATA_FREE_REVISION)
     }
 
     /// Returns `true` if this [`Lock`] includes entries for empty `dependency-group` metadata.
@@ -2840,7 +3090,7 @@ impl Lock {
     }
 
     /// Returns the lockfile revision.
-    fn revision(&self) -> u32 {
+    pub fn revision(&self) -> u32 {
         self.revision
     }
 
@@ -2859,14 +3109,63 @@ impl Lock {
         &self.packages
     }
 
+    /// Resolve package and dependency-group upgrade selections against this lockfile.
+    pub fn upgrade_packages(&self, upgrade: &Upgrade) -> FxHashSet<PackageName> {
+        if upgrade.is_all() {
+            return self
+                .packages
+                .iter()
+                .map(|package| package.name().clone())
+                .collect();
+        }
+
+        // Resolve the full set of packages to upgrade, combining `--upgrade-package` and
+        // `--upgrade-group`.
+        let mut upgrade_packages = upgrade.packages().cloned().unwrap_or_default();
+        if upgrade.packages().is_some()
+            && let Some(groups) = upgrade.groups()
+        {
+            // Check package-level dependency groups (the standard case for projects with
+            // a `[project]` table).
+            for package in self.packages() {
+                for (group_name, dependencies) in package.resolved_dependency_groups() {
+                    if groups.contains(group_name) {
+                        for dependency in dependencies {
+                            upgrade_packages.insert(dependency.package_name().clone());
+                        }
+                    }
+                }
+            }
+
+            // Check manifest-level dependency groups, which cover projects without a
+            // `[project]` table (e.g., virtual workspace roots or PEP 723 scripts).
+            for (group_name, requirements) in self.dependency_groups() {
+                if groups.contains(group_name) {
+                    for requirement in requirements {
+                        upgrade_packages.insert(requirement.name.clone());
+                    }
+                }
+            }
+        }
+
+        upgrade_packages
+    }
+
     /// Return a [`HashStrategy`] that verifies artifacts recorded in this lockfile.
     ///
-    /// Artifacts absent from the lockfile do not require hashes. This strategy does not generate
-    /// hashes for those artifacts.
-    pub fn hash_strategy(&self, root: &Path) -> Result<HashStrategy, LockError> {
+    /// Registry hashes apply to package names and versions; direct archive hashes apply to URLs
+    /// or paths. Packages in `excluded_packages` are skipped. This strategy does not generate hashes.
+    pub fn hash_strategy(
+        &self,
+        root: &Path,
+        excluded_packages: &FxHashSet<PackageName>,
+    ) -> Result<HashStrategy, LockError> {
         let mut hashes: FxHashMap<VersionId, Vec<HashDigest>> = FxHashMap::default();
 
         for package in &self.packages {
+            if excluded_packages.contains(package.name()) {
+                continue;
+            }
             let (id, package_hashes) = match &package.id.source {
                 Source::Registry(_) => {
                     let Some(version) = &package.id.version else {
@@ -2998,10 +3297,100 @@ impl Lock {
         &self.manifest.members
     }
 
+    /// Return the recorded default groups for workspace members, if supported by the lockfile.
+    ///
+    /// uv-generated lockfiles omit entries for the standard `dev` default.
+    pub fn configured_member_default_groups(
+        &self,
+    ) -> Option<impl Iterator<Item = (&PackageName, &DefaultGroups)>> {
+        ((self.version(), self.revision()) >= (VERSION, DEFAULT_GROUPS_REVISION)).then(|| {
+            self.workspace_packages().filter_map(|package| {
+                package
+                    .default_groups
+                    .as_ref()
+                    .map(|groups| (&package.id.name, groups))
+            })
+        })
+    }
+
+    /// Return a non-project workspace root's default groups, assuming `dev` when not recorded.
+    ///
+    /// Returns `None` if the lockfile predates this metadata.
+    pub fn workspace_default_groups(&self) -> Option<DefaultGroups> {
+        ((self.version(), self.revision()) >= (VERSION, DEFAULT_GROUPS_REVISION)).then(|| {
+            self.manifest
+                .default_groups
+                .clone()
+                .unwrap_or_else(|| DefaultGroups::from_groups(vec![DEV_DEPENDENCIES.clone()]))
+        })
+    }
+
+    /// Return the dependency group metadata recorded for workspace members.
+    ///
+    /// `None` means the lockfile predates this metadata; an absent group in a returned map has no
+    /// group-specific metadata.
+    pub fn member_group_metadata(
+        &self,
+    ) -> Option<impl Iterator<Item = (&PackageName, &BTreeMap<GroupName, GroupMetadata>)>> {
+        ((self.version(), self.revision()) >= (VERSION, MEMBER_GROUP_METADATA_REVISION)).then(
+            || {
+                self.workspace_packages()
+                    .filter(|package| !package.group_requires_python.is_empty())
+                    .map(|package| (&package.id.name, &package.group_requires_python))
+            },
+        )
+    }
+
+    /// Return dependency group metadata for a workspace root without a `[project]` table.
+    pub fn workspace_group_metadata(&self) -> &BTreeMap<GroupName, GroupMetadata> {
+        &self.manifest.group_requires_python
+    }
+
+    /// Return a workspace member's default groups, assuming `dev` when not recorded.
+    ///
+    /// Returns `None` if the lockfile predates this metadata or the name is not a workspace member.
+    /// A single-project lockfile's root counts as a member even when the workspace member list is
+    /// omitted.
+    pub fn member_default_groups(&self, name: &PackageName) -> Option<DefaultGroups> {
+        if (self.version(), self.revision()) < (VERSION, DEFAULT_GROUPS_REVISION) {
+            return None;
+        }
+        let index = *self.workspace_members.get(name)?;
+        Some(
+            self.package(index)
+                .default_groups
+                .clone()
+                .unwrap_or_else(|| DefaultGroups::from_groups(vec![DEV_DEPENDENCIES.clone()])),
+        )
+    }
+
+    /// Return local workspace member names and their paths relative to the workspace root.
+    pub fn workspace_member_paths(&self) -> impl Iterator<Item = (&PackageName, &Path)> {
+        self.workspace_packages().filter_map(|package| {
+            let path = match &package.id.source {
+                Source::Directory(path) | Source::Editable(path) | Source::Virtual(path) => {
+                    path.as_ref()
+                }
+                Source::Registry(_) | Source::Git(..) | Source::Direct(..) | Source::Path(_) => {
+                    return None;
+                }
+            };
+            Some((package.name(), path))
+        })
+    }
+
     /// Returns `true` if the package is a workspace member.
     fn is_workspace_member(&self, package: &Package) -> bool {
-        self.members().contains(&package.id.name)
-            || self.members().is_empty() && self.root().is_some_and(|root| root.id == package.id)
+        self.workspace_members
+            .get(&package.id.name)
+            .is_some_and(|&index| self.package(index).id == package.id)
+    }
+
+    /// Return the workspace packages, including the implicit single-project root.
+    fn workspace_packages(&self) -> impl Iterator<Item = &Package> {
+        self.workspace_members
+            .values()
+            .map(|&index| self.package(index))
     }
 
     /// Returns the root requirements that were used to generate this lock.
@@ -3016,17 +3405,7 @@ impl Lock {
         requirement: &Requirement,
         package: &Package,
     ) -> Option<MarkerTree> {
-        let marker = if package.fork_markers.is_empty() {
-            requirement.marker
-        } else {
-            let mut combined = MarkerTree::FALSE;
-            for fork_marker in &package.fork_markers {
-                combined = combined.or(fork_marker.pep508());
-            }
-            combined = combined.and(requirement.marker);
-            combined
-        };
-
+        let marker = package.root_requirement_marker(requirement);
         (!marker.is_false()).then(|| self.simplify_environment(marker))
     }
 
@@ -3086,7 +3465,9 @@ impl Lock {
             // resolved package IDs. Select the environment-specific package once, then preserve
             // every applicable direct edge that selected it.
             let package = if root_applies || group_applies {
-                self.find_by_markers(dependency_name, marker_environment)?
+                self.find_by_markers(dependency_name, |marker| {
+                    marker.evaluate_no_extras(marker_environment)
+                })?
             } else {
                 None
             };
@@ -3305,34 +3686,14 @@ impl Lock {
             }
         }
 
-        // Identify workspace members (the implicit root counts for single-member workspaces).
-        let workspace_members: FxHashSet<PackageIndex> = if self.members().is_empty() {
-            self.root()
-                .into_iter()
-                .map(|package| self.by_id[&package.id])
-                .collect()
-        } else {
-            self.packages
-                .iter()
-                .enumerate()
-                .filter(|(_, package)| self.members().contains(&package.id.name))
-                .map(|(index, _)| PackageIndex(index))
-                .collect()
-        };
-
         // Lockfile traversal state: (package, optional extra to activate on that package).
         let mut queue: VecDeque<(PackageIndex, Option<&ExtraName>)> = VecDeque::new();
         let mut seen: FxHashSet<(PackageIndex, Option<&ExtraName>)> = FxHashSet::default();
 
         // Seed from workspace members. Always queue with `None` so that we can traverse
         // their dependency groups; only queue extras when prod mode is active.
-        for (index, package) in self
-            .packages
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| workspace_members.contains(&PackageIndex(*index)))
-        {
-            let index = PackageIndex(index);
+        for &index in self.workspace_members.values() {
+            let package = self.package(index);
             if seen.insert((index, None)) {
                 queue.push_back((index, None));
             }
@@ -3393,7 +3754,7 @@ impl Lock {
 
         while let Some((index, extra)) = queue.pop_front() {
             let package = self.package(index);
-            let is_member = workspace_members.contains(&index);
+            let is_member = self.is_workspace_member(package);
 
             // Collect non-workspace packages that have version information
             // and pass the caller's filter.
@@ -3441,10 +3802,11 @@ impl Lock {
     /// Return the workspace root used to generate this lock.
     pub fn root(&self) -> Option<&Package> {
         self.packages.iter().find(|package| {
-            let (Source::Editable(path) | Source::Virtual(path)) = &package.id.source else {
-                return false;
-            };
-            path.as_ref() == Path::new("")
+            if let Source::Directory(path) = &package.id.source {
+                self.members().contains(package.name()) && path.as_ref() == Path::new("")
+            } else {
+                package.id.source.is_implicit_root()
+            }
         })
     }
 
@@ -3532,35 +3894,25 @@ impl Lock {
 
     /// Parses a canonical lockfile without falling back to the general TOML parser.
     ///
-    /// Use [`Self::from_toml`] when reading lockfiles that might not use uv's
-    /// canonical format.
+    /// Use [`Self::from_toml`] before using the resolution: it also checks schema
+    /// compatibility and required previews, and accepts noncanonical TOML.
     pub fn from_canonical_toml(input: &str) -> Result<Self, CanonicalLockError> {
         deserialize::from_str(input)
     }
 
-    /// Parses a lockfile, using the canonical fast path when possible.
-    ///
-    /// Lockfiles not written in uv's canonical layout fall back to the general
-    /// TOML parser, preserving its compatibility and error reporting. Lockfiles
-    /// that use an unsupported schema version are rejected.
+    /// Parse a lockfile, rejecting unsupported schema versions and inactive previews.
     pub fn from_toml(input: &str) -> Result<Self, LockParseError> {
+        let lock = Self::from_toml_for_inspection(input)?;
+        lock.check_preview_features()?;
+        Ok(lock)
+    }
+
+    /// Inspect workspace membership or recorded hashes even if a required preview is disabled.
+    /// Call [`Self::check_preview_features`] before using the locked resolution.
+    pub fn from_toml_for_inspection(input: &str) -> Result<Self, LockParseError> {
         let lock = match Self::from_canonical_toml(input) {
             Ok(lock) => lock,
-            Err(_) => match toml::from_str(input) {
-                Ok(lock) => lock,
-                Err(source) => {
-                    if let Ok(lock) = toml::from_str::<LockVersion>(input)
-                        && lock.version() != VERSION
-                    {
-                        return Err(LockParseError::UnparsableVersion {
-                            supported: VERSION,
-                            version: lock.version(),
-                            source,
-                        });
-                    }
-                    return Err(LockParseError::Toml(source));
-                }
-            },
+            Err(_) => deserialize::from_general_toml(input)?,
         };
 
         if lock.version() != VERSION {
@@ -3573,9 +3925,64 @@ impl Lock {
         Ok(lock)
     }
 
+    /// Check that the required previews are active before using the locked resolution.
+    pub fn check_preview_features(&self) -> Result<(), LockPreviewError> {
+        check_preview_features(&self.requires_preview_features).map_err(|reason| LockPreviewError {
+            reason,
+            unreadable: false,
+        })
+    }
+
     /// Returns the TOML representation of this lockfile.
     pub fn to_toml(&self) -> Result<String, toml_edit::ser::Error> {
         serialize::to_toml(self)
+    }
+
+    /// Warn about or reject version scopes that could select different dependencies between builds
+    /// without a corresponding change to the locked parent version.
+    pub fn validate_dynamic_version_scopes(&self, reject: bool) -> Result<(), LockError> {
+        let overrides = self
+            .manifest
+            .overrides
+            .iter()
+            .filter_map(|entry| match entry {
+                Override::Requirement(_) => None,
+                Override::Package(entry) => Some((
+                    "override-dependencies",
+                    entry.package.name(),
+                    entry.package.version()?,
+                )),
+            });
+        let excludes = self
+            .manifest
+            .excludes
+            .iter()
+            .filter_map(|entry| match entry {
+                ExcludeDependency::Dependency(_) => None,
+                ExcludeDependency::Package(entry) => {
+                    Some(("exclude-dependencies", entry.package(), entry.version()?))
+                }
+            });
+        for (setting, name, version) in overrides.chain(excludes) {
+            if self
+                .packages_for_name(name)
+                .iter()
+                .any(|package| package.is_dynamic() && package.id.source.is_source_tree())
+            {
+                let error = LockError::from(LockErrorKind::DynamicVersionScope {
+                    setting,
+                    name: name.clone(),
+                    version: version.clone(),
+                });
+                if reject {
+                    return Err(error);
+                }
+                let mut hints = error.hints();
+                hints.push("This warning will become an error in a future release.");
+                warn_user_once_with_chain!(&error, hints);
+            }
+        }
+        Ok(())
     }
 
     /// Locate every locked version without scanning unrelated sorted packages.
@@ -3599,11 +4006,7 @@ impl Lock {
 
     /// Return whether a source tree belongs to the workspace or represents its root.
     fn is_workspace_package(&self, package: &Package) -> bool {
-        self.members().contains(&package.id.name)
-            || matches!(
-                &package.id.source,
-                Source::Editable(path) | Source::Virtual(path) if path.as_ref() == Path::new("")
-            )
+        self.members().contains(&package.id.name) || package.id.source.is_implicit_root()
     }
 
     /// Returns the package with the given name. If there are multiple
@@ -3634,22 +4037,15 @@ impl Lock {
     fn find_by_markers(
         &self,
         name: &PackageName,
-        marker_env: &MarkerEnvironment,
+        evaluate: impl Fn(&UniversalMarker) -> bool,
     ) -> Result<Option<&Package>, String> {
         let mut found_dist = None;
-        for dist in &self.packages {
-            if &dist.id.name == name {
-                if dist.fork_markers.is_empty()
-                    || dist
-                        .fork_markers
-                        .iter()
-                        .any(|marker| marker.evaluate_no_extras(marker_env))
-                {
-                    if found_dist.is_some() {
-                        return Err(format!("found multiple packages matching `{name}`"));
-                    }
-                    found_dist = Some(dist);
+        for dist in self.packages_for_name(name) {
+            if dist.fork_markers.is_empty() || dist.fork_markers.iter().any(&evaluate) {
+                if found_dist.is_some() {
+                    return Err(format!("found multiple packages matching `{name}`"));
                 }
+                found_dist = Some(dist);
             }
         }
         Ok(found_dist)
@@ -3660,17 +4056,18 @@ impl Lock {
         &self.packages[index.0]
     }
 
-    /// Return a [`SatisfiesResult`] if the given extras do not match the [`Package`] metadata.
-    fn satisfies_provides_extra<'lock>(
+    /// Return a [`LockSatisfactionError`] if the given
+    /// extras do not match the [`Package`] metadata.
+    fn satisfies_provides_extra(
         &self,
         provides_extra: &[ExtraName],
-        package: &'lock Package,
+        package: &Package,
         allow_missing_package_metadata: bool,
-    ) -> SatisfiesResult<'lock> {
+    ) -> LockSatisfaction {
         if !self.supports_provides_extra()
             || allow_missing_package_metadata && !package.has_metadata()
         {
-            return SatisfiesResult::Satisfied;
+            return LockSatisfaction::Satisfied;
         }
 
         let expected: BTreeSet<_> = provides_extra.iter().collect();
@@ -3678,35 +4075,37 @@ impl Lock {
 
         if expected != actual {
             let expected = provides_extra.iter().cloned().collect();
-            return SatisfiesResult::MismatchedPackageProvidesExtra(
-                &package.id.name,
-                package.id.version.as_ref(),
-                expected,
-                actual,
+            return LockSatisfaction::Mismatch(
+                LockSatisfactionError::MismatchedPackageProvidesExtra(
+                    package.id.name.clone(),
+                    package.id.version.clone(),
+                    expected,
+                    actual.into_iter().cloned().collect(),
+                ),
             );
         }
 
-        SatisfiesResult::Satisfied
+        LockSatisfaction::Satisfied
     }
 
-    /// Return a [`SatisfiesResult`] if the given requirements do not match the [`Package`] metadata.
-    fn satisfies_requires_dist<'lock>(
+    /// Return a [`LockSatisfactionError`] if the given
+    /// requirements do not match the [`Package`] metadata.
+    fn satisfies_requires_dist(
         &self,
         requires_dist: Box<[Requirement]>,
         provides_extra: &[ExtraName],
         dependency_groups: BTreeMap<GroupName, Box<[Requirement]>>,
         source_requirements: &DependencySources<'_>,
-        overrides: &Overrides,
-        excludes: &Excludes,
+        modifiers: &DependencyModifiers,
         package_requires_python: Option<&VersionSpecifiers>,
         package_version: Option<&Version>,
-        package: &'lock Package,
+        package: &Package,
         activated_extras: &mut FxHashMap<PackageId, BTreeMap<ExtraName, UniversalMarker>>,
         remotes: &mut Option<BTreeSet<UrlString>>,
         locals: &mut Option<BTreeSet<Box<Path>>>,
         root: &Path,
         allow_missing_package_metadata: bool,
-    ) -> Result<SatisfiesResult<'lock>, LockError> {
+    ) -> Result<LockSatisfaction, LockError> {
         let missing_metadata = allow_missing_package_metadata && !package.has_metadata();
         let indexes = requires_dist
             .iter()
@@ -3719,7 +4118,9 @@ impl Lock {
             })
             .collect::<Vec<_>>();
 
-        // Special-case: if the version is dynamic, compare the flattened requirements.
+        let normalizer = RequirementNormalizer::new(root, &self.requires_python);
+
+        // Dynamic metadata may contain flattened recursive extras.
         let flattened = if package.is_dynamic() || missing_metadata {
             let requirements = if missing_metadata {
                 Self::preprocess_requirements(
@@ -3727,96 +4128,76 @@ impl Lock {
                     package_version,
                     &requires_dist,
                     DependencyContext::Production,
-                    overrides,
-                    excludes,
+                    modifiers,
                 )
             } else {
                 FlatRequiresDist::from_requirements(requires_dist.clone(), &package.id.name)
                     .into_iter()
                     .collect()
             };
-            Some(
-                requirements
-                    .into_iter()
-                    .map(|requirement| {
-                        normalize_requirement(requirement, root, &self.requires_python)
-                    })
-                    .collect::<Result<BTreeSet<_>, _>>()?,
-            )
+            Some(normalizer.requirements(requirements)?)
         } else {
             None
         };
 
-        // Validate the `requires-dist` metadata.
-        let expected_requirements: BTreeSet<_> = Box::into_iter(requires_dist)
-            .map(|requirement| normalize_requirement(requirement, root, &self.requires_python))
-            .collect::<Result<_, _>>()?;
-        let actual: BTreeSet<_> = package
-            .metadata
-            .requires_dist
-            .iter()
-            .cloned()
-            .map(|requirement| normalize_requirement(requirement, root, &self.requires_python))
-            .collect::<Result<_, _>>()?;
-
+        let expected_requirements = normalizer.requirements(requires_dist)?;
+        let actual = normalizer.requirements(package.metadata.requires_dist.iter().cloned())?;
         if !missing_metadata
             && expected_requirements != actual
             && flattened
                 .as_ref()
                 .is_none_or(|expected| expected != &actual)
         {
-            return Ok(SatisfiesResult::MismatchedPackageRequirements(
-                &package.id.name,
-                package.id.version.as_ref(),
-                expected_requirements,
-                actual,
+            return Ok(LockSatisfaction::Mismatch(
+                LockSatisfactionError::MismatchedPackageRequirements(
+                    package.id.name.clone(),
+                    package.id.version.clone(),
+                    expected_requirements.into_iter().collect(),
+                    actual.into_iter().collect(),
+                ),
             ));
         }
 
-        // Validate the `dependency-groups` metadata.
-        let expected_groups: BTreeMap<GroupName, BTreeSet<Requirement>> = dependency_groups
+        let expected_groups = dependency_groups
             .into_iter()
             .filter(|(_, requirements)| self.includes_empty_groups() || !requirements.is_empty())
-            .map(|(group, requirements)| {
-                Ok::<_, LockError>((
-                    group,
-                    Box::into_iter(requirements)
-                        .map(|requirement| {
-                            normalize_requirement(requirement, root, &self.requires_python)
-                        })
-                        .collect::<Result<_, _>>()?,
-                ))
-            })
-            .collect::<Result<_, _>>()?;
-        let actual: BTreeMap<GroupName, BTreeSet<Requirement>> = package
+            .map(|(group, requirements)| Ok((group, normalizer.requirements(requirements)?)))
+            .collect::<Result<BTreeMap<_, _>, LockError>>()?;
+        let actual = package
             .metadata
             .dependency_groups
             .iter()
             .filter(|(_, requirements)| self.includes_empty_groups() || !requirements.is_empty())
             .map(|(group, requirements)| {
-                Ok::<_, LockError>((
+                Ok((
                     group.clone(),
-                    requirements
-                        .iter()
-                        .cloned()
-                        .map(|requirement| {
-                            normalize_requirement(requirement, root, &self.requires_python)
-                        })
-                        .collect::<Result<_, _>>()?,
+                    normalizer.requirements(requirements.iter().cloned())?,
                 ))
             })
-            .collect::<Result<_, _>>()?;
-
+            .collect::<Result<BTreeMap<_, _>, LockError>>()?;
         if !missing_metadata && expected_groups != actual {
-            return Ok(SatisfiesResult::MismatchedPackageDependencyGroups(
-                &package.id.name,
-                package.id.version.as_ref(),
-                expected_groups,
-                actual,
+            return Ok(LockSatisfaction::Mismatch(
+                LockSatisfactionError::MismatchedPackageDependencyGroups(
+                    package.id.name.clone(),
+                    package.id.version.clone(),
+                    expected_groups
+                        .into_iter()
+                        .map(|(group, requirements)| (group, requirements.into_iter().collect()))
+                        .collect(),
+                    actual
+                        .into_iter()
+                        .map(|(group, requirements)| (group, requirements.into_iter().collect()))
+                        .collect(),
+                ),
             ));
         }
-
         if allow_missing_package_metadata {
+            let expected_requirements = expected_requirements.into_iter().collect();
+            let flattened = flattened.map(|requirements| requirements.into_iter().collect());
+            let expected_groups = expected_groups
+                .into_iter()
+                .map(|(group, requirements)| (group, requirements.into_iter().collect()))
+                .collect();
             let declarations = flattened.as_ref().unwrap_or(&expected_requirements);
             let package_activated_extras = activated_extras
                 .get(&package.id)
@@ -3828,8 +4209,7 @@ impl Lock {
                 provides_extra,
                 &expected_groups,
                 source_requirements,
-                overrides,
-                excludes,
+                modifiers,
                 package_requires_python,
                 package_version,
                 package,
@@ -3837,14 +4217,10 @@ impl Lock {
                 root,
                 missing_metadata,
             );
-            match self.satisfied_no_metadata(
-                package,
-                activated_extras,
-                missing_metadata,
-                &expected,
-            )? {
-                SatisfiesResult::Satisfied => {}
-                dissatisfied => return Ok(dissatisfied),
+            if let LockSatisfaction::Mismatch(mismatch) =
+                self.satisfied_no_metadata(activated_extras, missing_metadata, &expected)?
+            {
+                return Ok(LockSatisfaction::Mismatch(mismatch));
             }
         }
 
@@ -3857,16 +4233,16 @@ impl Lock {
             Self::record_index(index, remotes, locals, root);
         }
 
-        Ok(SatisfiesResult::Satisfied)
+        Ok(LockSatisfaction::Satisfied)
     }
 
-    fn satisfied_no_metadata<'lock>(
+    fn satisfied_no_metadata(
         &self,
-        package: &'lock Package,
         activated_extras: &mut FxHashMap<PackageId, BTreeMap<ExtraName, UniversalMarker>>,
         missing_metadata: bool,
         expected: &ExpectedPackageDependencies<'_>,
-    ) -> Result<SatisfiesResult<'lock>, LockError> {
+    ) -> Result<LockSatisfaction, LockError> {
+        let package = expected.package;
         if missing_metadata && self.is_workspace_package(package) {
             let expected_extras = expected.provides_extra.iter().collect::<BTreeSet<_>>();
             if !expected_extras
@@ -3874,11 +4250,13 @@ impl Lock {
                 .copied()
                 .eq(package.optional_dependencies.keys())
             {
-                return Ok(SatisfiesResult::MismatchedPackageProvidesExtra(
-                    &package.id.name,
-                    package.id.version.as_ref(),
-                    expected_extras.into_iter().cloned().collect(),
-                    package.optional_dependencies.keys().collect(),
+                return Ok(LockSatisfaction::Mismatch(
+                    LockSatisfactionError::MismatchedPackageProvidesExtra(
+                        package.id.name.clone(),
+                        package.id.version.clone(),
+                        expected_extras.into_iter().cloned().collect(),
+                        package.optional_dependencies.keys().cloned().collect(),
+                    ),
                 ));
             }
 
@@ -3901,11 +4279,13 @@ impl Lock {
                         )
                     })
                     .collect();
-                return Ok(SatisfiesResult::MismatchedPackageDependencyGroups(
-                    &package.id.name,
-                    package.id.version.as_ref(),
-                    expected.dependency_groups.clone(),
-                    actual,
+                return Ok(LockSatisfaction::Mismatch(
+                    LockSatisfactionError::MismatchedPackageDependencyGroups(
+                        package.id.name.clone(),
+                        package.id.version.clone(),
+                        expected.dependency_groups.clone(),
+                        actual,
+                    ),
                 ));
             }
         }
@@ -3915,11 +4295,13 @@ impl Lock {
                 && !expected.provides_extra.contains(extra)
             {
                 if missing_metadata {
-                    return Ok(SatisfiesResult::MismatchedPackageDependencies(
-                        &package.id.name,
-                        package.id.version.as_ref(),
-                        Vec::new(),
-                        context.dependencies(package),
+                    return Ok(LockSatisfaction::Mismatch(
+                        LockSatisfactionError::MismatchedPackageDependencies(
+                            package.id.name.clone(),
+                            package.id.version.clone(),
+                            Vec::new(),
+                            context.dependencies(package).to_vec(),
+                        ),
                     ));
                 }
                 continue;
@@ -3953,18 +4335,21 @@ impl Lock {
                 continue;
             }
             let actual = context.dependencies(package);
-            if !complete || !expected.dependencies_match(&generated, actual, parent_marker, context)
+            if !complete
+                || !expected.dependencies_match(&generated, actual, activation_marker, context)
             {
-                return Ok(SatisfiesResult::MismatchedPackageDependencies(
-                    &package.id.name,
-                    package.id.version.as_ref(),
-                    generated,
-                    actual,
+                return Ok(LockSatisfaction::Mismatch(
+                    LockSatisfactionError::MismatchedPackageDependencies(
+                        package.id.name.clone(),
+                        package.id.version.clone(),
+                        generated,
+                        actual.to_vec(),
+                    ),
                 ));
             }
         }
 
-        Ok(SatisfiesResult::Satisfied)
+        Ok(LockSatisfaction::Satisfied)
     }
 
     fn record_index(
@@ -4005,6 +4390,8 @@ impl Lock {
         excludes: &[ExcludeDependency],
         build_constraints: &Constraints,
         dependency_groups: &BTreeMap<GroupName, Vec<Requirement>>,
+        workspace_group_metadata: &BTreeMap<GroupName, GroupMetadata>,
+        workspace_default_groups: Option<&DefaultGroups>,
         dependency_metadata: &DependencyMetadata,
         indexes: Option<&IndexLocations>,
         tags: &Tags,
@@ -4014,9 +4401,7 @@ impl Lock {
         index: &DistributionMetadataIndex,
         database: &DistributionDatabase<'_, Context>,
         allow_missing_package_metadata: bool,
-    ) -> Result<SatisfiesResult<'_>, LockError> {
-        let allow_missing_package_metadata =
-            allow_missing_package_metadata && self.supports_missing_package_metadata();
+    ) -> Result<LockSatisfaction, LockError> {
         let mut queue: VecDeque<PackageIndex> = VecDeque::new();
         let mut seen = FxHashSet::default();
         let mut activated_extras: FxHashMap<PackageId, BTreeMap<ExtraName, UniversalMarker>> =
@@ -4029,14 +4414,84 @@ impl Lock {
             let expected = members.iter().cloned().collect::<BTreeSet<_>>();
             let actual = &self.manifest.members;
             if expected != *actual {
-                return Ok(SatisfiesResult::MismatchedMembers(expected, actual));
+                return Ok(LockSatisfaction::Mismatch(
+                    LockSatisfactionError::MismatchedMembers(expected, actual.clone()),
+                ));
             }
+        }
+
+        // Older lockfiles did not record defaults, so they remain valid without this check.
+        if let Some(actual) = self.configured_member_default_groups() {
+            let expected = nonstandard_member_default_groups(
+                packages
+                    .iter()
+                    .filter_map(|(name, member)| {
+                        member
+                            .pyproject_toml()
+                            .configured_default_groups()
+                            .cloned()
+                            .map(|groups| (name.clone(), groups))
+                    })
+                    .collect(),
+            );
+            let actual = nonstandard_member_default_groups(
+                actual
+                    .map(|(name, groups)| (name.clone(), groups.clone()))
+                    .collect(),
+            );
+            if expected != actual {
+                return Ok(LockSatisfaction::Mismatch(
+                    LockSatisfactionError::MismatchedMemberDefaultGroups(expected, actual),
+                ));
+            }
+        }
+
+        // Older lockfiles did not record root defaults, so they remain valid without this check.
+        if let Some(expected) = workspace_default_groups
+            && let Some(actual) = self.workspace_default_groups()
+            && *expected != actual
+        {
+            return Ok(LockSatisfaction::Mismatch(
+                LockSatisfactionError::MismatchedWorkspaceDefaultGroups(expected.clone(), actual),
+            ));
+        }
+
+        if let Some(actual) = self.member_group_metadata() {
+            let expected = collect_member_group_metadata(packages)?;
+            let actual = actual
+                .map(|(name, groups)| (name.clone(), groups.clone()))
+                .collect();
+            if expected != actual {
+                return Ok(LockSatisfaction::Mismatch(
+                    LockSatisfactionError::MismatchedMemberGroupMetadata(expected, actual),
+                ));
+            }
+        }
+
+        // Missing metadata is equivalent to having no group-specific Python requirements.
+        // A lockfile must be updated when the workspace declares an unrecorded requirement.
+        let actual = self.workspace_group_metadata();
+        if workspace_group_metadata != actual {
+            return Ok(LockSatisfaction::Mismatch(
+                LockSatisfactionError::MismatchedWorkspaceGroupMetadata(
+                    workspace_group_metadata.clone(),
+                    actual.clone(),
+                ),
+            ));
         }
 
         // Validate that the member sources have not changed (e.g., that they've switched from
         // virtual to non-virtual or vice versa).
         for (name, member) in packages {
-            let source = self.find_by_name(name).ok().flatten();
+            let source = match self.find_by_name(name) {
+                Ok(Some(package)) => Some(package),
+                Ok(None) => {
+                    return Ok(LockSatisfaction::Mismatch(
+                        LockSatisfactionError::MissingRoot(name.clone()),
+                    ));
+                }
+                Err(_) => None,
+            };
 
             // Determine whether the member was required by any other member.
             let value = required_members.get(name);
@@ -4048,10 +4503,11 @@ impl Lock {
             let actual_virtual =
                 source.map(|package| matches!(package.id.source, Source::Virtual(..)));
             if actual_virtual != Some(expected_virtual) {
-                return Ok(SatisfiesResult::MismatchedVirtual(
-                    name.clone(),
-                    expected_virtual,
-                ));
+                return Ok(LockSatisfaction::Mismatch(if expected_virtual {
+                    LockSatisfactionError::ExpectedVirtual(name.clone())
+                } else {
+                    LockSatisfactionError::UnexpectedVirtual(name.clone())
+                }));
             }
 
             // Verify that the member is editable (or not).
@@ -4063,97 +4519,104 @@ impl Lock {
             let actual_editable =
                 source.map(|package| matches!(package.id.source, Source::Editable(..)));
             if actual_editable != Some(expected_editable) {
-                return Ok(SatisfiesResult::MismatchedEditable(
-                    name.clone(),
-                    expected_editable,
+                return Ok(LockSatisfaction::Mismatch(if expected_editable {
+                    LockSatisfactionError::ExpectedEditable(name.clone())
+                } else {
+                    LockSatisfactionError::UnexpectedEditable(name.clone())
+                }));
+            }
+        }
+
+        let normalizer = RequirementNormalizer::new(root, &self.requires_python);
+
+        // Validate that the lockfile was generated with equivalent requirements.
+        {
+            let expected = normalizer.requirements(requirements.iter().cloned())?;
+            let actual = normalizer.requirements(self.manifest.requirements.iter().cloned())?;
+            if expected != actual {
+                return Ok(LockSatisfaction::Mismatch(
+                    LockSatisfactionError::MismatchedRequirements(
+                        expected.into_iter().collect(),
+                        actual.into_iter().collect(),
+                    ),
                 ));
             }
         }
 
-        // Validate that the lockfile was generated with the same requirements.
-        {
-            let expected: BTreeSet<_> = requirements
-                .iter()
-                .cloned()
-                .map(|requirement| normalize_requirement(requirement, root, &self.requires_python))
-                .collect::<Result<_, _>>()?;
-            let actual: BTreeSet<_> = self
-                .manifest
-                .requirements
-                .iter()
-                .cloned()
-                .map(|requirement| normalize_requirement(requirement, root, &self.requires_python))
-                .collect::<Result<_, _>>()?;
-            if expected != actual {
-                return Ok(SatisfiesResult::MismatchedRequirements(expected, actual));
-            }
-        }
+        let filter = ManifestFilter::from_lock(self);
+        let omit_constraints = uv_preview::is_enabled(PreviewFeature::ResolutionInputs);
 
-        // Validate that the lockfile was generated with the same constraints.
-        let normalized_constraints = {
-            let expected: BTreeSet<_> = constraints
-                .iter()
-                .cloned()
-                .map(|requirement| normalize_requirement(requirement, root, &self.requires_python))
-                .collect::<Result<_, _>>()?;
-            let actual: BTreeSet<_> = self
-                .manifest
-                .constraints
-                .iter()
-                .cloned()
-                .map(|requirement| normalize_requirement(requirement, root, &self.requires_python))
-                .collect::<Result<_, _>>()?;
+        let normalized_constraints: BTreeSet<_> = {
+            let expected = normalizer.constraints(
+                constraints
+                    .iter()
+                    .filter(|entry| {
+                        filter.includes_constraint(entry)
+                            && (!omit_constraints || !self.can_omit_constraint(entry))
+                    })
+                    .cloned(),
+            )?;
+            let actual = normalizer.constraints(
+                self.manifest
+                    .constraints
+                    .iter()
+                    .filter(|entry| !omit_constraints || !self.can_omit_constraint(entry))
+                    .cloned(),
+            )?;
             if expected != actual {
-                return Ok(SatisfiesResult::MismatchedConstraints(expected, actual));
+                return Ok(LockSatisfaction::Mismatch(
+                    LockSatisfactionError::MismatchedConstraints(
+                        expected.into_iter().collect(),
+                        actual.into_iter().collect(),
+                    ),
+                ));
             }
             expected
+                .into_iter()
+                .map(|mut requirement| {
+                    requirement.marker = requirement.marker.resolve_variants_off();
+                    requirement
+                })
+                .collect()
         };
 
-        // Validate that the lockfile was generated with the same overrides.
         let normalized_overrides = {
-            let normalize = |entry: Override<Requirement>| -> Result<_, LockError> {
-                match entry {
-                    Override::Requirement(requirement) => Ok(Override::Requirement(
-                        normalize_requirement(requirement, root, &self.requires_python)?,
-                    )),
-                    Override::Package(package) => Ok(Override::Package(PackageOverride {
-                        package: package.package,
-                        dependencies: package
-                            .dependencies
-                            .into_vec()
-                            .into_iter()
-                            .map(|requirement| {
-                                normalize_requirement(requirement, root, &self.requires_python)
-                            })
-                            .collect::<Result<Vec<_>, _>>()?
-                            .into_boxed_slice(),
-                    })),
-                }
-            };
-            let expected: BTreeSet<_> = overrides
-                .iter()
-                .cloned()
-                .map(normalize)
-                .collect::<Result<_, _>>()?;
-            let actual: BTreeSet<_> = self
-                .manifest
-                .overrides
-                .iter()
-                .cloned()
-                .map(normalize)
-                .collect::<Result<_, _>>()?;
+            let expected = normalizer.overrides(
+                overrides
+                    .iter()
+                    .filter(|entry| filter.includes_override(entry))
+                    .cloned(),
+            )?;
+            let actual = normalizer.overrides(self.manifest.overrides.iter().cloned())?;
             if expected != actual {
-                return Ok(SatisfiesResult::MismatchedOverrides(expected, actual));
+                return Ok(LockSatisfaction::Mismatch(
+                    LockSatisfactionError::MismatchedOverrides(
+                        expected.into_iter().collect(),
+                        actual.into_iter().collect(),
+                    ),
+                ));
             }
-            expected
+            expected.into_inner()
         };
 
-        // Validate that the lockfile was generated with the same excludes.
         {
-            let expected: BTreeSet<_> = excludes.iter().cloned().collect();
-            let actual: BTreeSet<_> = self.manifest.excludes.iter().cloned().collect();
+            let expected = NormalizedExcludes::from(
+                excludes
+                    .iter()
+                    .filter(|entry| filter.includes_exclusion(entry))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            );
+            let actual = NormalizedExcludes::from(
+                self.manifest.excludes.iter().cloned().collect::<Vec<_>>(),
+            );
             if expected != actual {
-                return Ok(SatisfiesResult::MismatchedExcludes(expected, actual));
+                return Ok(LockSatisfaction::Mismatch(
+                    LockSatisfactionError::MismatchedExcludes(
+                        expected.into_iter().collect(),
+                        actual.into_iter().collect(),
+                    ),
+                ));
             }
         }
 
@@ -4184,51 +4647,51 @@ impl Lock {
                 .map(normalize_build_constraint)
                 .collect::<Result<_, _>>()?;
             if expected != actual {
-                return Ok(SatisfiesResult::MismatchedBuildConstraints(
-                    expected, actual,
+                return Ok(LockSatisfaction::Mismatch(
+                    LockSatisfactionError::MismatchedBuildConstraints(expected, actual),
                 ));
             }
         }
 
-        // Validate that the lockfile was generated with the dependency groups.
         {
-            let expected: BTreeMap<GroupName, BTreeSet<Requirement>> = dependency_groups
+            let expected = dependency_groups
                 .iter()
                 .filter(|(_, requirements)| !requirements.is_empty())
                 .map(|(group, requirements)| {
-                    Ok::<_, LockError>((
+                    Ok((
                         group.clone(),
-                        requirements
-                            .iter()
-                            .cloned()
-                            .map(|requirement| {
-                                normalize_requirement(requirement, root, &self.requires_python)
-                            })
-                            .collect::<Result<_, _>>()?,
+                        normalizer.requirements(requirements.iter().cloned())?,
                     ))
                 })
-                .collect::<Result<_, _>>()?;
-            let actual: BTreeMap<GroupName, BTreeSet<Requirement>> = self
+                .collect::<Result<BTreeMap<_, _>, LockError>>()?;
+            let actual = self
                 .manifest
                 .dependency_groups
                 .iter()
                 .filter(|(_, requirements)| !requirements.is_empty())
                 .map(|(group, requirements)| {
-                    Ok::<_, LockError>((
+                    Ok((
                         group.clone(),
-                        requirements
-                            .iter()
-                            .cloned()
-                            .map(|requirement| {
-                                normalize_requirement(requirement, root, &self.requires_python)
-                            })
-                            .collect::<Result<_, _>>()?,
+                        normalizer.requirements(requirements.iter().cloned())?,
                     ))
                 })
-                .collect::<Result<_, _>>()?;
+                .collect::<Result<BTreeMap<_, _>, LockError>>()?;
             if expected != actual {
-                return Ok(SatisfiesResult::MismatchedDependencyGroups(
-                    expected, actual,
+                return Ok(LockSatisfaction::Mismatch(
+                    LockSatisfactionError::MismatchedDependencyGroups(
+                        expected
+                            .into_iter()
+                            .map(|(group, requirements)| {
+                                (group, requirements.into_iter().collect())
+                            })
+                            .collect(),
+                        actual
+                            .into_iter()
+                            .map(|(group, requirements)| {
+                                (group, requirements.into_iter().collect())
+                            })
+                            .collect(),
+                    ),
                 ));
             }
         }
@@ -4237,45 +4700,57 @@ impl Lock {
         {
             let expected = dependency_metadata
                 .values()
+                .filter(|entry| filter.includes_metadata(entry))
                 .cloned()
                 .collect::<BTreeSet<_>>();
             let actual = &self.manifest.dependency_metadata;
             if expected != *actual {
-                return Ok(SatisfiesResult::MismatchedStaticMetadata(expected, actual));
+                return Ok(LockSatisfaction::Mismatch(
+                    LockSatisfactionError::MismatchedStaticMetadata(expected, actual.clone()),
+                ));
             }
         }
 
-        let dependency_overrides = if allow_missing_package_metadata {
-            Overrides::from_entries(normalized_overrides.into_iter().collect())
-                .map_err(LockErrorKind::InvalidScopedOverride)?
+        let modifiers = Overrides::from_entries(normalized_overrides).map(|overrides| {
+            DependencyModifiers::new(overrides, Excludes::from_entries(excludes.iter().cloned()))
+        });
+        // Skip the version check if a package-scoped override uses an unsupported source, such as
+        // a direct URL or a named index. Standard validation can still compare the package's
+        // current requirements with those saved in the lockfile. The `lock-without-metadata`
+        // preview needs the overrides to check the resolved dependencies, so return the error below.
+        if let Ok(modifiers) = &modifiers
+            && let Some(mismatch) = VersionChecker::check(
+                self,
+                packages,
+                dependency_metadata,
+                Constraints::from_requirements(normalized_constraints.iter().cloned()),
+                modifiers,
+            )
+        {
+            return Ok(LockSatisfaction::Mismatch(mismatch));
+        }
+
+        let dependency_modifiers = if allow_missing_package_metadata {
+            modifiers.map_err(LockErrorKind::InvalidScopedOverride)?
         } else {
-            Overrides::default()
-        };
-        let dependency_excludes = if allow_missing_package_metadata {
-            Excludes::from_entries(excludes.iter().cloned())
-        } else {
-            Excludes::default()
+            DependencyModifiers::default()
         };
         // Projectless workspace groups and scripts are root declarations, so apply only
         // global overrides and exclusions before using them for sources or validation.
-        let root_requirements = dependency_overrides
-            .apply_for_package(
-                None,
+        let root_requirements = dependency_modifiers
+            .apply(
+                DependencyModifierScope::Global,
                 requirements
                     .iter()
                     .chain(dependency_groups.values().flatten()),
             )
-            .filter(|requirement| {
-                !dependency_excludes.contains_for_package(None, &requirement.name)
-            })
             .collect::<Vec<_>>();
         let dependency_sources = if allow_missing_package_metadata {
             Box::pin(self.collect_dependency_sources(
                 normalized_constraints,
                 &root_requirements,
                 dependency_metadata,
-                &dependency_overrides,
-                &dependency_excludes,
+                &dependency_modifiers,
                 root,
                 tags,
                 markers,
@@ -4329,7 +4804,9 @@ impl Lock {
 
             let Some(root) = root else {
                 // The package is not in the lockfile, so it can't be satisfied.
-                return Ok(SatisfiesResult::MissingRoot(root_name.clone()));
+                return Ok(LockSatisfaction::Mismatch(
+                    LockSatisfactionError::MissingRoot(root_name.clone()),
+                ));
             };
 
             let package_index = self.by_id[&root.id];
@@ -4422,7 +4899,13 @@ impl Lock {
                                 .version
                                 .as_ref()
                                 .expect("version for registry source");
-                            return Ok(SatisfiesResult::MissingRemoteIndex(name, version, url));
+                            return Ok(LockSatisfaction::Mismatch(
+                                LockSatisfactionError::MissingRemoteIndex(
+                                    name.clone(),
+                                    (*version).clone(),
+                                    url.clone(),
+                                ),
+                            ));
                         }
                     }
                     RegistrySource::Path(path) => {
@@ -4433,7 +4916,13 @@ impl Lock {
                                 .version
                                 .as_ref()
                                 .expect("version for registry source");
-                            return Ok(SatisfiesResult::MissingLocalIndex(name, version, path));
+                            return Ok(LockSatisfaction::Mismatch(
+                                LockSatisfactionError::MissingLocalIndex(
+                                    name.clone(),
+                                    (*version).clone(),
+                                    path.to_path_buf(),
+                                ),
+                            ));
                         }
                     }
                 }
@@ -4449,11 +4938,13 @@ impl Lock {
                 && matches!(package.id.source, Source::Direct(..))
             {
                 if package.all_dependencies().next().is_some() {
-                    return Ok(SatisfiesResult::MismatchedPackageDependencies(
-                        &package.id.name,
-                        package.id.version.as_ref(),
-                        Vec::new(),
-                        &package.dependencies,
+                    return Ok(LockSatisfaction::Mismatch(
+                        LockSatisfactionError::MismatchedPackageDependencies(
+                            package.id.name.clone(),
+                            package.id.version.clone(),
+                            Vec::new(),
+                            package.dependencies.clone(),
+                        ),
                     ));
                 }
 
@@ -4465,9 +4956,7 @@ impl Lock {
             // Validating a direct URL package requires retrieving metadata from the remote
             // artifact. In offline mode, preserve the metadata captured in the lockfile rather
             // than requiring that artifact to already be present in the cache.
-            if matches!(&package.id.source, Source::Direct(..))
-                && database.client().unmanaged.connectivity().is_offline()
-            {
+            if matches!(&package.id.source, Source::Direct(..)) && database.client().is_offline() {
                 trace!(
                     "Skipping metadata validation for `{}` because its direct URL cannot be refreshed while offline",
                     package.id
@@ -4494,37 +4983,39 @@ impl Lock {
                     // If this local package has become dynamic, the locked package should
                     // no longer contain a version.
                     if metadata.dynamic {
-                        return Ok(SatisfiesResult::MismatchedDynamic(&package.id.name, false));
+                        return Ok(LockSatisfaction::Mismatch(
+                            LockSatisfactionError::ExpectedDynamicVersion(package.id.name.clone()),
+                        ));
                     }
 
                     if let Some(static_version) = static_version {
                         // Validate the static `version` metadata.
                         if static_version != *version {
-                            return Ok(SatisfiesResult::MismatchedVersion(
-                                &package.id.name,
-                                version.clone(),
-                                Some(static_version),
+                            return Ok(LockSatisfaction::Mismatch(
+                                LockSatisfactionError::MismatchedVersion(
+                                    package.id.name.clone(),
+                                    version.clone(),
+                                    static_version,
+                                ),
                             ));
                         }
 
                         // Validate the static `provides-extras` metadata.
-                        match self.satisfies_provides_extra(
+                        if let LockSatisfaction::Mismatch(mismatch) = self.satisfies_provides_extra(
                             &metadata.provides_extra,
                             package,
                             allow_missing_package_metadata,
                         ) {
-                            SatisfiesResult::Satisfied => {}
-                            result => return Ok(result),
+                            return Ok(LockSatisfaction::Mismatch(mismatch));
                         }
 
                         // Validate that the static requirements are unchanged.
-                        match self.satisfies_requires_dist(
+                        if let LockSatisfaction::Mismatch(mismatch) = self.satisfies_requires_dist(
                             metadata.requires_dist,
                             &metadata.provides_extra,
                             metadata.dependency_groups,
                             &dependency_sources,
-                            &dependency_overrides,
-                            &dependency_excludes,
+                            &dependency_modifiers,
                             requires_python.as_ref(),
                             Some(version),
                             package,
@@ -4534,9 +5025,9 @@ impl Lock {
                             root,
                             allow_missing_package_metadata,
                         )? {
-                            SatisfiesResult::Satisfied => true,
-                            result => return Ok(result),
+                            return Ok(LockSatisfaction::Mismatch(mismatch));
                         }
+                        true
                     } else {
                         false
                     }
@@ -4562,36 +5053,38 @@ impl Lock {
                     // If this is a local package, validate that it hasn't become dynamic (in which
                     // case, we'd expect the version to be omitted).
                     if package.id.source.is_source_tree() && metadata.dynamic {
-                        return Ok(SatisfiesResult::MismatchedDynamic(&package.id.name, false));
+                        return Ok(LockSatisfaction::Mismatch(
+                            LockSatisfactionError::ExpectedDynamicVersion(package.id.name.clone()),
+                        ));
                     }
 
                     // Validate the `version` metadata.
                     if metadata.version != *version {
-                        return Ok(SatisfiesResult::MismatchedVersion(
-                            &package.id.name,
-                            version.clone(),
-                            Some(metadata.version.clone()),
+                        return Ok(LockSatisfaction::Mismatch(
+                            LockSatisfactionError::MismatchedVersion(
+                                package.id.name.clone(),
+                                version.clone(),
+                                metadata.version.clone(),
+                            ),
                         ));
                     }
 
                     // Validate the `provides-extras` metadata.
-                    match self.satisfies_provides_extra(
+                    if let LockSatisfaction::Mismatch(mismatch) = self.satisfies_provides_extra(
                         &metadata.provides_extra,
                         package,
                         allow_missing_package_metadata,
                     ) {
-                        SatisfiesResult::Satisfied => {}
-                        result => return Ok(result),
+                        return Ok(LockSatisfaction::Mismatch(mismatch));
                     }
 
                     // Validate that the requirements are unchanged.
-                    match self.satisfies_requires_dist(
+                    if let LockSatisfaction::Mismatch(mismatch) = self.satisfies_requires_dist(
                         metadata.requires_dist,
                         &metadata.provides_extra,
                         metadata.dependency_groups,
                         &dependency_sources,
-                        &dependency_overrides,
-                        &dependency_excludes,
+                        &dependency_modifiers,
                         metadata.requires_python.as_ref(),
                         Some(&metadata.version),
                         package,
@@ -4601,8 +5094,7 @@ impl Lock {
                         root,
                         allow_missing_package_metadata,
                     )? {
-                        SatisfiesResult::Satisfied => {}
-                        result => return Ok(result),
+                        return Ok(LockSatisfaction::Mismatch(mismatch));
                     }
                 }
             } else if let Some(source_tree) = package.id.source.as_source_tree() {
@@ -4615,9 +5107,7 @@ impl Lock {
                 // even if the version is dynamic, we can still extract the requirements without
                 // performing a build, unlike in the database where we typically construct a "complete"
                 // metadata object.
-                let metadata = if dependency_overrides.has_scoped_package(&package.id.name)
-                    || dependency_excludes.has_scoped_package(&package.id.name)
-                {
+                let metadata = if dependency_modifiers.has_scoped_package(&package.id.name) {
                     // Package-scoped rules depend on the actual dynamic version, which is only
                     // available from the built distribution metadata.
                     None
@@ -4644,7 +5134,7 @@ impl Lock {
                     }
 
                     // Validate that the extras are unchanged.
-                    if let SatisfiesResult::Satisfied = self.satisfies_provides_extra(
+                    if let LockSatisfaction::Satisfied = self.satisfies_provides_extra(
                         &metadata.provides_extra,
                         package,
                         allow_missing_package_metadata,
@@ -4661,8 +5151,7 @@ impl Lock {
                         &metadata.provides_extra,
                         metadata.dependency_groups,
                         &dependency_sources,
-                        &dependency_overrides,
-                        &dependency_excludes,
+                        &dependency_modifiers,
                         requires_python.as_ref(),
                         None,
                         package,
@@ -4672,10 +5161,10 @@ impl Lock {
                         root,
                         allow_missing_package_metadata,
                     ) {
-                        Ok(SatisfiesResult::Satisfied) => {
+                        Ok(LockSatisfaction::Satisfied) => {
                             debug!("Static `requires-dist` for `{}` is up-to-date", package.id);
                         },
-                        Ok(..) => {
+                        Ok(LockSatisfaction::Mismatch(_)) => {
                             debug!("Static `requires-dist` for `{}` is out-of-date; falling back to distribution database", package.id);
                             return false;
                         },
@@ -4708,27 +5197,27 @@ impl Lock {
 
                     // Validate that the package is still dynamic.
                     if !metadata.dynamic {
-                        return Ok(SatisfiesResult::MismatchedDynamic(&package.id.name, true));
+                        return Ok(LockSatisfaction::Mismatch(
+                            LockSatisfactionError::ExpectedStaticVersion(package.id.name.clone()),
+                        ));
                     }
 
                     // Validate that the extras are unchanged.
-                    match self.satisfies_provides_extra(
+                    if let LockSatisfaction::Mismatch(mismatch) = self.satisfies_provides_extra(
                         &metadata.provides_extra,
                         package,
                         allow_missing_package_metadata,
                     ) {
-                        SatisfiesResult::Satisfied => {}
-                        result => return Ok(result),
+                        return Ok(LockSatisfaction::Mismatch(mismatch));
                     }
 
                     // Validate that the requirements are unchanged.
-                    match self.satisfies_requires_dist(
+                    if let LockSatisfaction::Mismatch(mismatch) = self.satisfies_requires_dist(
                         metadata.requires_dist,
                         &metadata.provides_extra,
                         metadata.dependency_groups,
                         &dependency_sources,
-                        &dependency_overrides,
-                        &dependency_excludes,
+                        &dependency_modifiers,
                         metadata.requires_python.as_ref(),
                         Some(&metadata.version),
                         package,
@@ -4738,12 +5227,13 @@ impl Lock {
                         root,
                         allow_missing_package_metadata,
                     )? {
-                        SatisfiesResult::Satisfied => {}
-                        result => return Ok(result),
+                        return Ok(LockSatisfaction::Mismatch(mismatch));
                     }
                 }
             } else {
-                return Ok(SatisfiesResult::MissingVersion(&package.id.name));
+                return Ok(LockSatisfaction::Mismatch(
+                    LockSatisfactionError::MissingVersion(package.id.name.clone()),
+                ));
             }
 
             // An empty extra has no edge of its own, so revisit packages when a later
@@ -4766,7 +5256,7 @@ impl Lock {
             }
         }
 
-        Ok(SatisfiesResult::Satisfied)
+        Ok(LockSatisfaction::Satisfied)
     }
 
     /// Return whether an authorized direct source selects this package in the active context.
@@ -4836,26 +5326,17 @@ impl Lock {
 
     /// Apply dependency policies before flattening recursive self-requirements.
     ///
-    /// Groups use only global overrides and are not flattened, but exclusions still use the
-    /// owning package's resolved version.
+    /// Dependency groups can depend on the parent package and keep those dependencies as edges.
     fn preprocess_requirements(
         package_name: &PackageName,
         package_version: Option<&Version>,
         requirements: &[Requirement],
         context: DependencyContext<'_>,
-        overrides: &Overrides,
-        excludes: &Excludes,
+        modifiers: &DependencyModifiers,
     ) -> Vec<Requirement> {
-        let package_context = package_version.map(|version| (package_name, version));
-        let override_context = match context {
-            DependencyContext::Group(_) => None,
-            DependencyContext::Production | DependencyContext::Extra(_) => package_context,
-        };
-        let requirements = overrides
-            .apply_for_package(override_context, requirements)
-            .filter(|requirement| {
-                !excludes.contains_for_package(package_context, &requirement.name)
-            })
+        let scope = context.modifier_scope(package_name, package_version);
+        let requirements = modifiers
+            .apply(scope, requirements)
             .map(Cow::into_owned)
             .collect::<Box<[_]>>();
 
@@ -4877,8 +5358,7 @@ impl Lock {
         requirements: &[Requirement],
         group: Option<&GroupName>,
         package_markers: &PackageMarkers<'_>,
-        dependency_overrides: &Overrides,
-        dependency_excludes: &Excludes,
+        dependency_modifiers: &DependencyModifiers,
         root: &Path,
         source_requirements: &mut BTreeSet<Requirement>,
         pending_sources: &mut Vec<Requirement>,
@@ -4889,43 +5369,27 @@ impl Lock {
         // A reachable provider shares its sources across environments. Only its conflict
         // selections constrain where those sources can apply.
         let package_marker = package_marker.only_extras();
+        let context = if let Some(group) = group {
+            DependencyContext::Group(group)
+        } else {
+            DependencyContext::Production
+        };
         let requirements = Self::preprocess_requirements(
             &package.id.name,
             package_version,
             requirements,
-            group
-                .map(DependencyContext::Group)
-                .unwrap_or(DependencyContext::Production),
-            dependency_overrides,
-            dependency_excludes,
+            context,
+            dependency_modifiers,
         );
 
         for requirement in requirements {
-            let requirement_marker = if let Some(group) = group {
-                let context = DependencyContext::Group(group);
-                package_marker
-                    .and(context.conflict_marker(&package.id.name, &self.conflicts))
-                    .and(context.requirement_marker(requirement.marker))
-            } else {
-                let production_marker =
-                    DependencyContext::Production.requirement_marker(requirement.marker);
-                let mut requirement_marker = package_marker
-                    .and(
-                        DependencyContext::Production
-                            .conflict_marker(&package.id.name, &self.conflicts),
-                    )
-                    .and(production_marker);
-                for extra in package.optional_dependencies.keys() {
-                    let Some(extra_marker) = package_markers.get_extra(&package.id, extra) else {
-                        continue;
-                    };
-                    let marker =
-                        DependencyContext::Extra(extra).requirement_marker(requirement.marker);
-                    requirement_marker =
-                        requirement_marker.or(extra_marker.only_extras().and(marker));
-                }
-                requirement_marker
-            };
+            let requirement_marker = package_markers.source_requirement_marker(
+                package,
+                package_marker,
+                context,
+                requirement.marker,
+                &self.conflicts,
+            );
 
             // Registry requirements do not select a reusable direct source.
             if requirement_marker.is_false()
@@ -4949,8 +5413,7 @@ impl Lock {
         reachability: &mut DependencySourceReachability<'lock>,
         source_requirements: &BTreeSet<Requirement>,
         dependency_metadata: &DependencyMetadata,
-        dependency_overrides: &Overrides,
-        dependency_excludes: &Excludes,
+        dependency_modifiers: &DependencyModifiers,
         root: &Path,
         tags: &Tags,
         markers: &MarkerEnvironment,
@@ -4996,8 +5459,7 @@ impl Lock {
                     && metadata
                         .as_ref()
                         .is_none_or(|metadata| metadata.version.is_none())
-                    && (dependency_overrides.has_scoped_package(&package.id.name)
-                        || dependency_excludes.has_scoped_package(&package.id.name))
+                    && dependency_modifiers.has_scoped_package(&package.id.name)
                 {
                     // Scoped rules need the resolved version before this authorized tree can
                     // expose any dependency sources.
@@ -5095,8 +5557,7 @@ impl Lock {
                         version.as_ref(),
                         &requirements,
                         requirement_context,
-                        dependency_overrides,
-                        dependency_excludes,
+                        dependency_modifiers,
                     );
                     for requirement in requirements {
                         let requirement_marker =
@@ -5276,8 +5737,7 @@ impl Lock {
         mut source_requirements: BTreeSet<Requirement>,
         root_requirements: &[Cow<'_, Requirement>],
         dependency_metadata: &DependencyMetadata,
-        dependency_overrides: &Overrides,
-        dependency_excludes: &Excludes,
+        dependency_modifiers: &DependencyModifiers,
         root: &Path,
         tags: &Tags,
         markers: &MarkerEnvironment,
@@ -5289,13 +5749,16 @@ impl Lock {
     ) -> Result<DependencySources<'_>, LockError> {
         // Global URL overrides authorize sources and replace competing URL constraints.
         // Scoped overrides cannot grant this privilege, and excluded packages stay inactive.
-        let global_source_overrides = dependency_overrides
-            .global_requirements()
-            .filter(|requirement| {
-                !matches!(requirement.source, RequirementSource::Registry { .. })
-                    && !dependency_excludes.contains(&requirement.name)
+        let global_source_overrides = dependency_modifiers
+            .global_overrides()
+            .filter(|requirement| !matches!(requirement.source, RequirementSource::Registry { .. }))
+            .filter_map(|requirement| {
+                let marker = requirement.marker.resolve_dependency_variants()?;
+                Some(Requirement {
+                    marker,
+                    ..requirement.clone()
+                })
             })
-            .cloned()
             .collect::<Vec<_>>();
         if !global_source_overrides.is_empty() {
             source_requirements.retain(|requirement| {
@@ -5377,8 +5840,7 @@ impl Lock {
             &mut reachability,
             &source_candidates,
             dependency_metadata,
-            dependency_overrides,
-            dependency_excludes,
+            dependency_modifiers,
             root,
             tags,
             markers,
@@ -5500,8 +5962,7 @@ impl Lock {
                         &mut reachability,
                         &source_candidates,
                         dependency_metadata,
-                        dependency_overrides,
-                        dependency_excludes,
+                        dependency_modifiers,
                         root,
                         tags,
                         markers,
@@ -5629,8 +6090,7 @@ impl Lock {
                 &direct_requirements,
                 None,
                 &reachability.package_markers,
-                dependency_overrides,
-                dependency_excludes,
+                dependency_modifiers,
                 root,
                 &mut source_requirements,
                 &mut pending_sources,
@@ -5644,8 +6104,7 @@ impl Lock {
                     &requirements,
                     Some(&group),
                     &reachability.package_markers,
-                    dependency_overrides,
-                    dependency_excludes,
+                    dependency_modifiers,
                     root,
                     &mut source_requirements,
                     &mut pending_sources,
@@ -5671,19 +6130,33 @@ impl Lock {
         index: &DistributionMetadataIndex,
         database: &DistributionDatabase<'_, Context>,
     ) -> Result<DistributionMetadata, LockError> {
+        let first_party = match &package.id.source {
+            Source::Editable(path) | Source::Directory(path)
+                if database.is_first_party(&package.id.name, &root.join(path)) =>
+            {
+                FirstParty::Yes
+            }
+            Source::Editable(_)
+            | Source::Directory(_)
+            | Source::Virtual(_)
+            | Source::Path(_)
+            | Source::Direct(..)
+            | Source::Git(..)
+            | Source::Registry(_) => FirstParty::No,
+        };
         let HashedDist { dist, hashes } = package.to_dist(
             root,
             TagPolicy::Preferred(tags),
             build_options,
             markers,
-            FirstParty::No,
+            first_party,
         )?;
         let locked_hashes = match (&package.id.source, &dist) {
             (Source::Direct(..) | Source::Path(_), Dist::Source(_)) if !hashes.is_empty() => {
-                Some(HashValidation::All(hashes.as_slice()))
+                Some(ExpectedHashes::all(hashes.as_slice()))
             }
             (Source::Registry(_), Dist::Source(_)) if !hashes.is_empty() => {
-                Some(HashValidation::Any(hashes.as_slice()))
+                Some(ExpectedHashes::any(hashes.as_slice()))
             }
             _ => None,
         };
@@ -5694,19 +6167,20 @@ impl Lock {
             } else {
                 None
             }
-        }) && locked_hashes.is_none_or(|validation| {
-            ArchiveHashPolicy::from(validation).matches(archive.hashes.as_slice())
-        }) {
+        }) && locked_hashes
+            .as_ref()
+            .is_none_or(|expected| expected.matches(archive.hashes.as_slice()))
+        {
             return Ok(archive.metadata.clone());
         }
 
-        let metadata_hashes = if let Some(validation) = locked_hashes {
-            MetadataHashPolicy {
-                collection: hasher.collection(),
-                validation,
+        let metadata_hashes = if let Some(expected) = locked_hashes {
+            ArchiveHashOptions {
+                output: hasher.output(),
+                expected,
             }
         } else {
-            hasher.metadata_policy(&dist)
+            hasher.hash_options_for_metadata(&dist)
         };
         let archive = database
             .get_or_build_wheel_metadata(&dist, metadata_hashes)
@@ -5832,11 +6306,11 @@ impl<'lock> Auditable<'lock> {
     /// packages, deduplicated by `(name, index URL)`. Non-registry sources
     /// (Git, direct URL, path, editable) are excluded.
     pub fn projects(&self, root: &Path) -> Result<Vec<(&'lock PackageName, IndexUrl)>, LockError> {
-        let mut seen: FxHashSet<(&PackageName, String)> = FxHashSet::default();
+        let mut seen: FxHashSet<(&PackageName, IndexUrl)> = FxHashSet::default();
         let mut projects: Vec<(&PackageName, IndexUrl)> = Vec::with_capacity(self.packages.len());
         for (package, _version) in &self.packages {
             if let Some(index) = package.index(root)?
-                && seen.insert((package.name(), index.url().to_string()))
+                && seen.insert((package.name(), index.clone()))
             {
                 projects.push((package.name(), index));
             }
@@ -5863,80 +6337,445 @@ impl<'tags> TagPolicy<'tags> {
     }
 }
 
-/// The result of checking if a lockfile satisfies a set of requirements.
+/// Whether a lockfile satisfies the workspace requirements.
 #[derive(Debug)]
-pub enum SatisfiesResult<'lock> {
-    /// The lockfile satisfies the requirements.
+pub enum LockSatisfaction {
+    /// The lockfile satisfies the workspace requirements.
     Satisfied,
+    /// The lockfile does not satisfy the workspace requirements.
+    Mismatch(LockSatisfactionError),
+}
+
+/// A reason why the lockfile does not satisfy the workspace requirements.
+#[derive(Debug, thiserror::Error)]
+pub enum LockSatisfactionError {
     /// The lockfile uses a different set of workspace members.
-    MismatchedMembers(BTreeSet<PackageName>, &'lock BTreeSet<PackageName>),
-    /// A workspace member switched from virtual to non-virtual or vice versa.
-    MismatchedVirtual(PackageName, bool),
-    /// A workspace member switched from editable to non-editable or vice versa.
-    MismatchedEditable(PackageName, bool),
-    /// A source tree switched from dynamic to non-dynamic or vice versa.
-    MismatchedDynamic(&'lock PackageName, bool),
-    /// The lockfile uses a different set of version for its workspace members.
-    MismatchedVersion(&'lock PackageName, Version, Option<Version>),
+    #[error("Workspace members {}", set_difference(.0, .1))]
+    MismatchedMembers(BTreeSet<PackageName>, BTreeSet<PackageName>),
+    /// The lockfile records different default groups for workspace members.
+    #[error("Default groups differ for workspace members: {}", changed_keys(.0, .1))]
+    MismatchedMemberDefaultGroups(
+        BTreeMap<PackageName, DefaultGroups>,
+        BTreeMap<PackageName, DefaultGroups>,
+    ),
+    /// The lockfile records different dependency group metadata for the workspace root.
+    #[error("Workspace dependency group metadata differs for: {}", changed_keys(.0, .1))]
+    MismatchedWorkspaceGroupMetadata(
+        BTreeMap<GroupName, GroupMetadata>,
+        BTreeMap<GroupName, GroupMetadata>,
+    ),
+    /// The lockfile records different default groups for a non-project workspace root.
+    #[error(
+        "Workspace default groups changed from {} to {}",
+        default_groups(.1),
+        default_groups(.0),
+    )]
+    MismatchedWorkspaceDefaultGroups(DefaultGroups, DefaultGroups),
+    /// The lockfile records different dependency group metadata.
+    #[error("Dependency group metadata differs for workspace members: {}", changed_keys(.0, .1))]
+    MismatchedMemberGroupMetadata(
+        BTreeMap<PackageName, BTreeMap<GroupName, GroupMetadata>>,
+        BTreeMap<PackageName, BTreeMap<GroupName, GroupMetadata>>,
+    ),
+    /// A workspace member should be virtual.
+    #[error("Workspace member `{name}` is expected to be virtual", name = .0.cyan())]
+    ExpectedVirtual(PackageName),
+    /// A workspace member should no longer be virtual.
+    #[error("Workspace member `{name}` is no longer virtual", name = .0.cyan())]
+    UnexpectedVirtual(PackageName),
+    /// A workspace member should be editable.
+    #[error("Workspace member `{name}` is expected to be editable", name = .0.cyan())]
+    ExpectedEditable(PackageName),
+    /// A workspace member should no longer be editable.
+    #[error("Workspace member `{name}` is no longer editable", name = .0.cyan())]
+    UnexpectedEditable(PackageName),
+    /// A source tree should have a static version.
+    #[error("Package `{name}` is expected to have a static version", name = .0.cyan())]
+    ExpectedStaticVersion(PackageName),
+    /// A source tree should have a dynamic version.
+    #[error("Package `{name}` is expected to have a dynamic version", name = .0.cyan())]
+    ExpectedDynamicVersion(PackageName),
+    /// A workspace member has a different version.
+    #[error(
+        "Package `{name}` has version `{current}`, but the lockfile records `{locked}`",
+        name = .0.cyan(), current = .2.cyan(), locked = .1.cyan(),
+    )]
+    MismatchedVersion(PackageName, Version, Version),
     /// The lockfile uses a different set of requirements.
+    #[error("Requirements {}", set_difference(.0, .1))]
     MismatchedRequirements(BTreeSet<Requirement>, BTreeSet<Requirement>),
     /// The lockfile uses a different set of constraints.
+    #[error("Constraints {}", set_difference(.0, .1))]
     MismatchedConstraints(BTreeSet<Requirement>, BTreeSet<Requirement>),
     /// The lockfile uses a different set of overrides.
+    #[error("Dependency overrides {}", override_difference(.0, .1))]
     MismatchedOverrides(
         BTreeSet<Override<Requirement>>,
         BTreeSet<Override<Requirement>>,
     ),
     /// The lockfile uses a different set of excludes.
+    #[error("{}", exclusion_difference(.0, .1))]
     MismatchedExcludes(BTreeSet<ExcludeDependency>, BTreeSet<ExcludeDependency>),
     /// The lockfile uses a different set of build constraints.
+    #[error("Build constraints {}", build_constraint_difference(.0, .1))]
     MismatchedBuildConstraints(
         BTreeSet<NameRequirementSpecification>,
         BTreeSet<NameRequirementSpecification>,
     ),
     /// The lockfile uses a different set of dependency groups.
+    #[error("{}", dependency_group_changes(None, .0, .1))]
     MismatchedDependencyGroups(
         BTreeMap<GroupName, BTreeSet<Requirement>>,
         BTreeMap<GroupName, BTreeSet<Requirement>>,
     ),
     /// The lockfile uses different static metadata.
-    MismatchedStaticMetadata(BTreeSet<StaticMetadata>, &'lock BTreeSet<StaticMetadata>),
+    #[error("Configured dependency metadata entries {}", metadata_difference(.0, .1))]
+    MismatchedStaticMetadata(BTreeSet<StaticMetadata>, BTreeSet<StaticMetadata>),
     /// The lockfile is missing a workspace member.
+    #[error("Workspace member `{name}` is missing from the lockfile", name = .0.cyan())]
     MissingRoot(PackageName),
     /// The lockfile referenced a remote index that was not provided
-    MissingRemoteIndex(&'lock PackageName, &'lock Version, &'lock UrlString),
+    #[error(
+        "The index for locked package `{package}` is no longer configured: {index}",
+        package = package_label(.0, Some(.1)).cyan(),
+        index = remote_index_label(.2).cyan(),
+    )]
+    MissingRemoteIndex(PackageName, Version, UrlString),
     /// The lockfile referenced a local index that was not provided
-    MissingLocalIndex(&'lock PackageName, &'lock Version, &'lock Path),
+    #[error(
+        "The index for locked package `{package}` is no longer configured: {index}",
+        package = package_label(.0, Some(.1)).cyan(),
+        index = .2.simplified_display().cyan(),
+    )]
+    MissingLocalIndex(PackageName, Version, PathBuf),
     /// A package in the lockfile contains different `requires-dist` metadata than expected.
+    #[error(
+        "Requirements for `{}` {}",
+        package_label(.0, .1.as_ref()).cyan(),
+        set_difference(.2, .3),
+    )]
     MismatchedPackageRequirements(
-        &'lock PackageName,
-        Option<&'lock Version>,
+        PackageName,
+        Option<Version>,
         BTreeSet<Requirement>,
         BTreeSet<Requirement>,
     ),
+    /// A locked dependency version violates a declared specifier.
+    #[error(
+        "Locked `{}` does not satisfy `{}`.",
+        package_label(.0, Some(.1)).cyan(),
+        .2.cyan(),
+    )]
+    MismatchedDependencyVersion(PackageName, Version, VersionSpecifiers),
+    /// Two locked packages with the same name can be selected together.
+    #[error("{0}")]
+    ConflictingDependencySelections(Box<DependencySelectionConflict>),
     /// Refreshed declarations regenerate different resolved dependency edges.
+    #[error(
+        "Resolved dependencies for `{}` {}",
+        package_label(.0, .1.as_ref()).cyan(),
+        dependency_difference(.2, .3),
+    )]
     MismatchedPackageDependencies(
-        &'lock PackageName,
-        Option<&'lock Version>,
+        PackageName,
+        Option<Version>,
         Vec<Dependency>,
-        &'lock [Dependency],
+        Vec<Dependency>,
     ),
     /// A package in the lockfile contains different `provides-extra` metadata than expected.
+    #[error(
+        "Provided extras for `{}` {}",
+        package_label(.0, .1.as_ref()).cyan(),
+        set_difference(.2, .3),
+    )]
     MismatchedPackageProvidesExtra(
-        &'lock PackageName,
-        Option<&'lock Version>,
+        PackageName,
+        Option<Version>,
         BTreeSet<ExtraName>,
-        BTreeSet<&'lock ExtraName>,
+        BTreeSet<ExtraName>,
     ),
     /// A package in the lockfile contains different `dependency-groups` metadata than expected.
+    #[error("{}", dependency_group_changes(Some(&package_label(.0, .1.as_ref())), .2, .3))]
     MismatchedPackageDependencyGroups(
-        &'lock PackageName,
-        Option<&'lock Version>,
+        PackageName,
+        Option<Version>,
         BTreeMap<GroupName, BTreeSet<Requirement>>,
         BTreeMap<GroupName, BTreeSet<Requirement>>,
     ),
     /// The lockfile is missing a version.
-    MissingVersion(&'lock PackageName),
+    #[error("Package `{name}` is missing a locked version", name = .0.cyan())]
+    MissingVersion(PackageName),
+}
+
+/// Two distinct locked packages with the same name that can be selected together.
+pub struct DependencySelectionConflict {
+    first: PackageId,
+    second: PackageId,
+}
+
+impl Display for DependencySelectionConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Locked packages `{}` and `{}` can be selected together.",
+            selection_label(&self.first).cyan(),
+            selection_label(&self.second).cyan(),
+        )
+    }
+}
+
+impl Debug for DependencySelectionConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DependencySelectionConflict")
+            .field("first", &selection_label(&self.first))
+            .field("second", &selection_label(&self.second))
+            .finish()
+    }
+}
+
+fn override_difference(
+    requested: &BTreeSet<Override<Requirement>>,
+    locked: &BTreeSet<Override<Requirement>>,
+) -> String {
+    formatted_set_difference(requested, locked, |item| match item {
+        Override::Requirement(requirement) => requirement.to_string(),
+        Override::Package(package) if package.dependencies.is_empty() => {
+            format!("{}: []", package.package.name())
+        }
+        Override::Package(package) => format!(
+            "{}: {}",
+            package.package.name(),
+            package
+                .dependencies
+                .iter()
+                .map(ToString::to_string)
+                .join(", ")
+        ),
+    })
+}
+
+fn exclusion_difference(
+    requested: &BTreeSet<ExcludeDependency>,
+    locked: &BTreeSet<ExcludeDependency>,
+) -> String {
+    if let (Ok(ExcludeDependency::Package(new)), Ok(ExcludeDependency::Package(old))) = (
+        requested.difference(locked).exactly_one(),
+        locked.difference(requested).exactly_one(),
+    ) && (new.package(), new.version()) == (old.package(), old.version())
+    {
+        let parent = package_label(new.package(), new.version());
+        let new = new.dependencies().iter().collect::<BTreeSet<_>>();
+        let old = old.dependencies().iter().collect::<BTreeSet<_>>();
+        if let Ok(name) = new.symmetric_difference(&old).exactly_one() {
+            let when = if new.contains(name) {
+                "now"
+            } else {
+                "no longer"
+            };
+            return format!(
+                "Dependency `{}` is {when} excluded from `{}`",
+                name.cyan(),
+                parent.cyan()
+            );
+        }
+        return format!(
+            "Dependency exclusions for `{}` {}",
+            parent.cyan(),
+            set_difference(&new, &old)
+        );
+    }
+
+    let difference = formatted_set_difference(requested, locked, |item| match item {
+        ExcludeDependency::Dependency(name) => name.to_string(),
+        ExcludeDependency::Package(package) => format!(
+            "{}: [{}]",
+            package_label(package.package(), package.version()),
+            package.dependencies().iter().join(", ")
+        ),
+    });
+    format!("Dependency exclusions {difference}")
+}
+
+fn build_constraint_difference(
+    requested: &BTreeSet<NameRequirementSpecification>,
+    locked: &BTreeSet<NameRequirementSpecification>,
+) -> String {
+    formatted_set_difference(requested, locked, |item| {
+        if item.hashes.is_empty() {
+            item.requirement.to_string()
+        } else {
+            format!("{} ({})", item.requirement, item.hashes.join(", "))
+        }
+    })
+}
+
+fn metadata_difference(
+    requested: &BTreeSet<StaticMetadata>,
+    locked: &BTreeSet<StaticMetadata>,
+) -> String {
+    formatted_set_difference(requested, locked, |item| {
+        package_label(&item.name, item.version.as_ref())
+    })
+}
+
+fn dependency_difference(requested: &[Dependency], locked: &[Dependency]) -> String {
+    set_difference(&requested.iter().collect(), &locked.iter().collect())
+}
+
+fn set_difference<T: Ord + Display>(requested: &BTreeSet<T>, locked: &BTreeSet<T>) -> String {
+    formatted_set_difference(requested, locked, ToString::to_string)
+}
+
+fn formatted_set_difference<T: Ord>(
+    requested: &BTreeSet<T>,
+    locked: &BTreeSet<T>,
+    format: impl Fn(&T) -> String,
+) -> String {
+    let added = requested
+        .difference(locked)
+        .map(&format)
+        .collect::<BTreeSet<_>>();
+    let removed = locked
+        .difference(requested)
+        .map(format)
+        .collect::<BTreeSet<_>>();
+    if let (Some(current), Some(previous)) = (
+        added.iter().exactly_one().ok(),
+        removed.iter().exactly_one().ok(),
+    ) && current != previous
+    {
+        return format!("changed from `{}` to `{}`", previous.cyan(), current.cyan());
+    }
+
+    let changed = added.intersection(&removed).collect::<Vec<_>>();
+    let mut message = String::from("differ");
+    let differences = [
+        ("added", added.difference(&removed).collect::<Vec<_>>()),
+        ("removed", removed.difference(&added).collect()),
+        ("changed", changed),
+    ];
+    let mut differences = differences
+        .into_iter()
+        .filter(|(_, items)| !items.is_empty())
+        .peekable();
+    while let Some((description, items)) = differences.next() {
+        let _ = write!(
+            message,
+            "; {description}: {}",
+            format_mismatch_values(
+                items.into_iter().map(String::as_str),
+                differences.peek().is_none()
+            )
+        );
+    }
+    message
+}
+
+/// Describe each group change relative to the lockfile, including groups added or removed
+/// without any dependencies.
+fn dependency_group_changes<V: PartialEq>(
+    package: Option<&str>,
+    requested: &BTreeMap<GroupName, V>,
+    locked: &BTreeMap<GroupName, V>,
+) -> String {
+    requested
+        .keys()
+        .merge(locked.keys())
+        .dedup()
+        .filter_map(|group| {
+            let (change, preposition) = match (requested.get(group), locked.get(group)) {
+                (Some(_), None) => ("was added", "to"),
+                (None, Some(_)) => ("was removed", "from"),
+                (Some(new), Some(old)) if new != old => ("changed", "in"),
+                (Some(_), Some(_)) | (None, None) => return None,
+            };
+            let mut message = format!("Dependency group `{}` {change}", group.cyan());
+            if let Some(package) = package {
+                let _ = write!(message, " {preposition} `{}`", package.cyan());
+            }
+            Some(message)
+        })
+        .join("\n")
+}
+
+fn changed_keys<K: Ord + Display, V: PartialEq>(
+    requested: &BTreeMap<K, V>,
+    locked: &BTreeMap<K, V>,
+) -> String {
+    let keys = requested
+        .keys()
+        .chain(locked.keys())
+        .filter(|key| requested.get(*key) != locked.get(*key))
+        .map(ToString::to_string)
+        .collect::<BTreeSet<_>>();
+    format_mismatch_values(keys.iter().map(String::as_str), true)
+}
+
+/// Format the literals following a colon in a lock mismatch diagnostic.
+///
+/// CLI style omits backticks for a single value at the end of a message. Keep
+/// them when more text follows, for multiple values, or to expose trailing whitespace.
+fn format_mismatch_values<'a>(values: impl Iterator<Item = &'a str>, ends_message: bool) -> String {
+    let values = values.collect::<Vec<_>>();
+    if ends_message
+        && let [value] = values.as_slice()
+        && value.trim_end() == *value
+    {
+        value.cyan().to_string()
+    } else {
+        values
+            .into_iter()
+            .map(|value| format!("`{}`", value.cyan()))
+            .join(", ")
+    }
+}
+
+fn default_groups(groups: &DefaultGroups) -> String {
+    match groups {
+        DefaultGroups::All => "all groups".to_string(),
+        DefaultGroups::List(groups) => match groups.as_slice() {
+            [] => "no groups".to_string(),
+            [group] => format!("the `{}` group", group.cyan()),
+            groups => format!(
+                "the groups {}",
+                groups
+                    .iter()
+                    .map(|group| format!("`{}`", group.cyan()))
+                    .join(", ")
+            ),
+        },
+    }
+}
+
+fn remote_index_label(index: &UrlString) -> String {
+    index
+        .to_url()
+        .map_or_else(|_| "invalid URL".to_string(), |url| format!("<{url}>"))
+}
+
+fn package_label(name: &PackageName, version: Option<&Version>) -> String {
+    version.map_or_else(|| name.to_string(), |version| format!("{name}=={version}"))
+}
+
+/// Use [`SafeUrl`]'s credential redaction and omit URL queries from conflict diagnostics.
+fn selection_label(id: &PackageId) -> String {
+    let url = match &id.source {
+        Source::Registry(RegistrySource::Url(url))
+        | Source::Direct(url, _)
+        | Source::Git(url, _) => url,
+        Source::Registry(RegistrySource::Path(_))
+        | Source::Path(_)
+        | Source::Directory(_)
+        | Source::Editable(_)
+        | Source::Virtual(_) => return id.to_string(),
+    };
+    let name = package_label(&id.name, id.version.as_ref());
+    let kind = id.source.name();
+    let Ok(mut url) = url.to_url() else {
+        return format!("{name} @ {kind}");
+    };
+    url.set_query(None);
+    format!("{name} @ {kind}+{url}")
 }
 
 /// We discard the lockfile if these options match.
@@ -6024,7 +6863,7 @@ impl From<ExcludeNewerWire> for ExcludeNewer {
 impl From<ExcludeNewer> for ExcludeNewerWire {
     fn from(exclude_newer: ExcludeNewer) -> Self {
         let (timestamp, span) = match exclude_newer.global {
-            Some(ExcludeNewerValue::Absolute(timestamp)) => (Some(timestamp), None),
+            Some(value @ ExcludeNewerValue::Absolute(_)) => (Some(value.timestamp()), None),
             Some(ExcludeNewerValue::Relative(span)) => (None, Some(span)),
             None => (None, None),
         };
@@ -6042,6 +6881,12 @@ pub struct ResolverManifest {
     /// The workspace members included in the lockfile.
     #[serde(default)]
     members: BTreeSet<PackageName>,
+    /// Default dependency groups for a workspace root without a `[project]` table.
+    #[serde(default)]
+    default_groups: Option<DefaultGroups>,
+    /// The effective Python requirements of the root's dependency groups.
+    #[serde(default)]
+    group_requires_python: BTreeMap<GroupName, GroupMetadata>,
     /// The requirements provided to the resolver, exclusive of the workspace members.
     ///
     /// These are requirements that are attached to the project, but not to any of its
@@ -6072,6 +6917,55 @@ pub struct ResolverManifest {
     dependency_metadata: BTreeSet<StaticMetadata>,
 }
 
+/// Omit entries equivalent to the implicit `dev` default.
+fn nonstandard_member_default_groups(
+    mut groups: BTreeMap<PackageName, DefaultGroups>,
+) -> BTreeMap<PackageName, DefaultGroups> {
+    groups.retain(|_, groups| {
+        if let DefaultGroups::List(groups) = groups {
+            groups.as_slice() != [DEV_DEPENDENCIES.clone()]
+        } else {
+            true
+        }
+    });
+    groups
+}
+
+/// Metadata for a dependency group.
+#[derive(Clone, Debug, Default, serde::Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct GroupMetadata {
+    /// The effective Python requirement, including requirements from included groups.
+    pub requires_python: Option<VersionSpecifiers>,
+}
+
+/// Collect metadata for each member's dependency groups.
+fn collect_member_group_metadata(
+    packages: &BTreeMap<PackageName, WorkspaceMember>,
+) -> Result<BTreeMap<PackageName, BTreeMap<GroupName, GroupMetadata>>, DependencyGroupError> {
+    let mut members = BTreeMap::new();
+    for (name, member) in packages {
+        let groups =
+            FlatDependencyGroups::from_pyproject_toml(member.root(), member.pyproject_toml())?
+                .into_iter()
+                .filter_map(|(group, flat)| {
+                    flat.requires_python.map(|requires_python| {
+                        (
+                            group,
+                            GroupMetadata {
+                                requires_python: Some(requires_python),
+                            },
+                        )
+                    })
+                })
+                .collect::<BTreeMap<_, _>>();
+        if !groups.is_empty() {
+            members.insert(name.clone(), groups);
+        }
+    }
+    Ok(members)
+}
+
 impl ResolverManifest {
     /// Initialize a [`ResolverManifest`] with the given members, requirements, constraints, and
     /// overrides.
@@ -6085,16 +6979,31 @@ impl ResolverManifest {
         dependency_groups: impl IntoIterator<Item = (GroupName, Vec<Requirement>)>,
         dependency_metadata: impl IntoIterator<Item = StaticMetadata>,
     ) -> Self {
+        let normalize = uv_preview::is_enabled(PreviewFeature::LockfileNormalization);
         Self {
             members: members.into_iter().collect(),
-            requirements: requirements.into_iter().collect(),
-            constraints: constraints.into_iter().collect(),
-            overrides: overrides.into_iter().collect(),
-            excludes: excludes.into_iter().collect(),
+            default_groups: None,
+            group_requires_python: BTreeMap::new(),
+            requirements: normalize_collection::<_, NormalizedRequirements>(
+                requirements,
+                normalize,
+            ),
+            // Prune individual constraints before combining their bounds in preview mode.
+            constraints: normalize_collection::<_, NormalizedConstraints>(
+                constraints,
+                normalize && !uv_preview::is_enabled(PreviewFeature::ResolutionInputs),
+            ),
+            overrides: normalize_collection::<_, NormalizedOverrideEntries>(overrides, normalize),
+            excludes: normalize_collection::<_, NormalizedExcludes>(excludes, normalize),
             build_constraints: build_constraints.into_iter().collect(),
             dependency_groups: dependency_groups
                 .into_iter()
-                .map(|(group, requirements)| (group, requirements.into_iter().collect()))
+                .map(|(group, requirements)| {
+                    (
+                        group,
+                        normalize_collection::<_, NormalizedRequirements>(requirements, normalize),
+                    )
+                })
                 .collect(),
             dependency_metadata: dependency_metadata.into_iter().collect(),
         }
@@ -6104,6 +7013,8 @@ impl ResolverManifest {
     pub fn relative_to(self, root: &Path) -> Result<Self, io::Error> {
         Ok(Self {
             members: self.members,
+            default_groups: self.default_groups,
+            group_requires_python: self.group_requires_python,
             requirements: self
                 .requirements
                 .into_iter()
@@ -6162,6 +7073,8 @@ impl ResolverManifest {
 struct LockWire {
     version: u32,
     revision: Option<u32>,
+    #[serde(default)]
+    requires_preview_features: BTreeSet<String>,
     requires_python: RequiresPython,
     /// If this lockfile was built from a forking resolution with non-identical forks, store the
     /// forks in the lockfile so we can recreate them in subsequent resolutions.
@@ -6186,21 +7099,14 @@ impl TryFrom<LockWire> for Lock {
     type Error = LockError;
 
     fn try_from(wire: LockWire) -> Result<Self, LockError> {
-        // Count the number of sources for each package name. When
-        // there's only one source for a particular package name (the
-        // overwhelmingly common case), we can omit some data (like source and
-        // version) on dependency edges since it is strictly redundant.
-        let mut unambiguous_package_ids: FxHashMap<PackageName, PackageId> = FxHashMap::default();
-        let mut ambiguous = FxHashSet::default();
-        for dist in &wire.packages {
-            if ambiguous.contains(&dist.id.name) {
-                continue;
-            }
-            if let Some(id) = unambiguous_package_ids.remove(&dist.id.name) {
-                ambiguous.insert(id.name);
-                continue;
-            }
-            unambiguous_package_ids.insert(dist.id.name.clone(), dist.id.clone());
+        // When a name identifies a single package, dependencies can omit its source and version.
+        // Store `None` for names shared by multiple packages.
+        let mut package_ids = FxHashMap::default();
+        for package in &wire.packages {
+            package_ids
+                .entry(package.id.name.clone())
+                .and_modify(|id| *id = None)
+                .or_insert_with(|| Some(package.id.clone()));
         }
 
         let fork_markers = wire
@@ -6220,14 +7126,7 @@ impl TryFrom<LockWire> for Lock {
         let packages = wire
             .packages
             .into_iter()
-            .map(|dist| {
-                dist.unwire(
-                    &wire.requires_python,
-                    environment,
-                    default,
-                    &unambiguous_package_ids,
-                )
-            })
+            .map(|dist| dist.unwire(&wire.requires_python, environment, default, &package_ids))
             .collect::<Result<Vec<_>, _>>()?;
         let supported_environments = wire
             .supported_environments
@@ -6250,9 +7149,10 @@ impl TryFrom<LockWire> for Lock {
             minimum_libc_version: options_wire.minimum_libc_version,
             exclude_newer: options_wire.exclude_newer.into(),
         };
-        let lock = Self::new(
+        Self::new(
             wire.version,
             wire.revision.unwrap_or(0),
+            wire.requires_preview_features,
             packages,
             wire.requires_python,
             options,
@@ -6261,25 +7161,28 @@ impl TryFrom<LockWire> for Lock {
             supported_environments,
             required_environments,
             fork_markers,
-        )?;
-
-        Ok(lock)
+        )
     }
 }
 
-/// Like [`Lock`], but limited to the version field. Used for error reporting: by limiting parsing
-/// to the version field, we can verify compatibility for lockfiles that may otherwise be
-/// unparsable.
-#[derive(Clone, Debug, serde::Deserialize)]
-#[serde(rename_all = "kebab-case")]
-struct LockVersion {
-    version: u32,
-}
-
-impl LockVersion {
-    /// Returns the lockfile version.
-    fn version(&self) -> u32 {
-        self.version
+/// Check the active preview configuration against the features required by a lockfile header.
+fn check_preview_features(features: &BTreeSet<String>) -> Result<(), PreviewRequirement> {
+    let mut unknown = Vec::new();
+    let mut disabled = Vec::new();
+    for name in features {
+        match name.parse() {
+            Ok(feature) if uv_preview::is_enabled(feature) => {}
+            Ok(_) => disabled.push(name.clone()),
+            Err(_) => unknown.push(name.clone()),
+        }
+    }
+    // Enabling known features cannot make this lock usable if any requirement is unknown.
+    if !unknown.is_empty() {
+        Err(PreviewRequirement::Unknown(unknown))
+    } else if !disabled.is_empty() {
+        Err(PreviewRequirement::Disabled(disabled))
+    } else {
+        Ok(())
     }
 }
 
@@ -6300,6 +7203,10 @@ pub struct Package {
     optional_dependencies: BTreeMap<ExtraName, Vec<Dependency>>,
     /// The resolved PEP 735 dependency groups of the package.
     dependency_groups: BTreeMap<GroupName, Vec<Dependency>>,
+    /// Nonstandard default dependency groups configured by the package.
+    default_groups: Option<DefaultGroups>,
+    /// Effective Python requirements for the package's dependency groups.
+    group_requires_python: BTreeMap<GroupName, GroupMetadata>,
     /// The exact requirements from the package metadata.
     metadata: PackageMetadata,
 }
@@ -6314,20 +7221,22 @@ impl Package {
         fork_markers: Vec<UniversalMarker>,
         root: &Path,
         index_locations: &IndexLocations,
+        requires_python: &RequiresPython,
+        wheel_marker: &UniversalMarker,
     ) -> Result<Self, LockError> {
         let id = PackageId::from_annotated_dist(annotated_dist, root)?;
         let sdist = SourceDist::from_annotated_dist(&id, annotated_dist, index_locations)?;
-        let wheels = Wheel::from_annotated_dist(annotated_dist, index_locations)?;
+        let wheels = Wheel::from_annotated_dist(
+            annotated_dist,
+            index_locations,
+            requires_python,
+            wheel_marker,
+        )?;
         let metadata = if id.source.is_immutable() {
             PackageMetadata::default()
         } else {
-            PackageMetadata::from_distribution(
-                annotated_dist
-                    .metadata
-                    .as_ref()
-                    .expect("metadata is present"),
-                root,
-            )?
+            let metadata = annotated_dist.metadata().expect("metadata is present");
+            PackageMetadata::from_distribution(metadata, root, annotated_dist.role)?
         };
         Ok(Self {
             id,
@@ -6337,6 +7246,8 @@ impl Package {
             dependencies: vec![],
             optional_dependencies: BTreeMap::default(),
             dependency_groups: BTreeMap::default(),
+            default_groups: None,
+            group_requires_python: BTreeMap::new(),
             metadata,
         })
     }
@@ -6427,7 +7338,7 @@ impl Package {
                     Source::Direct(url, direct) => {
                         let filename: WheelFilename =
                             self.wheels[best_wheel_index].filename.clone();
-                        let url = DisplaySafeUrl::from(ParsedArchiveUrl {
+                        let url = SafeUrl::from(ParsedArchiveUrl {
                             url: url.to_url().map_err(LockErrorKind::InvalidUrl)?,
                             subdirectory: direct.subdirectory.clone(),
                             ext: DistExtension::Wheel,
@@ -6465,7 +7376,7 @@ impl Package {
                         )?;
 
                         // Reconstruct the PEP 508-compatible URL from the `GitSource`.
-                        let url = DisplaySafeUrl::from(ParsedGitPathUrl {
+                        let url = SafeUrl::from(ParsedGitPathUrl {
                             url: git_url.clone(),
                             install_path: install_path.clone(),
                             ext: DistExtension::Wheel,
@@ -6683,7 +7594,7 @@ impl Package {
                     };
 
                     // Reconstruct the PEP 508-compatible URL from the `GitSource`.
-                    let url = DisplaySafeUrl::from(ParsedGitPathUrl {
+                    let url = SafeUrl::from(ParsedGitPathUrl {
                         url: git_url.clone(),
                         install_path: install_path.clone(),
                         ext: DistExtension::Source(ext),
@@ -6699,7 +7610,7 @@ impl Package {
                     uv_distribution_types::SourceDist::GitPath(git_dist)
                 } else {
                     // Reconstruct the PEP 508-compatible URL from the `GitSource`.
-                    let url = DisplaySafeUrl::from(ParsedGitDirectoryUrl {
+                    let url = SafeUrl::from(ParsedGitDirectoryUrl {
                         url: git_url.clone(),
                         subdirectory: git.subdirectory.clone(),
                     });
@@ -6732,7 +7643,7 @@ impl Package {
                     .into());
                 }
                 let location = url.to_url().map_err(LockErrorKind::InvalidUrl)?;
-                let url = DisplaySafeUrl::from(ParsedArchiveUrl {
+                let url = SafeUrl::from(ParsedArchiveUrl {
                     url: location.clone(),
                     subdirectory: direct.subdirectory.clone(),
                     ext: DistExtension::Source(ext),
@@ -6783,7 +7694,7 @@ impl Package {
                     requires_python: None,
                     size: sdist.size(),
                     upload_time_utc_ms: sdist.upload_time().map(Timestamp::as_millisecond),
-                    url: FileLocation::AbsoluteUrl(file_url.clone()),
+                    location: CanonicalFileLocation::from_lockfile(file_url.clone()),
                     yanked: None,
                 });
 
@@ -6814,21 +7725,20 @@ impl Package {
                     .as_ref()
                     .expect("version for registry source");
 
-                let file_url = match sdist {
+                let location = match sdist {
                     SourceDist::Url { url: file_url, .. } => {
-                        FileLocation::AbsoluteUrl(file_url.clone())
+                        CanonicalFileLocation::from_lockfile(file_url.clone())
                     }
                     SourceDist::Path {
                         path: file_path, ..
                     } => {
                         let file_path = workspace_root.join(path).join(file_path);
-                        let file_url =
-                            DisplaySafeUrl::from_file_path(&file_path).map_err(|()| {
-                                LockErrorKind::PathToUrl {
-                                    path: file_path.into_boxed_path(),
-                                }
-                            })?;
-                        FileLocation::AbsoluteUrl(UrlString::from(file_url))
+                        let file_url = SafeUrl::from_file_path(&file_path).map_err(|()| {
+                            LockErrorKind::PathToUrl {
+                                path: file_path.into_boxed_path(),
+                            }
+                        })?;
+                        CanonicalFileLocation::from_lockfile(file_url.into())
                     }
                     SourceDist::Metadata { .. } => {
                         return Err(LockErrorKind::MissingPath {
@@ -6858,7 +7768,7 @@ impl Package {
                     requires_python: None,
                     size: sdist.size(),
                     upload_time_utc_ms: sdist.upload_time().map(Timestamp::as_millisecond),
-                    url: file_url,
+                    location,
                     yanked: None,
                 });
 
@@ -6937,6 +7847,34 @@ impl Package {
         self.fork_markers.as_slice()
     }
 
+    /// The conditions, including conflicts, under which this package is selected.
+    fn fork_marker(&self) -> UniversalMarker {
+        self.fork_markers
+            .iter()
+            .copied()
+            .reduce(|mut marker, fork| {
+                marker.or(fork);
+                marker
+            })
+            .unwrap_or(UniversalMarker::TRUE)
+    }
+
+    /// Intersect a root requirement with the forks that contain this package.
+    fn root_requirement_marker(&self, requirement: &Requirement) -> MarkerTree {
+        // TODO(konsti): Apply global overrides before evaluating variant markers on script
+        // and projectless group roots. Use the effective marker for audits too. Matching
+        // by name alone can audit a dependency active only in another group.
+        let marker = requirement.marker.resolve_variants_off();
+        if self.fork_markers.is_empty() {
+            return marker;
+        }
+        let forks = self
+            .fork_markers
+            .iter()
+            .fold(MarkerTree::FALSE, |markers, fork| markers.or(fork.pep508()));
+        marker.and(forks)
+    }
+
     /// Returns whether this package is included by the given PEP 508 marker.
     pub fn is_included_by_marker(&self, marker: MarkerTree) -> bool {
         self.fork_markers.is_empty()
@@ -6992,7 +7930,7 @@ impl Package {
         match &self.id.source {
             Source::Git(url, git) => Ok(Some(ResolvedRepositoryReference {
                 reference: RepositoryReference {
-                    url: RepositoryUrl::new(url.to_url().map_err(LockErrorKind::InvalidUrl)?),
+                    url: GitUpstreamUrl::new(url.to_url().map_err(LockErrorKind::InvalidUrl)?),
                     reference: GitReference::from(git.kind.clone()),
                 },
                 sha: git.precise,
@@ -7024,7 +7962,7 @@ impl Package {
     }
 
     /// Returns the dependency groups the package provides, if any.
-    pub fn dependency_groups(&self) -> &BTreeMap<GroupName, BTreeSet<Requirement>> {
+    pub fn dependency_groups(&self) -> &BTreeMap<GroupName, Box<[Requirement]>> {
         &self.metadata.dependency_groups
     }
 
@@ -7094,13 +8032,29 @@ struct PackageWire {
     dependencies: Vec<DependencyWire>,
     #[serde(default)]
     optional_dependencies: BTreeMap<ExtraName, Vec<DependencyWire>>,
+    #[serde(default)]
+    default_groups: Option<DefaultGroups>,
     #[serde(default, rename = "dev-dependencies", alias = "dependency-groups")]
     dependency_groups: BTreeMap<GroupName, Vec<DependencyWire>>,
+    #[serde(default)]
+    group_requires_python: BTreeMap<GroupName, GroupMetadata>,
 }
 
 #[derive(Clone, Default, Debug, Eq, PartialEq, serde::Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(from = "PackageMetadataWire")]
 struct PackageMetadata {
+    requires_dist: Box<[Requirement]>,
+    provides_extra: Box<[ExtraName]>,
+    dependency_groups: BTreeMap<GroupName, Box<[Requirement]>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(
+    rename = "PackageMetadata",
+    rename_all = "kebab-case",
+    expecting = "struct PackageMetadata"
+)]
+struct PackageMetadataWire {
     #[serde(default)]
     requires_dist: BTreeSet<Requirement>,
     #[serde(default, rename = "provides-extras")]
@@ -7109,14 +8063,51 @@ struct PackageMetadata {
     dependency_groups: BTreeMap<GroupName, BTreeSet<Requirement>>,
 }
 
+impl From<PackageMetadataWire> for PackageMetadata {
+    fn from(wire: PackageMetadataWire) -> Self {
+        // The lock only reads these sets. Keep their canonical order without retaining spare
+        // B-tree slots for each package and dependency group.
+        Self {
+            requires_dist: wire.requires_dist.into_iter().collect(),
+            provides_extra: wire.provides_extra,
+            dependency_groups: wire
+                .dependency_groups
+                .into_iter()
+                .map(|(group, requirements)| (group, requirements.into_iter().collect()))
+                .collect(),
+        }
+    }
+}
+
 impl PackageMetadata {
-    fn from_distribution(metadata: &DistributionMetadata, root: &Path) -> Result<Self, LockError> {
+    fn from_distribution(
+        metadata: &DistributionMetadata,
+        root: &Path,
+        package_role: PackageRole,
+    ) -> Result<Self, LockError> {
+        let normalize = uv_preview::is_enabled(PreviewFeature::LockfileNormalization);
+        // We normally write dependency paths relative to the lockfile. For the current project and
+        // workspace members, preserve the user's choice of relative or absolute paths instead.
+        // Metadata from `tool.uv.dependency-metadata` already preserves that choice.
+        // Apply the path policy to the cloned requirements so shared metadata remains unchanged.
+        let relative_requirement = |requirement: &Requirement| {
+            let mut requirement = requirement.clone();
+            match package_role {
+                PackageRole::Project | PackageRole::WorkspaceMember => {
+                    requirement.set_force_relative(false);
+                }
+                PackageRole::Dependency => {}
+            }
+            requirement.relative_to(root)
+        };
         let requires_dist = metadata
             .requires_dist
             .iter()
-            .cloned()
-            .map(|requirement| requirement.relative_to(root))
-            .collect::<Result<_, _>>()
+            .map(&relative_requirement)
+            .collect::<Result<Vec<_>, _>>()
+            .map(|requirements| {
+                normalize_collection::<_, NormalizedRequirements>(requirements, normalize)
+            })
             .map_err(LockErrorKind::RequirementRelativePath)?;
         let dependency_groups = metadata
             .dependency_groups
@@ -7124,19 +8115,21 @@ impl PackageMetadata {
             .map(|(group, requirements)| {
                 let requirements = requirements
                     .iter()
-                    .cloned()
-                    .map(|requirement| requirement.relative_to(root))
-                    .collect::<Result<_, _>>()
+                    .map(&relative_requirement)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(|requirements| {
+                        normalize_collection::<_, NormalizedRequirements>(requirements, normalize)
+                    })
                     .map_err(LockErrorKind::RequirementRelativePath)?;
                 Ok::<_, LockError>((group.clone(), requirements))
             })
             .collect::<Result<_, _>>()?;
 
-        Ok(Self {
+        Ok(Self::from(PackageMetadataWire {
             requires_dist,
             provides_extra: metadata.provides_extra.clone(),
             dependency_groups,
-        })
+        }))
     }
 }
 
@@ -7146,7 +8139,7 @@ impl PackageWire {
         requires_python: &RequiresPython,
         environment: SimplifiedMarkerTree,
         default: UniversalMarker,
-        unambiguous_package_ids: &FxHashMap<PackageName, PackageId>,
+        package_ids: &FxHashMap<PackageName, Option<PackageId>>,
     ) -> Result<Package, LockError> {
         // Consistency check
         if !uv_flags::contains(uv_flags::EnvironmentFlags::SKIP_WHEEL_FILENAME_CHECK) {
@@ -7189,20 +8182,15 @@ impl PackageWire {
 
         let unwire_deps = |deps: Vec<DependencyWire>| -> Result<Vec<Dependency>, LockError> {
             deps.into_iter()
-                .map(|dep| {
-                    dep.unwire(
-                        requires_python,
-                        environment,
-                        default,
-                        unambiguous_package_ids,
-                    )
-                })
+                .map(|dep| dep.unwire(requires_python, environment, default, package_ids))
                 .collect()
         };
 
         Ok(Package {
             id: self.id,
             metadata: self.metadata,
+            default_groups: self.default_groups,
+            group_requires_python: self.group_requires_python,
             sdist: self.sdist,
             wheels: self.wheels,
             fork_markers: self
@@ -7243,8 +8231,7 @@ impl PackageId {
         // Omit versions for dynamic source trees.
         let version = if source.is_source_tree()
             && annotated_dist
-                .metadata
-                .as_ref()
+                .metadata()
                 .is_some_and(|metadata| metadata.dynamic)
         {
             None
@@ -7281,34 +8268,27 @@ struct PackageIdForDependency {
 impl PackageIdForDependency {
     fn unwire(
         self,
-        unambiguous_package_ids: &FxHashMap<PackageName, PackageId>,
+        package_ids: &FxHashMap<PackageName, Option<PackageId>>,
     ) -> Result<PackageId, LockError> {
-        let unambiguous_package_id = unambiguous_package_ids.get(&self.name);
-        let source = self.source.map(Ok::<_, LockError>).unwrap_or_else(|| {
-            let Some(package_id) = unambiguous_package_id else {
-                return Err(LockErrorKind::MissingDependencySource {
-                    name: self.name.clone(),
-                }
-                .into());
-            };
-            Ok(package_id.source.clone())
-        })?;
-        let version = if let Some(version) = self.version {
-            Some(version)
-        } else {
-            if let Some(package_id) = unambiguous_package_id {
-                package_id.version.clone()
-            } else {
-                // If the package is a source tree, assume that the missing `self.version` field is
-                // indicative of a dynamic version.
-                if source.is_source_tree() {
-                    None
-                } else {
-                    return Err(LockErrorKind::MissingDependencyVersion {
-                        name: self.name.clone(),
-                    }
-                    .into());
-                }
+        let (version, source) = match (package_ids.get(&self.name), self.source) {
+            (Some(Some(package_id)), source) => (
+                self.version.or_else(|| package_id.version.clone()),
+                source.unwrap_or_else(|| package_id.source.clone()),
+            ),
+            // An explicit ID needs no inference. Source trees can have dynamic versions.
+            (None | Some(None), Some(source))
+                if self.version.is_some() || source.is_source_tree() =>
+            {
+                (self.version, source)
+            }
+            (None, _) => {
+                return Err(LockErrorKind::MissingDependencyPackage { name: self.name }.into());
+            }
+            (Some(None), None) => {
+                return Err(LockErrorKind::MissingDependencySource { name: self.name }.into());
+            }
+            (Some(None), Some(_)) => {
+                return Err(LockErrorKind::MissingDependencyVersion { name: self.name }.into());
             }
         };
         Ok(PackageId {
@@ -7484,9 +8464,9 @@ impl Source {
                 Ok(Self::Registry(source))
             }
             IndexUrl::Path(url) => {
-                let path = url
-                    .to_file_path()
-                    .map_err(|()| LockErrorKind::UrlToPath { url: url.to_url() })?;
+                let path = url.to_file_path().map_err(|()| LockErrorKind::UrlToPath {
+                    url: url.to_url().into_url(),
+                })?;
                 let path = try_relative_to_if(&path, root, url.prefers_relative())
                     .map_err(LockErrorKind::IndexRelativePath)?;
                 let source = RegistrySource::Path(path.into_boxed_path());
@@ -7576,7 +8556,7 @@ impl Source {
                 let expected = expected
                     .to_file_path()
                     .map_err(|()| LockErrorKind::UrlToPath {
-                        url: expected.to_url(),
+                        url: expected.to_url().into_url(),
                     })?;
                 normalize_path(root.join(actual)).as_ref() == normalize_path(expected).as_ref()
             }
@@ -7598,7 +8578,7 @@ impl Source {
                 actual.remove_credentials();
                 let mut expected = location.clone();
                 expected.remove_credentials();
-                normalize_url(actual) == normalize_url(expected)
+                normalize_url(actual) == normalize_url(expected.into_url())
                     && source.subdirectory == *subdirectory
             }
             (Self::Path(path), RequirementSource::Path { install_path, .. }) => {
@@ -7735,6 +8715,20 @@ impl Display for Source {
 }
 
 impl Source {
+    /// Return whether this source identifies an implicit single-project root.
+    ///
+    /// Directory sources require explicit workspace membership.
+    fn is_implicit_root(&self) -> bool {
+        match self {
+            Self::Editable(path) | Self::Virtual(path) => path.as_ref() == Path::new(""),
+            Self::Registry(_)
+            | Self::Git(..)
+            | Self::Direct(..)
+            | Self::Path(_)
+            | Self::Directory(_) => false,
+        }
+    }
+
     fn name(&self) -> &str {
         match self {
             Self::Registry(..) => "registry",
@@ -7800,7 +8794,7 @@ impl TryFrom<SourceWire> for Source {
         match wire {
             Registry { registry } => Ok(Self::Registry(registry.into())),
             Git { git } => {
-                let url = DisplaySafeUrl::parse(&git)
+                let url = SafeUrl::parse(&git)
                     .map_err(|err| SourceParseError::InvalidUrl {
                         given: git.clone(),
                         err,
@@ -7962,7 +8956,7 @@ enum GitSourceError {
 impl GitSource {
     /// Extracts a Git source reference from the query pairs and the hash
     /// fragment in the given URL.
-    fn from_url(url: &Url) -> Result<Self, GitSourceError> {
+    fn from_url(url: &SafeUrl) -> Result<Self, GitSourceError> {
         let mut kind = GitSourceKind::DefaultBranch;
         let mut subdirectory = None;
         let mut lfs = GitLfs::Disabled;
@@ -7989,8 +8983,8 @@ impl GitSource {
         // A full commit requested as `rev` is already precise and must not resolve to another
         // commit through the lockfile fragment.
         if let GitSourceKind::Rev(revision) = &kind
-            && GitOid::from_str(revision).is_ok()
-            && !revision.eq_ignore_ascii_case(precise.as_str())
+            && let Some(commit) = GitReference::from_rev(revision.clone()).as_commit()
+            && commit != precise
         {
             return Err(GitSourceError::RevisionMismatch {
                 revision: revision.clone(),
@@ -8218,7 +9212,7 @@ impl SourceDist {
 
         match &reg_dist.index {
             IndexUrl::Pypi(_) | IndexUrl::Url(_) => {
-                let url = normalize_file_location(&reg_dist.file.url)
+                let url = normalize_file_location(&reg_dist.file.location)
                     .map_err(LockErrorKind::InvalidUrl)
                     .map_err(LockError::from)?;
                 let size = reg_dist.file.size;
@@ -8238,12 +9232,12 @@ impl SourceDist {
                 }))
             }
             IndexUrl::Path(path) => {
-                let index_path = path
-                    .to_file_path()
-                    .map_err(|()| LockErrorKind::UrlToPath { url: path.to_url() })?;
+                let index_path = path.to_file_path().map_err(|()| LockErrorKind::UrlToPath {
+                    url: path.to_url().into_url(),
+                })?;
                 let url = reg_dist
                     .file
-                    .url
+                    .location
                     .to_url()
                     .map_err(LockErrorKind::InvalidUrl)?;
 
@@ -8271,7 +9265,7 @@ impl SourceDist {
                         },
                     }))
                 } else {
-                    let url = normalize_file_location(&reg_dist.file.url)
+                    let url = normalize_file_location(&reg_dist.file.location)
                         .map_err(LockErrorKind::InvalidUrl)
                         .map_err(LockError::from)?;
                     let size = reg_dist.file.size;
@@ -8296,11 +9290,11 @@ impl SourceDist {
 
     fn from_direct_dist(id: &PackageId, hashes: &[HashDigest]) -> Result<Self, LockError> {
         let Some(hash) = hashes.iter().max().cloned() else {
-            let kind = LockErrorKind::Hash {
-                id: id.clone(),
-                artifact_type: "direct URL source distribution",
-                expected: true,
-            };
+            let kind = LockHashError::source_requirement(
+                id.clone(),
+                "direct URL source distribution",
+                true,
+            );
             return Err(kind.into());
         };
         Ok(Self::Metadata {
@@ -8314,11 +9308,8 @@ impl SourceDist {
 
     fn from_path_dist(id: &PackageId, hashes: &[HashDigest]) -> Result<Self, LockError> {
         let Some(hash) = hashes.iter().max().cloned() else {
-            let kind = LockErrorKind::Hash {
-                id: id.clone(),
-                artifact_type: "path source distribution",
-                expected: true,
-            };
+            let kind =
+                LockHashError::source_requirement(id.clone(), "path source distribution", true);
             return Err(kind.into());
         };
         Ok(Self::Metadata {
@@ -8332,11 +9323,11 @@ impl SourceDist {
 
     fn from_git_path_dist(id: &PackageId, hashes: &[HashDigest]) -> Result<Self, LockError> {
         let Some(hash) = hashes.iter().max().cloned() else {
-            let kind = LockErrorKind::Hash {
-                id: id.clone(),
-                artifact_type: "Git archive source distribution",
-                expected: true,
-            };
+            let kind = LockHashError::source_requirement(
+                id.clone(),
+                "Git archive source distribution",
+                true,
+            );
             return Err(kind.into());
         };
         Ok(Self::Metadata {
@@ -8352,6 +9343,7 @@ impl SourceDist {
 impl From<GitReference> for GitSourceKind {
     fn from(value: GitReference) -> Self {
         match value {
+            GitReference::Commit(commit) => Self::Rev(commit.to_string()),
             GitReference::Branch(branch) => Self::Branch(branch),
             GitReference::Tag(tag) => Self::Tag(tag),
             GitReference::BranchOrTag(rev) => Self::Rev(rev),
@@ -8373,12 +9365,8 @@ impl From<GitSourceKind> for GitReference {
     }
 }
 
-/// Construct the lockfile-compatible [`DisplaySafeUrl`] for a [`GitUrl`].
-fn locked_git_url(
-    git: &GitUrl,
-    subdirectory: Option<&Path>,
-    path: Option<&Path>,
-) -> DisplaySafeUrl {
+/// Construct the lockfile-compatible [`SafeUrl`] for a [`GitUrl`].
+fn locked_git_url(git: &GitUrl, subdirectory: Option<&Path>, path: Option<&Path>) -> SafeUrl {
     let mut url = git.url().clone();
 
     // Remove the credentials.
@@ -8414,6 +9402,9 @@ fn locked_git_url(
 
     // Put the requested reference in the query.
     match git.reference() {
+        GitReference::Commit(commit) => {
+            url.query_pairs_mut().append_pair("rev", commit.as_str());
+        }
         GitReference::Branch(branch) => {
             url.query_pairs_mut().append_pair("branch", branch.as_str());
         }
@@ -8467,81 +9458,44 @@ struct Wheel {
 }
 
 impl Wheel {
+    /// Convert reachable wheels to lock entries, applying index hash requirements only to those wheels.
     fn from_annotated_dist(
         annotated_dist: &AnnotatedDist,
         index_locations: &IndexLocations,
+        requires_python: &RequiresPython,
+        marker: &UniversalMarker,
     ) -> Result<Vec<Self>, LockError> {
-        match annotated_dist.dist {
+        let dist = match &annotated_dist.dist {
             // We pass empty installed packages for locking.
             ResolvedDist::Installed { .. } => unreachable!(),
-            ResolvedDist::Installable { ref dist, .. } => Self::from_dist(
-                dist,
-                annotated_dist.hashes.as_slice(),
-                annotated_dist.index(),
-                index_locations,
-            ),
-        }
-    }
-
-    fn from_dist(
-        dist: &Dist,
-        hashes: &[HashDigest],
-        index: Option<&IndexUrl>,
-        index_locations: &IndexLocations,
-    ) -> Result<Vec<Self>, LockError> {
-        match *dist {
-            Dist::Built(ref built_dist) => {
-                Self::from_built_dist(built_dist, hashes, index, index_locations)
+            ResolvedDist::Installable { dist, .. } => dist.as_ref(),
+        };
+        let is_reachable = |filename: &WheelFilename| {
+            !is_wheel_unreachable_for_marker(filename, requires_python, marker, None)
+        };
+        let hashes = annotated_dist.hashes.as_slice();
+        let wheels = match dist {
+            Dist::Built(BuiltDist::Registry(dist)) => &dist.wheels,
+            Dist::Source(uv_distribution_types::SourceDist::Registry(dist)) => &dist.wheels,
+            Dist::Source(_) => return Ok(vec![]),
+            Dist::Built(dist) if !is_reachable(dist.wheel_filename()) => return Ok(vec![]),
+            Dist::Built(BuiltDist::DirectUrl(dist)) => {
+                return Ok(vec![Self::from_direct_dist(dist, hashes)]);
             }
-            Dist::Source(uv_distribution_types::SourceDist::Registry(ref source_dist)) => {
-                source_dist
-                    .wheels
-                    .iter()
-                    .filter(|wheel| {
-                        // Reject distributions from registries that don't match the index URL, as can occur with
-                        // `--find-links`.
-                        index.is_some_and(|index| *index == wheel.index)
-                    })
-                    .map(|wheel| Self::from_registry_wheel(wheel, index_locations))
-                    .collect()
+            Dist::Built(BuiltDist::Path(dist)) => {
+                return Ok(vec![Self::from_path_dist(dist, hashes)]);
             }
-            Dist::Source(_) => Ok(vec![]),
-        }
-    }
-
-    fn from_built_dist(
-        built_dist: &BuiltDist,
-        hashes: &[HashDigest],
-        index: Option<&IndexUrl>,
-        index_locations: &IndexLocations,
-    ) -> Result<Vec<Self>, LockError> {
-        match *built_dist {
-            BuiltDist::Registry(ref reg_dist) => {
-                Self::from_registry_dist(reg_dist, index, index_locations)
+            Dist::Built(BuiltDist::GitPath(dist)) => {
+                return Ok(vec![Self::from_git_path_dist(dist, hashes)]);
             }
-            BuiltDist::DirectUrl(ref direct_dist) => {
-                Ok(vec![Self::from_direct_dist(direct_dist, hashes)])
-            }
-            BuiltDist::Path(ref path_dist) => Ok(vec![Self::from_path_dist(path_dist, hashes)]),
-            BuiltDist::GitPath(ref git_dist) => {
-                Ok(vec![Self::from_git_path_dist(git_dist, hashes)])
-            }
-        }
-    }
-
-    fn from_registry_dist(
-        reg_dist: &RegistryBuiltDist,
-        index: Option<&IndexUrl>,
-        index_locations: &IndexLocations,
-    ) -> Result<Vec<Self>, LockError> {
-        reg_dist
-            .wheels
+        };
+        let index = annotated_dist.index();
+        wheels
             .iter()
-            .filter(|wheel| {
-                // Reject distributions from registries that don't match the index URL, as can occur with
-                // `--find-links`.
-                index.is_some_and(|index| *index == wheel.index)
-            })
+            // Reject distributions from registries that don't match the index URL, as can occur with
+            // `--find-links`.
+            .filter(|wheel| Some(&wheel.index) == index)
+            .filter(|wheel| is_reachable(&wheel.filename))
             .map(|wheel| Self::from_registry_wheel(wheel, index_locations))
             .collect()
     }
@@ -8550,34 +9504,12 @@ impl Wheel {
         wheel: &RegistryBuiltWheel,
         index_locations: &IndexLocations,
     ) -> Result<Self, LockError> {
-        let url = match &wheel.index {
-            IndexUrl::Pypi(_) | IndexUrl::Url(_) => {
-                let url = normalize_file_location(&wheel.file.url)
-                    .map_err(LockErrorKind::InvalidUrl)
-                    .map_err(LockError::from)?;
-                WheelWireSource::Url { url }
-            }
-            IndexUrl::Path(path) => {
-                let index_path = path
-                    .to_file_path()
-                    .map_err(|()| LockErrorKind::UrlToPath { url: path.to_url() })?;
-                let wheel_url = wheel.file.url.to_url().map_err(LockErrorKind::InvalidUrl)?;
-
-                if wheel_url.scheme() == "file" {
-                    let wheel_path = wheel_url
-                        .to_file_path()
-                        .map_err(|()| LockErrorKind::UrlToPath { url: wheel_url })?;
-                    let path = try_relative_to_if(&wheel_path, index_path, path.prefers_relative())
-                        .map_err(LockErrorKind::DistributionRelativePath)?
-                        .into_boxed_path();
-                    WheelWireSource::Path { path }
-                } else {
-                    let url = normalize_file_location(&wheel.file.url)
-                        .map_err(LockErrorKind::InvalidUrl)
-                        .map_err(LockError::from)?;
-                    WheelWireSource::Url { url }
-                }
-            }
+        let url = if let Some(path) = registry_file_path(&wheel.index, &wheel.file.location)? {
+            WheelWireSource::Path { path }
+        } else {
+            let url =
+                normalize_file_location(&wheel.file.location).map_err(LockErrorKind::InvalidUrl)?;
+            WheelWireSource::Url { url }
         };
         let filename = wheel.filename.clone();
         let hash = select_registry_hash(
@@ -8647,9 +9579,9 @@ impl Wheel {
 
         match source {
             RegistrySource::Url(url) => {
-                let file_location = match &self.url {
+                let location = match &self.url {
                     WheelWireSource::Url { url: file_url } => {
-                        FileLocation::AbsoluteUrl(file_url.clone())
+                        CanonicalFileLocation::from_lockfile(file_url.clone())
                     }
                     WheelWireSource::Path { .. } | WheelWireSource::Filename { .. } => {
                         return Err(LockErrorKind::MissingUrl {
@@ -8666,7 +9598,7 @@ impl Wheel {
                     requires_python: None,
                     size: self.size,
                     upload_time_utc_ms: self.upload_time.map(Timestamp::as_millisecond),
-                    url: file_location,
+                    location,
                     yanked: None,
                 });
                 let index = IndexUrl::from(VerbatimUrl::from_url(
@@ -8680,19 +9612,18 @@ impl Wheel {
                 })
             }
             RegistrySource::Path(index_path) => {
-                let file_location = match &self.url {
+                let location = match &self.url {
                     WheelWireSource::Url { url: file_url } => {
-                        FileLocation::AbsoluteUrl(file_url.clone())
+                        CanonicalFileLocation::from_lockfile(file_url.clone())
                     }
                     WheelWireSource::Path { path: file_path } => {
                         let file_path = root.join(index_path).join(file_path);
-                        let file_url =
-                            DisplaySafeUrl::from_file_path(&file_path).map_err(|()| {
-                                LockErrorKind::PathToUrl {
-                                    path: file_path.into_boxed_path(),
-                                }
-                            })?;
-                        FileLocation::AbsoluteUrl(UrlString::from(file_url))
+                        let file_url = SafeUrl::from_file_path(&file_path).map_err(|()| {
+                            LockErrorKind::PathToUrl {
+                                path: file_path.into_boxed_path(),
+                            }
+                        })?;
+                        CanonicalFileLocation::from_lockfile(file_url.into())
                     }
                     WheelWireSource::Filename { .. } => {
                         return Err(LockErrorKind::MissingPath {
@@ -8709,7 +9640,7 @@ impl Wheel {
                     requires_python: None,
                     size: self.size,
                     upload_time_utc_ms: self.upload_time.map(Timestamp::as_millisecond),
-                    url: file_location,
+                    location,
                     yanked: None,
                 });
                 let index = IndexUrl::from(
@@ -8752,8 +9683,7 @@ struct WheelWire {
     upload_time: Option<Timestamp>,
 }
 
-#[derive(Clone, Debug, serde::Deserialize, PartialEq, Eq)]
-#[serde(untagged, rename_all = "kebab-case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum WheelWireSource {
     /// Used for all wheels that come from remote sources.
     Url {
@@ -8963,7 +9893,7 @@ impl DependencyWire {
         requires_python: &RequiresPython,
         environment: SimplifiedMarkerTree,
         default: UniversalMarker,
-        unambiguous_package_ids: &FxHashMap<PackageName, PackageId>,
+        package_ids: &FxHashMap<PackageName, Option<PackageId>>,
     ) -> Result<Dependency, LockError> {
         let (simplified_marker, complexified_marker) =
             if self.marker.as_simplified_marker_tree().is_true() {
@@ -8976,7 +9906,7 @@ impl DependencyWire {
                 (simplified_marker, complexified_marker)
             };
         Ok(Dependency {
-            package_id: self.package_id.unwire(unambiguous_package_ids)?,
+            package_id: self.package_id.unwire(package_ids)?,
             index: PackageIndex(0),
             extra: self.extra,
             simplified_marker,
@@ -9035,243 +9965,44 @@ where
         .transpose()
 }
 
-/// Convert a [`FileLocation`] into a normalized [`UrlString`].
-fn normalize_file_location(location: &FileLocation) -> Result<UrlString, ToUrlError> {
-    match location {
-        FileLocation::AbsoluteUrl(absolute) => Ok(absolute.without_fragment().into_owned()),
-        FileLocation::RelativeUrl(_, _) => Ok(normalize_url(location.to_url()?)),
+/// Local indexes can link to remote files. Only store a path for files on disk.
+fn registry_file_path<P>(
+    index: &IndexUrl,
+    location: &FileLocation<P>,
+) -> Result<Option<Box<Path>>, LockError> {
+    let IndexUrl::Path(index) = index else {
+        return Ok(None);
+    };
+    let base = index
+        .to_file_path()
+        .map_err(|()| LockErrorKind::UrlToPath {
+            url: index.to_url().into_url(),
+        })?;
+    let url = location.to_url().map_err(LockErrorKind::InvalidUrl)?;
+    if url.scheme() != "file" {
+        return Ok(None);
+    }
+    let path = url
+        .to_file_path()
+        .map_err(|()| LockErrorKind::UrlToPath { url })?;
+    let path = try_relative_to_if(&path, base, index.prefers_relative())
+        .map_err(LockErrorKind::DistributionRelativePath)?;
+    Ok(Some(path.into_boxed_path()))
+}
+
+/// Convert a [`CanonicalFileLocation`] into a normalized [`UrlString`].
+fn normalize_file_location(location: &CanonicalFileLocation) -> Result<UrlString, ToUrlError> {
+    if let Some(absolute) = location.as_absolute() {
+        Ok(absolute.without_fragment().into_owned())
+    } else {
+        Ok(normalize_url(location.to_url()?))
     }
 }
 
-/// Convert a [`DisplaySafeUrl`] into a normalized [`UrlString`] by removing the fragment.
-fn normalize_url(mut url: DisplaySafeUrl) -> UrlString {
+/// Convert a [`SafeUrl`] into a normalized [`UrlString`] by removing the fragment.
+fn normalize_url(mut url: SafeUrl) -> UrlString {
     url.set_fragment(None);
     UrlString::from(url)
-}
-
-/// Normalize a [`Requirement`], which could come from a lockfile, a `pyproject.toml`, etc.
-///
-/// Performs the following steps:
-///
-/// 1. Removes any sensitive credentials.
-/// 2. Ensures that the lock and install paths are appropriately framed with respect to the
-///    current [`Workspace`].
-/// 3. Removes the `origin` field, which is only used in `requirements.txt`.
-/// 4. Simplifies the markers using the provided [`RequiresPython`] instance.
-fn normalize_requirement(
-    mut requirement: Requirement,
-    root: &Path,
-    requires_python: &RequiresPython,
-) -> Result<Requirement, LockError> {
-    // Sort the extras and groups for consistency.
-    requirement.extras.sort();
-    requirement.groups.sort();
-
-    // Normalize the requirement source.
-    match requirement.source {
-        RequirementSource::GitDirectory {
-            git,
-            subdirectory,
-            url: _,
-        } => {
-            // Reconstruct the Git URL.
-            let git = {
-                let mut repository = git.url().clone();
-
-                // Remove the credentials.
-                repository.remove_credentials();
-
-                // Remove the fragment and query from the URL; they're already present in the source.
-                repository.set_fragment(None);
-                repository.set_query(None);
-
-                GitUrl::from_fields(
-                    repository,
-                    git.reference().clone(),
-                    git.precise(),
-                    git.lfs(),
-                )?
-            };
-
-            // Reconstruct the PEP 508 URL from the underlying data.
-            let url = DisplaySafeUrl::from(ParsedGitDirectoryUrl {
-                url: git.clone(),
-                subdirectory: subdirectory.clone(),
-            });
-
-            Ok(Requirement {
-                name: requirement.name,
-                extras: requirement.extras,
-                groups: requirement.groups,
-                marker: requires_python.simplify_markers(requirement.marker),
-                source: RequirementSource::GitDirectory {
-                    git,
-                    subdirectory,
-                    url: VerbatimUrl::from_url(url),
-                },
-                scope: RequirementScope::Global,
-                origin: None,
-            })
-        }
-        RequirementSource::GitPath {
-            git,
-            install_path,
-            ext,
-            url: _,
-        } => {
-            // Reconstruct the Git URL.
-            let git = {
-                let mut repository = git.url().clone();
-
-                // Remove the credentials.
-                repository.remove_credentials();
-
-                // Remove the fragment and query from the URL; they're already present in the source.
-                repository.set_fragment(None);
-                repository.set_query(None);
-
-                GitUrl::from_fields(
-                    repository,
-                    git.reference().clone(),
-                    git.precise(),
-                    git.lfs(),
-                )?
-            };
-
-            // Reconstruct the PEP 508 URL from the underlying data.
-            let url = DisplaySafeUrl::from(ParsedGitPathUrl {
-                url: git.clone(),
-                install_path: install_path.clone(),
-                ext,
-            });
-
-            Ok(Requirement {
-                name: requirement.name,
-                extras: requirement.extras,
-                groups: requirement.groups,
-                marker: requires_python.simplify_markers(requirement.marker),
-                source: RequirementSource::GitPath {
-                    git,
-                    install_path,
-                    ext,
-                    url: VerbatimUrl::from_url(url),
-                },
-                scope: RequirementScope::Global,
-                origin: None,
-            })
-        }
-        RequirementSource::Path {
-            install_path,
-            ext,
-            url: _,
-        } => {
-            let path = root.join(&install_path);
-            let install_path = normalize_path(path).into_owned().into_boxed_path();
-            let url = VerbatimUrl::from_normalized_path(&install_path)
-                .map_err(LockErrorKind::RequirementVerbatimUrl)?;
-
-            Ok(Requirement {
-                name: requirement.name,
-                extras: requirement.extras,
-                groups: requirement.groups,
-                marker: requires_python.simplify_markers(requirement.marker),
-                source: RequirementSource::Path {
-                    install_path,
-                    ext,
-                    url,
-                },
-                scope: RequirementScope::Global,
-                origin: None,
-            })
-        }
-        RequirementSource::Directory {
-            install_path,
-            editable,
-            r#virtual,
-            url: _,
-        } => {
-            let path = root.join(&install_path);
-            let install_path = normalize_path(path).into_owned().into_boxed_path();
-            let url = VerbatimUrl::from_normalized_path(&install_path)
-                .map_err(LockErrorKind::RequirementVerbatimUrl)?;
-
-            Ok(Requirement {
-                name: requirement.name,
-                extras: requirement.extras,
-                groups: requirement.groups,
-                marker: requires_python.simplify_markers(requirement.marker),
-                source: RequirementSource::Directory {
-                    install_path,
-                    editable: Some(editable.unwrap_or(false)),
-                    r#virtual: Some(r#virtual.unwrap_or(false)),
-                    url,
-                },
-                scope: RequirementScope::Global,
-                origin: None,
-            })
-        }
-        RequirementSource::Registry {
-            specifier,
-            index,
-            conflict,
-        } => {
-            // Round-trip the index to remove anything apart from the URL.
-            let index = index
-                .map(|index| index.url.into_url())
-                .map(|mut index| {
-                    index.remove_credentials();
-                    index
-                })
-                .map(|index| IndexMetadata::from(IndexUrl::from(VerbatimUrl::from_url(index))));
-            Ok(Requirement {
-                name: requirement.name,
-                extras: requirement.extras,
-                groups: requirement.groups,
-                marker: requires_python.simplify_markers(requirement.marker),
-                source: RequirementSource::Registry {
-                    specifier,
-                    index,
-                    conflict,
-                },
-                scope: RequirementScope::Global,
-                origin: None,
-            })
-        }
-        RequirementSource::Url {
-            mut location,
-            subdirectory,
-            ext,
-            url: _,
-        } => {
-            // Remove the credentials.
-            location.remove_credentials();
-
-            // Remove the fragment from the URL; it's already present in the source.
-            location.set_fragment(None);
-
-            // Reconstruct the PEP 508 URL from the underlying data.
-            let url = DisplaySafeUrl::from(ParsedArchiveUrl {
-                url: location.clone(),
-                subdirectory: subdirectory.clone(),
-                ext,
-            });
-
-            Ok(Requirement {
-                name: requirement.name,
-                extras: requirement.extras,
-                groups: requirement.groups,
-                marker: requires_python.simplify_markers(requirement.marker),
-                source: RequirementSource::Url {
-                    location,
-                    subdirectory,
-                    ext,
-                    url: VerbatimUrl::from_url(url),
-                },
-                scope: RequirementScope::Global,
-                origin: None,
-            })
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -9286,12 +10017,16 @@ impl std::error::Error for LockError {
     }
 }
 
-impl uv_errors::Hinted for LockError {
-    fn hints(&self) -> uv_errors::Hints<'_> {
-        if let Some(hint) = &self.hint {
-            uv_errors::Hints::from(hint.to_string())
+impl Hinted for LockError {
+    fn hints(&self) -> Hints<'_> {
+        if let LockErrorKind::DynamicVersionScope { name, .. } = &*self.kind {
+            Hints::from(format!(
+                "Remove `version` from the scope or declare a static version for `{name}`."
+            ))
+        } else if let Some(hint) = &self.hint {
+            Hints::from(hint.to_string())
         } else {
-            uv_errors::Hints::none()
+            Hints::none()
         }
     }
 }
@@ -9303,6 +10038,11 @@ impl std::fmt::Display for LockError {
 }
 
 impl LockError {
+    /// Returns true if a version scope targets a dynamic local package.
+    pub fn is_dynamic_version_scope(&self) -> bool {
+        matches!(&*self.kind, LockErrorKind::DynamicVersionScope { .. })
+    }
+
     /// Returns true if the [`LockError`] is a resolver error.
     pub fn is_resolution(&self) -> bool {
         matches!(&*self.kind, LockErrorKind::Resolution { .. })
@@ -9376,13 +10116,7 @@ impl WheelTagHint {
     ) -> Option<Self> {
         let incompatibility = filenames
             .iter()
-            .map(|filename| {
-                tags.compatibility(
-                    filename.python_tags().iter(),
-                    filename.abi_tags().iter(),
-                    filename.platform_tags().iter(),
-                )
-            })
+            .map(|filename| filename.compatibility(tags))
             .max()?;
         match incompatibility {
             TagCompatibility::Incompatible(IncompatibleTag::Python) => {
@@ -9676,8 +10410,20 @@ impl std::fmt::Display for WheelTagHint {
 /// For example, if there are two or more duplicative distributions given
 /// to `Lock::new`, then an error is returned. It's likely that the fault
 /// is with the caller somewhere in such cases.
-#[derive(Debug, thiserror::Error)]
+#[derive(DebugNoInline, thiserror::Error)]
 enum LockErrorKind {
+    #[error(
+        "Scoping `{setting}` to `{name}=={version}` may select stale dependencies because \
+         the local package's dynamic version is omitted from the lockfile"
+    )]
+    DynamicVersionScope {
+        setting: &'static str,
+        name: PackageName,
+        version: Version,
+    },
+    /// An error that occurs when collecting dependency-group settings.
+    #[error(transparent)]
+    DependencyGroups(#[from] DependencyGroupError),
     /// An error that occurs when the overrides for validating a
     /// metadata-free lockfile cannot be scoped to their packages.
     #[error(transparent)]
@@ -9789,18 +10535,9 @@ enum LockErrorKind {
         /// entry.
         dependency: Dependency,
     },
-    /// An error that occurs when a hash is expected (or not) for a particular
-    /// artifact, but one was not found (or was).
-    #[error("Since the package `{id}` comes from a {source} dependency, a hash was {expected} but one was not found for {artifact_type}", id = id.cyan(), source = id.source.name(), expected = if *expected { "expected" } else { "not expected" })]
-    Hash {
-        /// The ID of the package that has a missing hash.
-        id: PackageId,
-        /// The specific type of artifact, e.g., "source package"
-        /// or "wheel".
-        artifact_type: &'static str,
-        /// Whether a hash was expected.
-        expected: bool,
-    },
+    /// An artifact does not satisfy the lockfile's hash requirement.
+    #[error(transparent)]
+    Hash(#[from] LockHashError),
     /// An error that occurs when an index requires a hash algorithm that an artifact does not
     /// advertise.
     #[error(
@@ -9934,6 +10671,9 @@ enum LockErrorKind {
         #[source]
         io::Error,
     ),
+    /// A dependency omits part of its ID, but no package has its name.
+    #[error("Dependency `{name}` has no matching package entry in the lockfile", name = name.cyan())]
+    MissingDependencyPackage { name: PackageName },
     /// An error that occurs when an ambiguous `package.dependency` is
     /// missing a `version` field.
     #[error("Dependency `{name}` has missing `version` field but has more than one matching package", name = name.cyan())]
@@ -9981,7 +10721,7 @@ enum LockErrorKind {
     PathToUrl { path: Box<Path> },
     /// An error that occurs when converting a URL to a path
     #[error("Failed to convert URL to path: {url}", url = url.cyan())]
-    UrlToPath { url: DisplaySafeUrl },
+    UrlToPath { url: SafeUrl },
     /// An error that occurs when multiple packages with the same
     /// name were found when identifying the root packages.
     #[error("Found multiple packages matching `{name}`", name = name.cyan())]
@@ -10012,6 +10752,15 @@ enum LockErrorKind {
         package: PackageId,
         /// The ID of the dependency whose inclusion is ambiguous.
         dependency: PackageId,
+    },
+    /// Recursive extra conditions leave a package's export marker undetermined.
+    #[error(
+        "Cannot determine whether to export `{package}` because its dependency markers contain recursive extra conditions",
+        package = package.cyan()
+    )]
+    UnresolvedExportConflict {
+        /// The package whose inclusion remains undetermined.
+        package: PackageId,
     },
     /// An error that occurs when resolving metadata for a package.
     #[error("Failed to generate package metadata for `{id}`", id = id.cyan())]
@@ -10075,7 +10824,7 @@ enum SourceParseError {
         given: String,
         /// The URL parse error.
         #[source]
-        err: DisplaySafeUrlError,
+        err: SafeUrlError,
     },
     /// An error that occurs when a Git URL is missing a precise commit SHA.
     #[error("Missing SHA in source `{given}`")]
@@ -10123,14 +10872,7 @@ fn marker_is_unreachable(requires_python: &RequiresPython, marker: MarkerTree) -
         return false;
     }
 
-    environment.to_dnf().into_iter().all(|conjunction| {
-        let marker = conjunction
-            .into_iter()
-            .fold(MarkerTree::TRUE, |marker, expression| {
-                marker.and(MarkerTree::expression(expression))
-            });
-        requires_python.simplify_markers(marker).is_false()
-    })
+    environment.is_unreachable()
 }
 
 /// Simplify an edge marker using the PEP 508 conditions that must already hold to reach its parent
@@ -10155,71 +10897,60 @@ fn simplify_dependency_marker(
     marker
 }
 
-/// Returns the simplified string-ified version of each marker given.
-///
-/// Note that the marker strings returned will include conflict markers if they
-/// are present.
+/// Format the canonical fork markers without discarding conflict conditions.
 fn simplified_universal_markers(
     markers: &[UniversalMarker],
     requires_python: &RequiresPython,
 ) -> Vec<String> {
-    canonical_marker_trees(markers, requires_python)
-        .into_iter()
-        .filter_map(MarkerTree::try_to_string)
-        .collect()
-}
-
-/// Canonicalize universal markers to match the form persisted in `uv.lock`.
-///
-/// When the PEP 508 portions of the markers are disjoint, the lockfile stores
-/// only those simplified PEP 508 markers. Otherwise, it stores the simplified
-/// combined markers (including conflict markers). Markers that serialize to
-/// `true` are omitted.
-fn canonicalize_universal_markers(
-    markers: &[UniversalMarker],
-    requires_python: &RequiresPython,
-) -> Vec<UniversalMarker> {
-    canonical_marker_trees(markers, requires_python)
-        .into_iter()
-        .map(|marker| {
-            let simplified = SimplifiedMarkerTree::new(requires_python, marker);
-            UniversalMarker::from_combined(simplified.into_marker(requires_python))
+    markers
+        .iter()
+        .filter_map(|marker| {
+            SimplifiedMarkerTree::new(requires_python, marker.combined()).try_to_string()
         })
         .collect()
 }
 
-/// Return the simplified marker trees that would be persisted in `uv.lock`.
-fn canonical_marker_trees(
+/// Which conditions to retain in the resolution markers written to `uv.lock`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ForkMarkerPolicy {
+    /// Use only the distinct PEP 508 markers when they are pairwise disjoint.
+    /// If they overlap, keep the conflict conditions to distinguish the forks.
+    PreferPep508,
+    /// Keep each fork's conflict conditions so a root group can select between
+    /// versions with identical PEP 508 markers.
+    PreserveConflicts,
+}
+
+/// Canonicalize universal markers for `uv.lock`, omitting markers that simplify to `true`.
+fn canonicalize_universal_markers(
     markers: &[UniversalMarker],
     requires_python: &RequiresPython,
-) -> Vec<MarkerTree> {
-    let mut pep508_only = vec![];
-    let mut seen = FxHashSet::default();
-    for marker in markers {
-        let simplified =
-            SimplifiedMarkerTree::new(requires_python, marker.pep508()).as_simplified_marker_tree();
-        if seen.insert(simplified) {
-            pep508_only.push(simplified);
+    policy: ForkMarkerPolicy,
+) -> Vec<UniversalMarker> {
+    let canonicalize = |marker: MarkerTree| {
+        (!marker.is_true())
+            .then(|| UniversalMarker::from_combined(requires_python.complexify_markers(marker)))
+    };
+    if policy != ForkMarkerPolicy::PreserveConflicts {
+        let mut seen = FxHashSet::default();
+        let pep508_only = markers
+            .iter()
+            .map(|marker| requires_python.simplify_markers(marker.pep508()))
+            .filter(|marker| seen.insert(*marker))
+            .collect::<Vec<_>>();
+        if pep508_only
+            .iter()
+            .tuple_combinations()
+            .all(|(&left, &right)| left.is_disjoint(right))
+        {
+            return pep508_only.into_iter().filter_map(canonicalize).collect();
         }
     }
-    let any_overlap = pep508_only
-        .iter()
-        .tuple_combinations()
-        .any(|(&marker1, &marker2)| !marker1.is_disjoint(marker2));
-    let markers = if !any_overlap {
-        pep508_only
-    } else {
-        markers
-            .iter()
-            .map(|marker| {
-                SimplifiedMarkerTree::new(requires_python, marker.combined())
-                    .as_simplified_marker_tree()
-            })
-            .collect()
-    };
+
     markers
-        .into_iter()
-        .filter(|marker| !marker.is_true())
+        .iter()
+        .map(|marker| requires_python.simplify_markers(marker.combined()))
+        .filter_map(canonicalize)
         .collect()
 }
 
@@ -10236,6 +10967,10 @@ fn is_wheel_unreachable_for_marker(
     marker: &UniversalMarker,
     tags: Option<&Tags>,
 ) -> bool {
+    // TODO(konsti): Include wheel variants in lockfiles when supported.
+    if filename.variant().is_some() {
+        return true;
+    }
     if let Some(tags) = tags
         && !filename.compatibility(tags).is_compatible()
     {
@@ -10257,6 +10992,12 @@ fn is_wheel_unreachable_for_marker(
     let platform_tags = filename.platform_tags();
 
     if platform_tags.iter().all(PlatformTag::is_any) {
+        return false;
+    }
+
+    // Emulated x86_64 Python on Windows ARM64 reports `ARM64` for `platform_machine` but requires
+    // `win_amd64` wheels. Keep them unless concrete tags or `Requires-Python` already rejected them.
+    if platform_tags.contains(&PlatformTag::WinAmd64) && !marker.is_disjoint(*WINDOWS_ARM_MARKERS) {
         return false;
     }
 
@@ -10423,29 +11164,52 @@ fn is_wheel_unreachable_for_marker(
     false
 }
 
-pub(crate) fn is_wheel_unreachable(
-    filename: &WheelFilename,
-    graph: &ResolverOutput,
-    requires_python: &RequiresPython,
-    node_index: NodeIndex,
-    tags: Option<&Tags>,
-) -> bool {
-    is_wheel_unreachable_for_marker(
-        filename,
-        requires_python,
-        graph.graph[node_index].marker(),
-        tags,
-    )
-}
-
 #[cfg(test)]
 mod tests {
-    use uv_distribution_types::HashCollection;
+    use std::slice;
+
+    use test_case::test_case;
+    use uv_distribution_types::HashOutput;
     use uv_pep440::VersionSpecifiers;
     use uv_pep508::MarkerEnvironmentBuilder;
     use uv_warnings::anstream;
 
     use super::*;
+
+    /// The disjunctions retain an impossible platform combination across decision branches.
+    /// Removing the extra must still leave that combination unreachable.
+    #[test]
+    fn marker_reachability_checks_platform_exclusions() {
+        let requires_python =
+            RequiresPython::from_specifiers(">=3.8".parse().expect("valid bounds"));
+        let extra: MarkerTree = "extra == 'a'".parse().expect("valid marker");
+        let posix: MarkerTree = "os_name == 'posix'".parse().expect("valid marker");
+        let windows: MarkerTree = "sys_platform == 'win32'".parse().expect("valid marker");
+        let marker = posix.or(extra).and(windows.or(extra)).and(extra.negate());
+
+        assert!(marker_is_unreachable(&requires_python, marker));
+        assert!(!marker_is_unreachable(&requires_python, marker.or(windows)));
+    }
+
+    /// A reachable Python branch can mask incompatible platforms until the project's
+    /// Python bounds eliminate it.
+    #[test]
+    fn marker_reachability_checks_python_bounds() {
+        let python: MarkerTree = "python_full_version < '3.10'"
+            .parse()
+            .expect("valid marker");
+        let posix: MarkerTree = "os_name == 'posix'".parse().expect("valid marker");
+        let windows: MarkerTree = "sys_platform == 'win32'".parse().expect("valid marker");
+        let marker = posix.or(python).and(windows.or(python));
+
+        let requires_python =
+            RequiresPython::from_specifiers(">=3.8".parse().expect("valid bounds"));
+        assert!(!marker_is_unreachable(&requires_python, marker));
+
+        let requires_python =
+            RequiresPython::from_specifiers(">=3.10".parse().expect("valid bounds"));
+        assert!(marker_is_unreachable(&requires_python, marker));
+    }
 
     /// Assert a given display snapshot, stripping ANSI color codes.
     macro_rules! assert_stripped_snapshot {
@@ -10454,6 +11218,51 @@ mod tests {
             let expr = format!("{}", anstream::adapter::strip_str(&expr));
             insta::assert_snapshot!(expr, @$snapshot);
         }};
+    }
+
+    /// Two sources can have the same diagnostic label after their URL queries are removed.
+    #[test]
+    fn selection_conflict_retains_distinct_sources() -> Result<(), Box<dyn Error>> {
+        let lock: Lock = toml::from_str(
+            r#"
+version = 1
+revision = 5
+requires-python = ">=3.12"
+
+[manifest]
+requirements = [{ name = "demo" }]
+
+[[package]]
+name = "demo"
+version = "1.0.0"
+source = { registry = "https://example.org/simple?token=one" }
+
+[[package]]
+name = "demo"
+version = "1.0.0"
+source = { registry = "https://example.org/simple?token=two" }
+"#,
+        )?;
+        let Some(LockSatisfactionError::ConflictingDependencySelections(conflict)) =
+            VersionChecker::check(
+                &lock,
+                &BTreeMap::new(),
+                &DependencyMetadata::default(),
+                Constraints::default(),
+                &DependencyModifiers::default(),
+            )
+        else {
+            return Err("expected conflicting selections".into());
+        };
+        assert_ne!(conflict.first.source, conflict.second.source);
+        assert_stripped_snapshot!(conflict, @"Locked packages `demo==1.0.0 @ registry+https://example.org/simple` and `demo==1.0.0 @ registry+https://example.org/simple` can be selected together.");
+        insta::assert_debug_snapshot!(conflict, @r#"
+        DependencySelectionConflict {
+            first: "demo==1.0.0 @ registry+https://example.org/simple",
+            second: "demo==1.0.0 @ registry+https://example.org/simple",
+        }
+        "#);
+        Ok(())
     }
 
     fn marker_environment() -> MarkerEnvironment {
@@ -10475,7 +11284,7 @@ mod tests {
 
     #[test]
     fn git_source_rejects_mismatched_exact_revision() -> Result<(), Box<dyn Error>> {
-        let url = Url::parse(
+        let url = SafeUrl::parse(
             "https://example.com/repository?rev=0dacfd662c64cb4ceb16e6cf65a157a8b715b979#b270df1a2fb5d012294e9aaf05e7e0bab1e6a389",
         )?;
         assert_eq!(
@@ -10486,17 +11295,17 @@ mod tests {
             })
         );
 
-        let url = Url::parse(
+        let url = SafeUrl::parse(
             "https://example.com/repository?rev=0DACFD662C64CB4CEB16E6CF65A157A8B715B979#0dacfd662c64cb4ceb16e6cf65a157a8b715b979",
         )?;
         assert!(GitSource::from_url(&url).is_ok());
 
-        let url = Url::parse(
+        let url = SafeUrl::parse(
             "https://example.com/repository?rev=0dacfd6#b270df1a2fb5d012294e9aaf05e7e0bab1e6a389",
         )?;
         assert!(GitSource::from_url(&url).is_ok());
 
-        let url = Url::parse(
+        let url = SafeUrl::parse(
             "https://example.com/repository?branch=0dacfd662c64cb4ceb16e6cf65a157a8b715b979#b270df1a2fb5d012294e9aaf05e7e0bab1e6a389",
         )?;
         assert!(GitSource::from_url(&url).is_ok());
@@ -10527,7 +11336,9 @@ wheels = [{ filename = "local-1.0.0-py3-none-any.whl", hash = "sha256:53a42340ae
         )
         .expect("valid lock");
         let root = std::env::current_dir().expect("current directory");
-        let hasher = lock.hash_strategy(&root).expect("valid source paths");
+        let hasher = lock
+            .hash_strategy(&root, &FxHashSet::default())
+            .expect("valid source paths");
         let digest = HashDigest::from_str(
             "sha256:53a42340ae36747fb1471f9b4b7958be1f6e2e5fc234f931aafa3e454fd31dfb",
         )
@@ -10535,24 +11346,21 @@ wheels = [{ filename = "local-1.0.0-py3-none-any.whl", hash = "sha256:53a42340ae
         let remote = "https://example.com/remote-1.0.0-py3-none-any.whl"
             .parse()
             .expect("valid URL");
-        let local = DisplaySafeUrl::from_file_path(root.join("local-1.0.0-py3-none-any.whl"))
+        let local = SafeUrl::from_file_path(root.join("local-1.0.0-py3-none-any.whl"))
             .expect("valid file URL");
         let unknown = "https://example.com/unknown-1.0.0-py3-none-any.whl"
             .parse()
             .expect("valid URL");
-        assert_eq!(hasher.collection(), HashCollection::None);
+        assert_eq!(hasher.output(), HashOutput::None);
         assert_eq!(
-            hasher.archive_policy_for_url(&remote),
-            ArchiveHashPolicy::All(slice::from_ref(&digest))
+            hasher.expected_for_url(&remote),
+            ExpectedHashes::all(slice::from_ref(&digest))
         );
         assert_eq!(
-            hasher.archive_policy_for_url(&local),
-            ArchiveHashPolicy::All(slice::from_ref(&digest))
+            hasher.expected_for_url(&local),
+            ExpectedHashes::all(slice::from_ref(&digest))
         );
-        assert_eq!(
-            hasher.archive_policy_for_url(&unknown),
-            ArchiveHashPolicy::None
-        );
+        assert_eq!(hasher.expected_for_url(&unknown), ExpectedHashes::none());
     }
 
     #[test]
@@ -10921,19 +11729,15 @@ source = { editable = "path/to/a" }
         insta::assert_debug_snapshot!(result);
     }
 
-    #[test]
-    fn wheel_sources_deserialize() {
-        for source in [
-            r#"url = "https://example.com/dependency-1.0.0-py3-none-any.whl""#,
-            r#"path = "dependency-1.0.0-py3-none-any.whl""#,
-            r#"filename = "dependency-1.0.0-py3-none-any.whl""#,
-        ] {
-            let wheel: Wheel = toml::from_str(source).expect("valid wheel source");
-            assert_eq!(
-                wheel.filename.to_string(),
-                "dependency-1.0.0-py3-none-any.whl"
-            );
-        }
+    #[test_case(r#"url = "https://example.com/dependency-1.0.0-py3-none-any.whl""#; "url")]
+    #[test_case(r#"path = "dependency-1.0.0-py3-none-any.whl""#; "path")]
+    #[test_case(r#"filename = "dependency-1.0.0-py3-none-any.whl""#; "filename")]
+    fn wheel_sources_deserialize(source: &str) {
+        let wheel: Wheel = toml::from_str(source).expect("valid wheel source");
+        assert_eq!(
+            wheel.filename.to_string(),
+            "dependency-1.0.0-py3-none-any.whl"
+        );
     }
 
     #[test]

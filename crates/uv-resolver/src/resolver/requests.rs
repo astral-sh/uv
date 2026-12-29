@@ -1,24 +1,29 @@
 use std::sync::Arc;
 
 use tokio::sync::mpsc::Sender;
+use tokio::sync::oneshot;
 
 use uv_distribution_types::{
-    Dist, DistributionId, Identifier, IndexMetadata, IndexUrl, Name, ResolvedDistRef,
+    BuiltDist, Dist, DistributionId, Identifier, IndexMetadata, IndexUrl, Name, ResolutionRecorder,
 };
 use uv_normalize::PackageName;
 use uv_once_map::Registration;
 use uv_pep440::Version;
 
+use crate::preferences::PackagePreferences;
+use crate::prioritized_distribution::RegistryVariantsJson;
 use crate::pubgrub::Range;
-use crate::resolver::index::FxRegisteredEntry;
+use crate::resolved::ResolvedDistRef;
+use crate::resolver::index::{FxRegisteredEntry, ParsedVariantsJsonResponse};
 use crate::resolver::{InMemoryIndex, MetadataResponse, Request, VersionsResponse};
-use crate::{PythonRequirement, ResolveError};
+use crate::{PythonRequirement, ResolveError, ResolverEnvironment};
 
 /// A blocking solver-side handle for requesting metadata from the asynchronous fetcher.
 #[derive(Clone)]
 pub(crate) struct MetadataRequests {
     index: InMemoryIndex,
     sender: Sender<Request>,
+    recorder: Option<ResolutionRecorder>,
 }
 
 /// A distribution request whose cache identity is derived from the requested distribution.
@@ -85,9 +90,35 @@ impl RegisteredMetadata<'_> {
     }
 }
 
+/// Index-level variant metadata registered for a selected package version.
+#[derive(Clone, Debug)]
+pub(crate) struct RegisteredVariantsJson<'index>(
+    FxRegisteredEntry<'index, RegistryVariantsJson, Arc<ParsedVariantsJsonResponse>>,
+);
+
+impl RegisteredVariantsJson<'_> {
+    pub(crate) fn wait(&self) -> Arc<ParsedVariantsJsonResponse> {
+        self.0.wait_blocking()
+    }
+}
+
 impl MetadataRequests {
-    pub(crate) fn new(index: InMemoryIndex, sender: Sender<Request>) -> Self {
-        Self { index, sender }
+    pub(crate) fn new(
+        index: InMemoryIndex,
+        sender: Sender<Request>,
+        recorder: Option<ResolutionRecorder>,
+    ) -> Self {
+        Self {
+            index,
+            sender,
+            recorder,
+        }
+    }
+
+    /// Tell the fetcher that subsequent requests belong to a new resolver fork.
+    pub(crate) fn fork(&self) -> Result<(), ResolveError> {
+        self.sender.blocking_send(Request::Fork)?;
+        Ok(())
     }
 
     /// Schedule a package version request without retaining a handle.
@@ -96,6 +127,9 @@ impl MetadataRequests {
         name: &PackageName,
         index: Option<&IndexMetadata>,
     ) -> Result<(), ResolveError> {
+        if let Some(recorder) = &self.recorder {
+            recorder.exclude_newer(name);
+        }
         let registered = if let Some(index) = index {
             self.index
                 .explicit()
@@ -116,6 +150,9 @@ impl MetadataRequests {
         name: &PackageName,
         index: Option<&IndexMetadata>,
     ) -> Result<PendingVersions<'_>, ResolveError> {
+        if let Some(recorder) = &self.recorder {
+            recorder.exclude_newer(name);
+        }
         if let Some(index) = index {
             let entry = match self
                 .index
@@ -148,6 +185,9 @@ impl MetadataRequests {
         &self,
         request: MetadataRequest<'_>,
     ) -> Result<(), ResolveError> {
+        if let Some(recorder) = &self.recorder {
+            recorder.dependency_metadata(request.name());
+        }
         if self.index.distributions().register(request.id()) {
             self.sender.blocking_send(request.into_request())?;
         }
@@ -162,6 +202,9 @@ impl MetadataRequests {
         request: MetadataRequest<'_>,
         validate: impl FnOnce(&MetadataRequest<'_>) -> Result<(), ResolveError>,
     ) -> Result<RegisteredMetadata<'_>, ResolveError> {
+        if let Some(recorder) = &self.recorder {
+            recorder.dependency_metadata(request.name());
+        }
         let entry = match self.index.distributions().register_entry(request.id()) {
             Registration::New(entry) => {
                 validate(&request)?;
@@ -173,23 +216,64 @@ impl MetadataRequests {
         Ok(RegisteredMetadata(entry))
     }
 
+    /// Schedule variant metadata retrieval once for the selected package version.
+    pub(crate) fn request_variants_json(
+        &self,
+        variants_json: &RegistryVariantsJson,
+    ) -> Result<RegisteredVariantsJson<'_>, ResolveError> {
+        let entry = match self
+            .index
+            .variants_json()
+            .register_entry(variants_json.clone())
+        {
+            Registration::New(entry) => {
+                self.sender
+                    .blocking_send(Request::VariantsJson(variants_json.clone()))?;
+                entry
+            }
+            Registration::Existing(entry) => entry,
+        };
+        Ok(RegisteredVariantsJson(entry))
+    }
+
+    /// Read embedded variant metadata for a wheel being considered by the solver.
+    pub(crate) fn read_wheel_variant(
+        &self,
+        wheel: BuiltDist,
+    ) -> Result<Option<ParsedVariantsJsonResponse>, ResolveError> {
+        let (send, recv) = oneshot::channel();
+        self.sender.blocking_send(Request::WheelVariant {
+            wheel,
+            response: send,
+        })?;
+        recv.blocking_recv()
+            .map_err(|_| ResolveError::ChannelClosed)
+    }
+
     /// Schedule speculative candidate selection using an already-requested package version map.
     pub(crate) fn prefetch(
         &self,
         name: &PackageName,
         range: &Range<Version>,
         python_requirement: &PythonRequirement,
+        preferences: Option<PackagePreferences>,
+        env: &ResolverEnvironment,
     ) -> Result<(), ResolveError> {
         self.sender.blocking_send(Request::Prefetch(
             name.clone(),
             range.clone(),
             python_requirement.clone(),
+            preferences,
+            env.clone(),
         ))?;
         Ok(())
     }
 
     /// Acquire metadata registered during input preparation or package visitation.
     pub(crate) fn metadata(&self, dist: &Dist) -> Result<RegisteredMetadata<'_>, ResolveError> {
+        if let Some(recorder) = &self.recorder {
+            recorder.dependency_metadata(dist.name());
+        }
         self.index
             .distributions()
             .get_registered(dist.distribution_id())

@@ -7,24 +7,24 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
-use tracing::{debug, trace, warn};
+use tracing::{debug, warn};
 
 use uv_cache_info::Timestamp;
-use uv_fs::{LockedFile, LockedFileError, LockedFileMode, Simplified, cachedir, directories};
+use uv_errors::{Hinted, Hints};
+use uv_fs::cachedir::{ensure_cachedir_tag, has_cachedir_tag};
+use uv_fs::{LockedFile, LockedFileError, LockedFileMode, Simplified, directories};
 use uv_normalize::PackageName;
 use uv_pypi_types::ResolutionMetadata;
 
-pub use crate::by_timestamp::CachedByTimestamp;
 #[cfg(feature = "clap")]
 pub use crate::cli::CacheArgs;
 use crate::removal::Remover;
-pub use crate::removal::{Removal, RemovalAccounting};
+pub use crate::removal::{PhysicalBytes, Removal, RemovalAccounting};
 pub use crate::wheel::WheelCache;
 use crate::wheel::WheelCacheKind;
-pub use archive::{ArchiveFileId, ArchiveId};
+pub use archive::ArchiveId;
 
 mod archive;
-mod by_timestamp;
 #[cfg(feature = "clap")]
 mod cli;
 mod removal;
@@ -35,7 +35,6 @@ mod wheel;
 /// Must be kept in-sync with the version in [`CacheBucket::to_str`].
 pub const ARCHIVE_VERSION: u8 = 0;
 
-/// Error locking a cache entry or shard
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
@@ -46,6 +45,17 @@ pub enum Error {
     Absolute(#[source] io::Error),
     #[error("Could not acquire lock")]
     Acquire(#[from] LockedFileError),
+    #[error("The cache at `{}` does not have a valid `CACHEDIR.TAG` file", _0.user_display())]
+    InvalidCacheTag(PathBuf),
+}
+
+impl Hinted for Error {
+    fn hints(&self) -> Hints<'_> {
+        match self {
+            Self::InvalidCacheTag(_) => Hints::from("Use `--force` to skip the cache tag check"),
+            Self::Io(_) | Self::Init(..) | Self::Absolute(_) | Self::Acquire(_) => Hints::none(),
+        }
+    }
 }
 
 /// A [`CacheEntry`] which may or may not exist yet.
@@ -94,7 +104,7 @@ impl CacheEntry {
 
     /// Acquire the [`CacheEntry`] as an exclusive lock.
     pub async fn lock(&self) -> Result<LockedFile, Error> {
-        fs_err::create_dir_all(self.dir())?;
+        fs_err::tokio::create_dir_all(self.dir()).await?;
         Ok(LockedFile::acquire(
             self.path(),
             LockedFileMode::Exclusive,
@@ -128,7 +138,7 @@ impl CacheShard {
 
     /// Acquire the cache entry as an exclusive lock.
     pub async fn lock(&self) -> Result<LockedFile, Error> {
-        fs_err::create_dir_all(self.as_ref())?;
+        fs_err::tokio::create_dir_all(self.as_ref()).await?;
         Ok(LockedFile::acquire(
             self.join(".lock"),
             LockedFileMode::Exclusive,
@@ -157,6 +167,22 @@ impl Deref for CacheShard {
     }
 }
 
+/// Shared wheel files, grouped by a prefix of the file digest.
+#[derive(Debug, Clone)]
+pub struct ArchiveFiles {
+    root: PathBuf,
+}
+
+impl ArchiveFiles {
+    /// Return the path for a hex digest of a file's contents and executable status.
+    pub fn file(&self, digest: &str) -> PathBuf {
+        let shard = digest.get(..2).unwrap_or(digest);
+        let mut path = self.root.join(shard);
+        path.push(digest);
+        path
+    }
+}
+
 /// The main cache abstraction.
 ///
 /// While the cache is active, it holds a read (shared) lock that prevents cache cleaning
@@ -166,14 +192,14 @@ pub struct Cache {
     root: PathBuf,
     /// The refresh strategy to use when reading from the cache.
     refresh: Refresh,
+    /// Ensure that `uv cache` operations don't remove items from the cache that are used by another
+    /// uv process. Drop the lock before a temporary directory so it can be removed on Windows.
+    lock_file: Option<Arc<LockedFile>>,
     /// A temporary cache directory, if the user requested `--no-cache`.
     ///
     /// Included to ensure that the temporary directory exists for the length of the operation, but
     /// is dropped at the end as appropriate.
     temp_dir: Option<Arc<tempfile::TempDir>>,
-    /// Ensure that `uv cache` operations don't remove items from the cache that are used by another
-    /// uv process.
-    lock_file: Option<Arc<LockedFile>>,
     /// The storage accounting used when removing cache entries.
     removal_accounting: RemovalAccounting,
 }
@@ -193,6 +219,7 @@ impl Cache {
     /// Create a temporary cache directory.
     pub fn temp() -> Result<Self, io::Error> {
         let temp_dir = tempfile::tempdir()?;
+        ensure_cachedir_tag(temp_dir.path())?;
         Ok(Self {
             root: temp_dir.path().to_path_buf(),
             refresh: Refresh::None(Timestamp::now()),
@@ -291,8 +318,8 @@ impl Cache {
             None => Err(Self {
                 root,
                 refresh,
-                temp_dir,
                 lock_file,
+                temp_dir,
                 removal_accounting,
             }),
         }
@@ -328,9 +355,11 @@ impl Cache {
         self.bucket(CacheBucket::Archive).join(id)
     }
 
-    /// Return the path to an archive file in the cache.
-    pub fn archive_file(&self, id: &ArchiveFileId) -> PathBuf {
-        self.bucket(CacheBucket::Files).join(id)
+    /// Return the shared file store for wheel archives.
+    pub fn archive_files(&self) -> ArchiveFiles {
+        ArchiveFiles {
+            root: self.bucket(CacheBucket::Files),
+        }
     }
 
     /// Create a temporary directory to be used as a Python virtual environment.
@@ -430,13 +459,14 @@ impl Cache {
 
     /// Persist a temporary directory to the artifact store under a caller-selected ID.
     ///
-    /// If another writer has already persisted the same ID, discard `temp_dir` and link `path` to
-    /// the existing archive entry. The ID must therefore uniquely identify the directory contents.
+    /// The ID must uniquely identify the directory contents. If the ID already exists, reuse the
+    /// archive only if `can_reuse` accepts it. Otherwise, persist `temp_dir` under a fresh ID.
     pub async fn persist_with_id(
         &self,
         temp_dir: tempfile::TempDir,
         path: impl AsRef<Path>,
         id: ArchiveId,
+        can_reuse: impl FnOnce(&Path) -> bool,
     ) -> io::Result<ArchiveId> {
         // Move the temporary directory into the directory store.
         let archive_entry = self.entry(CacheBucket::Archive, "", &id);
@@ -444,6 +474,10 @@ impl Cache {
         if let Err(err) = uv_fs::rename_with_retry(temp_dir.path(), archive_entry.path()).await {
             if !archive_entry.path().is_dir() {
                 return Err(err);
+            }
+            if !can_reuse(archive_entry.path()) {
+                // Other cache entries may still reference this directory, so leave it in place.
+                return self.persist(temp_dir.path(), path).await;
             }
         }
 
@@ -461,11 +495,8 @@ impl Cache {
 
     /// Populate the cache scaffold.
     fn create_base_files(root: &PathBuf) -> io::Result<()> {
-        // Create the cache directory, if it doesn't exist.
-        fs_err::create_dir_all(root)?;
-
         // Add the CACHEDIR.TAG.
-        cachedir::ensure_tag(root)?;
+        ensure_cachedir_tag(root)?;
 
         // Add the .gitignore.
         match fs_err::OpenOptions::new()
@@ -526,7 +557,7 @@ impl Cache {
     pub async fn init(self) -> Result<Self, Error> {
         let root = &self.root;
 
-        Self::create_base_files(root).map_err(|err| Error::Init(root.clone(), err))?;
+        fs_err::create_dir_all(root).map_err(|err| Error::Init(root.clone(), err))?;
 
         // Block cache removal operations from interfering.
         let lock_file = match LockedFile::acquire(
@@ -551,6 +582,7 @@ impl Cache {
             Err(err) => return Err(err.into()),
         };
 
+        Self::create_base_files(root).map_err(|err| Error::Init(root.clone(), err))?;
         Ok(Self {
             root: std::path::absolute(root).map_err(Error::Absolute)?,
             lock_file,
@@ -562,7 +594,7 @@ impl Cache {
     pub fn init_no_wait(self) -> Result<Option<Self>, Error> {
         let root = &self.root;
 
-        Self::create_base_files(root).map_err(|err| Error::Init(root.clone(), err))?;
+        fs_err::create_dir_all(root).map_err(|err| Error::Init(root.clone(), err))?;
 
         // Block cache removal operations from interfering.
         let Some(lock_file) = LockedFile::acquire_no_wait(
@@ -572,6 +604,7 @@ impl Cache {
         ) else {
             return Ok(None);
         };
+        Self::create_base_files(root).map_err(|err| Error::Init(root.clone(), err))?;
         Ok(Some(Self {
             root: std::path::absolute(root).map_err(Error::Absolute)?,
             lock_file: Some(Arc::new(lock_file)),
@@ -579,42 +612,56 @@ impl Cache {
         }))
     }
 
+    /// Prepare for cleanup after attempting to acquire the exclusive lock.
+    ///
+    /// With `force`, skip the cache tag check even if the lock was acquired.
+    pub fn into_cleanup(self, force: bool) -> Result<CacheCleanup, Error> {
+        if force || has_cachedir_tag(&self.root)? {
+            return Ok(CacheCleanup(self));
+        }
+
+        // An empty cache may contain only the lock acquired by the current command.
+        let mut entries = fs_err::read_dir(&self.root)?;
+        let Some(entry) = entries.next().transpose()? else {
+            return Ok(CacheCleanup(self));
+        };
+        if entry.file_name() == ".lock"
+            && entry.file_type()?.is_file()
+            && entries.next().transpose()?.is_none()
+        {
+            return Ok(CacheCleanup(self));
+        }
+
+        Err(Error::InvalidCacheTag(self.root))
+    }
+}
+
+/// A cache prepared for cleanup by [`Cache::into_cleanup`].
+pub struct CacheCleanup(Cache);
+
+impl Deref for CacheCleanup {
+    type Target = Cache;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl CacheCleanup {
     /// Clear the cache, removing all entries.
     pub fn clear(self, reporter: Box<dyn CleanReporter>) -> Result<Removal, io::Error> {
-        // Remove everything but `.lock`, Windows does not allow removal of a locked file
-        let mut removal = Remover::new(reporter)
+        // Waiters may have already opened the lock. Retain its path and directory so they acquire
+        // the same lock as new uv processes. Resolve only the root: never follow links inside it.
+        let root = fs_err::canonicalize(&self.root)?;
+        Remover::new(reporter)
             .with_removal_accounting(self.removal_accounting)
-            .rm_rf(&self.root, true)?;
-        let Self {
-            root, lock_file, ..
-        } = self;
-
-        // Remove the `.lock` file, unlocking it first
-        if let Some(lock) = lock_file {
-            drop(lock);
-            fs_err::remove_file(root.join(".lock"))?;
-        }
-        removal.num_files += 1;
-
-        // Remove the root directory
-        match fs_err::remove_dir(root) {
-            Ok(()) => {
-                removal.num_dirs += 1;
-            }
-            // On Windows, when `--force` is used, the `.lock` file can exist and be unremovable,
-            // so we make this non-fatal
-            Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => {
-                trace!("Failed to remove root cache directory: not empty");
-            }
-            Err(err) => return Err(err),
-        }
-
-        Ok(removal)
+            .rm_rf(&root, true)
     }
 
     /// Remove a package from the cache.
     ///
-    /// Unreferenced file objects are removed separately by [`Cache::prune_archive_files`].
+    /// After removing all requested packages, call [`Self::prune_archive_metadata`] and
+    /// [`Self::prune_archive_files`] to clean up unreferenced entries.
     ///
     /// Returns the number of entries removed from the cache.
     pub fn remove(&self, name: &PackageName) -> io::Result<Removal> {
@@ -643,6 +690,25 @@ impl Cache {
             }
         }
 
+        Ok(summary)
+    }
+
+    /// Remove metadata for archives that no longer exist.
+    pub fn prune_archive_metadata(&self) -> Result<Removal, io::Error> {
+        let metadata = self.bucket(CacheBucket::ArchiveMetadata);
+        if metadata.is_symlink() {
+            return Ok(self.removal());
+        }
+
+        let mut summary = self.removal();
+        let archives = self.bucket(CacheBucket::Archive);
+        for path in uv_fs::files(metadata)? {
+            if let Some(id) = path.file_name()
+                && !archives.join(id).try_exists()?
+            {
+                summary += self.remove_path(path)?;
+            }
+        }
         Ok(summary)
     }
 
@@ -746,7 +812,21 @@ impl Cache {
             Err(err) => return Err(err),
         }
 
-        // Third, if enabled, remove all unzipped wheels, leaving only the wheel archives.
+        // Third, remove all temporary build environments.
+        match fs_err::read_dir(self.bucket(CacheBucket::Builds)) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry?;
+                    let path = entry.path();
+                    debug!("Removing temporary build environment: {}", path.display());
+                    summary += self.remove_path(path)?;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+            Err(err) => return Err(err),
+        }
+
+        // Fourth, if enabled, remove all unzipped wheels, leaving only the wheel archives.
         if ci {
             // Remove the entire pre-built wheel cache, since every entry is an unzipped wheel.
             match fs_err::read_dir(self.bucket(CacheBucket::Wheels)) {
@@ -791,6 +871,14 @@ impl Cache {
                             continue;
                         }
 
+                        // Visit nested build settings shards separately so their metadata survives.
+                        if entry.file_name() != "src"
+                            && entry.file_type()?.is_dir()
+                            && path.join("metadata.msgpack").exists()
+                        {
+                            continue;
+                        }
+
                         // Retain any built wheel archives.
                         if path
                             .extension()
@@ -806,7 +894,7 @@ impl Cache {
             }
         }
 
-        // Fourth, remove any unused archives (by searching for archives that are not symlinked).
+        // Fifth, remove any unused archives (by searching for archives that are not symlinked).
         let references = self.find_archive_references()?;
 
         match fs_err::read_dir(self.bucket(CacheBucket::Archive)) {
@@ -825,7 +913,14 @@ impl Cache {
             Err(err) => return Err(err),
         }
 
-        summary += self.prune_archive_files()?;
+        summary += self.prune_archive_metadata()?;
+        summary += if ci {
+            // The wheels we keep in CI live in the source distribution cache. Removing
+            // the shared files leaves the hardlinks in installed environments intact.
+            self.remove_path(self.bucket(CacheBucket::Files))
+        } else {
+            self.prune_archive_files()
+        }?;
 
         Ok(summary)
     }
@@ -836,7 +931,9 @@ impl Cache {
             .with_removal_accounting(self.removal_accounting)
             .rm_rf(path, false)
     }
+}
 
+impl Cache {
     /// Find all references to entries in the archive bucket.
     ///
     /// Archive entries are often referenced by symlinks in other cache buckets. This method
@@ -901,26 +998,7 @@ impl Cache {
     #[cfg(windows)]
     #[expect(clippy::unused_self)]
     fn create_link(&self, id: &ArchiveId, dst: impl AsRef<Path>) -> io::Result<()> {
-        // Serialize the link.
-        let link = Link::new(id.clone());
-        let contents = link.to_string();
-
-        // First, attempt to create a file at the location, but fail if it already exists.
-        match fs_err::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(dst.as_ref())
-        {
-            Ok(mut file) => {
-                // Write the target path to the file.
-                file.write_all(contents.as_bytes())?;
-                Ok(())
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                uv_fs::write_atomic_sync(dst, contents.as_bytes())
-            }
-            Err(err) => Err(err),
-        }
+        uv_fs::write_new_or_replace(dst, Link::new(id.clone()).to_string())
     }
 
     /// Resolve an archive link, returning the fully-resolved path.
@@ -1278,6 +1356,8 @@ pub enum CacheBucket {
     /// that cache entries can be atomically replaced and removed, as storing directories in the
     /// other buckets directly would make atomic operations impossible.
     Archive,
+    /// Optional metadata for extracted wheels, keyed by archive ID.
+    ArchiveMetadata,
     /// Content-addressed files that are hardlinked into cached archives.
     Files,
     /// Ephemeral virtual environments used to execute PEP 517 builds and other operations.
@@ -1291,54 +1371,63 @@ pub enum CacheBucket {
     /// Cached vulnerability data from [OSV](https://osv.dev/).
     ///
     /// Cache structure:
-    ///  * `osv-v0/vulnerability/<vuln_id>.msgpack` — cached full vulnerability records
+    ///  * `osv-v1/vulnerability/<vuln_id>.msgpack` — cached full vulnerability records
     Osv,
 }
 
 impl CacheBucket {
     fn to_str(self) -> &'static str {
         match self {
-            // Note that when bumping this, you'll also need to bump it
-            // in `crates/uv/tests/build/cache_prune.rs`.
-            // TODO(ww): Remove `uv_pypi_types::HashDigestWire` on the next cache bump
-            // or breaking release.
-            Self::SourceDistributions => "sdists-v9",
-            // Note that when bumping this, you'll also need to bump it
-            // in `crates/uv/tests/lock/lock.rs`.
-            Self::FlatIndex => "flat-index-v5",
-            Self::Git => "git-v1",
-            Self::Interpreter => "interpreter-v4",
-            // Note that when bumping this, you'll also need to bump it
-            // in `crates/uv/tests/build/cache_clean.rs`.
-            Self::Simple => "simple-v25",
-            // Note that when bumping this, you'll also need to bump it
-            // in `crates/uv/tests/build/cache_prune.rs`.
-            Self::Wheels => "wheels-v6",
+            Self::SourceDistributions => "sdists-v11",
+            Self::FlatIndex => "flat-index-v7",
+            Self::Git => "git-v2",
+            Self::Interpreter => "interpreter-v6",
+            Self::Simple => "simple-v28",
+            Self::Wheels => "wheels-v8",
             // Note that when bumping this, you'll also need to bump
             // `ARCHIVE_VERSION` in `crates/uv-cache/src/lib.rs`.
             Self::Archive => "archive-v0",
+            Self::ArchiveMetadata => "archive-metadata-v0",
             Self::Files => "files-v0",
             Self::Builds => "builds-v0",
             Self::Environments => "environments-v2",
-            Self::Python => "python-v0",
+            Self::Python => "python-v1",
             Self::Binaries => "binaries-v0",
-            Self::Osv => "osv-v0",
+            Self::Osv => "osv-v1",
         }
     }
 
     /// Remove a package from the cache bucket.
     ///
     /// Returns the number of entries removed from the cache.
-    fn remove(self, cache: &Cache, name: &PackageName) -> Result<Removal, io::Error> {
+    fn remove(self, cache: &CacheCleanup, name: &PackageName) -> Result<Removal, io::Error> {
         /// Returns `true` if the [`Path`] represents a built wheel for the given package.
         fn is_match(path: &Path, name: &PackageName) -> bool {
-            let Ok(metadata) = fs_err::read(path.join("metadata.msgpack")) else {
-                return false;
-            };
-            let Ok(metadata) = rmp_serde::from_slice::<ResolutionMetadata>(&metadata) else {
-                return false;
-            };
-            metadata.name == *name
+            // The metadata can be in the revision itself or one shard down, if build settings
+            // were used.
+            let walker = walkdir::WalkDir::new(path)
+                .min_depth(1)
+                .max_depth(2)
+                .into_iter();
+            // Unpacked source contents aren't uv cache entries.
+            for entry in walker.filter_entry(|entry| entry.file_name() != "src") {
+                let Ok(entry) = entry else {
+                    continue;
+                };
+                if entry.file_name() != "metadata.msgpack" {
+                    continue;
+                }
+                let Ok(metadata) = fs_err::read(entry.path()) else {
+                    continue;
+                };
+                let Ok(metadata) = rmp_serde::from_slice::<ResolutionMetadata>(&metadata) else {
+                    continue;
+                };
+                if metadata.name == *name {
+                    return true;
+                }
+            }
+            false
         }
 
         let mut summary = cache.removal();
@@ -1427,6 +1516,7 @@ impl CacheBucket {
             Self::Git
             | Self::Interpreter
             | Self::Archive
+            | Self::ArchiveMetadata
             | Self::Files
             | Self::Builds
             | Self::Environments
@@ -1440,7 +1530,7 @@ impl CacheBucket {
     }
 
     /// Return an iterator over all cache buckets.
-    fn iter() -> impl Iterator<Item = Self> {
+    pub fn iter() -> impl Iterator<Item = Self> {
         [
             Self::Wheels,
             Self::SourceDistributions,
@@ -1449,6 +1539,7 @@ impl CacheBucket {
             Self::Interpreter,
             Self::Simple,
             Self::Archive,
+            Self::ArchiveMetadata,
             Self::Files,
             Self::Builds,
             Self::Environments,
@@ -1550,6 +1641,8 @@ mod tests {
 
     use crate::ArchiveId;
 
+    #[cfg(unix)]
+    use super::CacheBucket;
     use super::{Cache, Link};
 
     #[test]
@@ -1588,11 +1681,9 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn prune_does_not_follow_environment_symlinks() {
-        use super::{Cache, CacheBucket};
-
-        let cache_root = tempfile::tempdir().unwrap();
+        let cache = Cache::temp().unwrap();
         let victim_root = tempfile::tempdir().unwrap();
-        let environments = cache_root.path().join(CacheBucket::Environments.to_str());
+        let environments = cache.bucket(CacheBucket::Environments);
         let victim_dir = victim_root.path().join("victim-dir");
 
         fs_err::create_dir_all(&environments).unwrap();
@@ -1600,7 +1691,8 @@ mod tests {
         fs_err::write(victim_dir.join("payload.txt"), "payload").unwrap();
         fs_err::os::unix::fs::symlink(&victim_dir, environments.join("escape")).unwrap();
 
-        let summary = Cache::from_path(cache_root.path()).prune(false).unwrap();
+        let cache = cache.into_cleanup(false).unwrap();
+        let summary = cache.prune(false).unwrap();
 
         assert_eq!(summary.num_files, 1);
         assert_eq!(summary.num_dirs, 0);
@@ -1612,14 +1704,10 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn prune_ci_does_not_follow_wheel_symlinks() {
-        use super::{Cache, CacheBucket};
-
-        let cache_root = tempfile::tempdir().unwrap();
+        let cache = Cache::temp().unwrap();
         let victim_root = tempfile::tempdir().unwrap();
-        let wheels = cache_root.path().join(CacheBucket::Wheels.to_str());
-        let source_distributions = cache_root
-            .path()
-            .join(CacheBucket::SourceDistributions.to_str());
+        let wheels = cache.bucket(CacheBucket::Wheels);
+        let source_distributions = cache.bucket(CacheBucket::SourceDistributions);
         let victim_dir = victim_root.path().join("victim-dir");
         let symlink = wheels.join("escape");
 
@@ -1629,7 +1717,8 @@ mod tests {
         fs_err::write(victim_dir.join("payload.txt"), "payload").unwrap();
         fs_err::os::unix::fs::symlink(&victim_dir, &symlink).unwrap();
 
-        let summary = Cache::from_path(cache_root.path()).prune(true).unwrap();
+        let cache = cache.into_cleanup(false).unwrap();
+        let summary = cache.prune(true).unwrap();
 
         assert_eq!(summary.num_files, 1);
         assert_eq!(summary.num_dirs, 0);
@@ -1641,11 +1730,9 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn prune_does_not_follow_archive_symlinks() {
-        use super::{Cache, CacheBucket};
-
-        let cache_root = tempfile::tempdir().unwrap();
+        let cache = Cache::temp().unwrap();
         let victim_root = tempfile::tempdir().unwrap();
-        let archives = cache_root.path().join(CacheBucket::Archive.to_str());
+        let archives = cache.bucket(CacheBucket::Archive);
         let victim_dir = victim_root.path().join("victim-dir");
         let symlink = archives.join("escape");
 
@@ -1654,7 +1741,8 @@ mod tests {
         fs_err::write(victim_dir.join("payload.txt"), "payload").unwrap();
         fs_err::os::unix::fs::symlink(&victim_dir, &symlink).unwrap();
 
-        let summary = Cache::from_path(cache_root.path()).prune(false).unwrap();
+        let cache = cache.into_cleanup(false).unwrap();
+        let summary = cache.prune(false).unwrap();
 
         assert_eq!(summary.num_files, 1);
         assert_eq!(summary.num_dirs, 0);

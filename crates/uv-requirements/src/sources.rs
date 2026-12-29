@@ -52,7 +52,7 @@ impl RequirementsSource {
                     "pyproject.toml" | "setup.py" | "setup.cfg"
                 ) {
                     return Err(anyhow::anyhow!(
-                        "Remote `{filename}` inputs are not supported: `{url}`"
+                        "Remote `{filename}` inputs are not supported: {url}"
                     ));
                 }
 
@@ -317,7 +317,6 @@ pub fn is_pylock_toml(file_name: &str) -> bool {
     }
 
     file_name
-        .strip_prefix("pylock.")
-        .and_then(|name| name.strip_suffix(".toml"))
+        .strip_circumfix("pylock.", ".toml")
         .is_some_and(|name| !name.is_empty() && !name.contains('.'))
 }

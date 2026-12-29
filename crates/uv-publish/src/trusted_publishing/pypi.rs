@@ -2,24 +2,24 @@
 
 use reqwest_middleware::ClientWithMiddleware;
 use tracing::{debug, trace};
-use url::Url;
+use uv_auth::decode_oidc_token;
 use uv_client::BaseClient;
-use uv_redacted::DisplaySafeUrl;
+use uv_redacted::SafeUrl;
 
 use crate::trusted_publishing::{
     Audience, BurnTokenRequest, MintTokenRequest, PublishToken, TrustedPublishingError,
-    TrustedPublishingService, TrustedPublishingToken, decode_oidc_token,
+    TrustedPublishingService, TrustedPublishingToken,
 };
 
 pub(crate) struct PyPIPublishingService<'a> {
-    client: &'a ClientWithMiddleware,
-    registry: &'a DisplaySafeUrl,
+    client: ClientWithMiddleware,
+    registry: &'a SafeUrl,
 }
 
 impl<'a> PyPIPublishingService<'a> {
-    pub(crate) fn new(registry: &'a DisplaySafeUrl, client: &'a BaseClient) -> Self {
+    pub(crate) fn new(registry: &'a SafeUrl, client: &BaseClient) -> Self {
         Self {
-            client: client.for_host(registry).raw_client(),
+            client: client.for_all_hosts(),
             registry,
         }
     }
@@ -27,7 +27,7 @@ impl<'a> PyPIPublishingService<'a> {
 
 impl TrustedPublishingService for PyPIPublishingService<'_> {
     fn client(&self) -> &ClientWithMiddleware {
-        self.client
+        &self.client
     }
 
     async fn burn_token(
@@ -40,14 +40,16 @@ impl TrustedPublishingService for PyPIPublishingService<'_> {
         } else {
             "https"
         };
-        let burn_token_url = DisplaySafeUrl::parse(&format!(
+        let burn_token_url = SafeUrl::parse(&format!(
             "{}://{}/_/oidc/burn-token",
             scheme,
             self.registry.authority()
         ))?;
-        debug!("Requesting revocation of the trusted publishing upload token at {burn_token_url}");
+        debug!(
+            "Requesting revocation of the trusted publishing upload token at `{burn_token_url}`"
+        );
         self.client
-            .post(Url::from(burn_token_url.clone()))
+            .post(burn_token_url.clone().into_unsafe_url())
             .json(&BurnTokenRequest { token })
             .send()
             .await
@@ -68,15 +70,15 @@ impl TrustedPublishingService for PyPIPublishingService<'_> {
         } else {
             "https"
         };
-        let audience_url = DisplaySafeUrl::parse(&format!(
+        let audience_url = SafeUrl::parse(&format!(
             "{}://{}/_/oidc/audience",
             scheme,
             self.registry.authority()
         ))?;
-        debug!("Querying the trusted publishing audience from {audience_url}");
+        debug!("Querying the trusted publishing audience from `{audience_url}`");
         let response = self
             .client
-            .get(Url::from(audience_url.clone()))
+            .get(audience_url.clone().into_unsafe_url())
             .send()
             .await
             .map_err(|err| TrustedPublishingError::ReqwestMiddleware(audience_url.clone(), err))?;
@@ -100,18 +102,18 @@ impl TrustedPublishingService for PyPIPublishingService<'_> {
         } else {
             "https"
         };
-        let mint_token_url = DisplaySafeUrl::parse(&format!(
+        let mint_token_url = SafeUrl::parse(&format!(
             "{}://{}/_/oidc/mint-token",
             scheme,
             self.registry.authority()
         ))?;
-        debug!("Querying the trusted publishing upload token from {mint_token_url}");
+        debug!("Querying the trusted publishing upload token from `{mint_token_url}`");
         let mint_token_payload = MintTokenRequest {
             token: oidc_token.reveal().to_string(),
         };
         let response = self
             .client
-            .post(Url::from(mint_token_url.clone()))
+            .post(mint_token_url.clone().into_unsafe_url())
             .json(&mint_token_payload)
             .send()
             .await
@@ -131,7 +133,7 @@ impl TrustedPublishingService for PyPIPublishingService<'_> {
             Ok(publish_token.token)
         } else {
             match decode_oidc_token(oidc_token.reveal()) {
-                Some(claims) => {
+                Ok(claims) => {
                     // An error here means that something is misconfigured, e.g. a typo in the PyPI
                     // configuration, so we're showing the body and the JWT claims for more context, see
                     // https://docs.pypi.org/trusted-publishers/troubleshooting/#token-minting
@@ -142,7 +144,7 @@ impl TrustedPublishingService for PyPIPublishingService<'_> {
                         Box::new(claims),
                     ))
                 }
-                None => {
+                Err(_) => {
                     // This is not a user configuration error, the OIDC token should always have a valid
                     // format.
                     Err(TrustedPublishingError::InvalidOidcToken(

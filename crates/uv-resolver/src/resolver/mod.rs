@@ -5,27 +5,31 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::{Display, Formatter};
 use std::ops::Bound;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 use std::{mem, thread};
 
+use either::Either;
 use futures::{FutureExt, StreamExt};
 use itertools::Itertools;
 use papaya::{HashMap, ResizeMode};
-use pubgrub::{Id, IncompId, Incompatibility, Kind, Ranges, State, Term};
+use pubgrub::{ConflictId, Id, IncompatibilityArena, Ranges, State, Term};
 use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::sync::mpsc::{self, Receiver};
 use tokio::sync::oneshot;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::{Level, debug, info, instrument, trace, warn};
 
-use uv_configuration::{Constraints, Excludes, Overrides};
-use uv_distribution::{ArchiveMetadata, DistributionDatabase};
+use uv_configuration::{Constraints, DependencyModifiers, IndexStrategy};
+use uv_distribution::{
+    ArchiveMetadata, DistributionDatabase, Metadata, supported_variant_properties,
+};
 use uv_distribution_types::{
-    BuiltDist, CompatibleDist, DerivationChain, Dist, DistErrorKind, Identifier, IncompatibleDist,
-    IncompatibleSource, IncompatibleWheel, IndexCapabilities, IndexLocations, IndexMetadata,
-    IndexUrl, InstalledDist, Name, PythonRequirementKind, RemoteSource, Requirement,
-    RequiresPython, ResolvedDist, ResolvedDistRef, SourceDist, VersionOrUrlRef, implied_markers,
+    BuiltDist, DerivationChain, DirectorySourceDist, Dist, DistErrorKind, Identifier,
+    IndexCapabilities, IndexLocations, IndexMetadata, IndexUrl, InstalledDist, Name, RemoteSource,
+    RequestedDist, Requirement, RequiresPython, ResolutionRecorder, ResolvedDist, SourceDist,
+    SupportedVariantProperties, VariantsJsonContent, VersionOrUrlRef,
 };
 use uv_git::GitResolver;
 use uv_normalize::PackageName;
@@ -33,9 +37,12 @@ use uv_pep440::{MIN_VERSION, Version, VersionSpecifiers, release_specifiers_to_r
 use uv_pep508::{
     MarkerEnvironment, MarkerExpression, MarkerOperator, MarkerTree, MarkerValueString,
 };
-use uv_platform_tags::{IncompatibleTag, Tags};
-use uv_pypi_types::{ConflictItem, ConflictItemRef, ConflictKindRef, Conflicts, VerbatimParsedUrl};
-use uv_resolver_types::PackageNodeKind;
+use uv_platform_tags::{IncompatibleTag, TagCompatibility, Tags};
+use uv_preview::PreviewFeature;
+use uv_pypi_types::{
+    ConflictItem, ConflictItemRef, ConflictKindRef, Conflicts, ParsedUrl, VerbatimParsedUrl,
+};
+use uv_resolver_types::{PackageNodeKind, VariantsJsonMetadataError};
 use uv_static::EnvVars;
 use uv_torch::TorchStrategy;
 use uv_types::{BuildContext, HashStrategy, InstalledPackagesProvider};
@@ -48,35 +55,42 @@ use crate::fork_indexes::ForkIndexes;
 use crate::fork_urls::ForkUrls;
 use crate::manifest::Manifest;
 use crate::pins::FilePins;
-use crate::preferences::{PreferenceSource, Preferences};
+use crate::preferences::{PackagePreferences, Preferences};
+use crate::prioritized_distribution::{
+    CompatibleDist, IncompatibleDist, IncompatibleSource, IncompatibleWheel, PrioritizedDist,
+    PythonRequirementKind, RegistryVariantsJson, implied_markers,
+};
 use crate::pubgrub::{
     DependencySource, PubGrubDependency, PubGrubPackage, PubGrubPackageInner, PubGrubPriorities,
     PubGrubPython, Range,
 };
 use crate::python_requirement::PythonRequirement;
-use crate::resolution::ResolverOutput;
+use crate::resolution::{ResolutionGraphBuilder, ResolverOutput};
 use crate::resolution_mode::ResolutionStrategy;
+use crate::resolved::ResolvedDistRef;
 pub(crate) use crate::resolver::availability::{
-    ResolverVersion, UnavailableErrorChain, UnavailablePackage, UnavailableReason,
-    UnavailableVersion, UnsatisfiableRequirement,
+    ResolverVersion, UnavailablePackage, UnavailableReason, UnavailableVersion,
+    UnsatisfiableRequirement,
 };
 use crate::resolver::batch_prefetch::BatchPrefetcher;
 use crate::resolver::derivation::DerivationChainBuilder;
 pub use crate::resolver::environment::ResolverEnvironment;
-use crate::resolver::environment::{
-    ForkingPossibility, fork_version_by_marker, fork_version_by_python_requirement,
-};
+use crate::resolver::environment::{fork_by_marker, fork_version_by_python_requirement};
+use crate::resolver::expansion::ExpansionCache;
 pub(crate) use crate::resolver::fork_map::{ForkMap, ForkSet};
 pub use crate::resolver::index::InMemoryIndex;
+use crate::resolver::index::ParsedVariantsJsonResponse;
 use crate::resolver::indexes::Indexes;
 use crate::resolver::package_source::PackageSource;
+use crate::resolver::prefetch::{Prefetch, Prefetches};
 pub use crate::resolver::provider::{
     DefaultResolverProvider, MetadataResponse, PackageVersionsResult, ResolverProvider,
-    VersionsResponse, WheelMetadataResult,
+    VariantsJsonResponse, VersionsResponse, WheelMetadataResult,
 };
+use crate::resolver::provider::{classify_metadata_error, classify_wheel_metadata_error};
 pub use crate::resolver::reporter::Reporter;
-pub(crate) use crate::resolver::requests::RegisteredMetadata;
 use crate::resolver::requests::{MetadataRequest, MetadataRequests};
+pub(crate) use crate::resolver::requests::{RegisteredMetadata, RegisteredVariantsJson};
 use crate::resolver::requirements::{RequirementContext, RequirementExpander};
 use crate::resolver::system::SystemDependency;
 pub(crate) use crate::resolver::urls::Urls;
@@ -85,7 +99,7 @@ use crate::yanks::AllowedYanks;
 use crate::{DependencyMode, Exclusions, FlatIndex, Options, ResolutionMode, VersionMap, marker};
 pub(crate) use provider::MetadataUnavailable;
 pub(crate) use resolution::{
-    Resolution, ResolutionDependencyEdge, ResolutionNode, ResolutionPackage, ResolvedFork,
+    Resolution, ResolutionDependencyEdge, ResolutionNode, ResolutionNodeId, ResolutionPackage,
     SelectedDistribution,
 };
 use uv_configuration::ForkStrategy;
@@ -94,10 +108,12 @@ mod availability;
 mod batch_prefetch;
 mod derivation;
 mod environment;
+mod expansion;
 mod fork_map;
 mod index;
 mod indexes;
 mod package_source;
+mod prefetch;
 mod provider;
 mod reporter;
 mod requests;
@@ -117,11 +133,11 @@ pub struct Resolver<Provider: ResolverProvider, InstalledPackages: InstalledPack
 /// State that is shared between the prefetcher and the PubGrub solver during
 /// resolution, across all forks.
 struct ResolverState<InstalledPackages: InstalledPackagesProvider> {
+    recorder: Option<ResolutionRecorder>,
     project: Option<PackageName>,
     requirements: Vec<Requirement>,
     constraints: Constraints,
-    overrides: Overrides,
-    excludes: Excludes,
+    modifiers: DependencyModifiers,
     preferences: Preferences,
     git: GitResolver,
     capabilities: IndexCapabilities,
@@ -135,6 +151,7 @@ struct ResolverState<InstalledPackages: InstalledPackagesProvider> {
     // The environment of the current Python interpreter.
     current_environment: MarkerEnvironment,
     tags: Option<Tags>,
+    variants_target: Option<SupportedVariantProperties>,
     python_requirement: PythonRequirement,
     conflicts: Conflicts,
     workspace_members: BTreeSet<PackageName>,
@@ -150,6 +167,15 @@ struct ResolverState<InstalledPackages: InstalledPackagesProvider> {
     options: Options,
     /// The reporter to use for this resolver.
     reporter: Option<Arc<dyn Reporter>>,
+}
+
+/// The result of checking a candidate version's wheel variants.
+#[derive(Default)]
+struct WheelVariantSelection<'a> {
+    /// The first distribution we can use, with variant compatibility applied.
+    distribution: Option<Cow<'a, PrioritizedDist>>,
+    /// Why we couldn't check all the variants, even if we found a usable distribution.
+    unavailable: Option<MetadataUnavailable>,
 }
 
 impl<'a, Context: BuildContext, InstalledPackages: InstalledPackagesProvider>
@@ -209,6 +235,7 @@ impl<'a, Context: BuildContext, InstalledPackages: InstalledPackagesProvider>
             env,
             current_environment,
             tags.cloned(),
+            build_context.variants_target().cloned(),
             python_requirement,
             conflicts,
             index,
@@ -232,6 +259,7 @@ impl<Provider: ResolverProvider, InstalledPackages: InstalledPackagesProvider>
         env: ResolverEnvironment,
         current_environment: &MarkerEnvironment,
         tags: Option<Tags>,
+        variants_target: Option<SupportedVariantProperties>,
         python_requirement: &PythonRequirement,
         conflicts: Conflicts,
         index: &InMemoryIndex,
@@ -248,13 +276,24 @@ impl<Provider: ResolverProvider, InstalledPackages: InstalledPackagesProvider>
             selector: CandidateSelector::for_resolution(&options, &manifest, &env),
             dependency_mode: options.dependency_mode,
             urls: Urls::from_manifest(&manifest, &env, git, options.dependency_mode),
-            indexes: Indexes::from_manifest(&manifest, &env, options.dependency_mode),
+            indexes: Indexes::from_manifest(
+                &manifest,
+                &env,
+                options.dependency_mode,
+                python_requirement,
+            ),
+            recorder: manifest.recorder.clone(),
             project: manifest.project,
-            workspace_members: manifest.workspace_members,
+            workspace_members: manifest
+                .workspace_members
+                .unwrap_or_default()
+                .into_keys()
+                .collect(),
             requirements: manifest.requirements,
-            constraints: manifest.constraints,
-            overrides: manifest.overrides,
-            excludes: manifest.excludes,
+            constraints: manifest
+                .constraints
+                .with_recorder(manifest.recorder.clone()),
+            modifiers: manifest.modifiers.with_recorder(manifest.recorder.clone()),
             preferences: manifest.preferences,
             exclusions: manifest.exclusions,
             hasher: hasher.clone(),
@@ -262,6 +301,7 @@ impl<Provider: ResolverProvider, InstalledPackages: InstalledPackagesProvider>
             env,
             current_environment: current_environment.clone(),
             tags,
+            variants_target,
             python_requirement: python_requirement.clone(),
             conflicts,
             installed_packages,
@@ -296,7 +336,8 @@ impl<Provider: ResolverProvider, InstalledPackages: InstalledPackagesProvider>
         // metadata (e.g., given `flask==1.0.0`, fetch the metadata for that version).
         // Channel size is set large to accommodate batch prefetching.
         let (request_sink, request_stream) = mpsc::channel(300);
-        let requests = MetadataRequests::new(state.index.clone(), request_sink);
+        let requests =
+            MetadataRequests::new(state.index.clone(), request_sink, state.recorder.clone());
 
         // Run the fetcher.
         let requests_fut = state.clone().fetch(provider.clone(), request_stream).fuse();
@@ -344,14 +385,39 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         let root = PubGrubPackage::from(PubGrubPackageInner::Root(self.project.clone()));
         let pubgrub = State::init(root.clone(), MIN_VERSION.clone());
         let prefetcher = BatchPrefetcher::new(self.capabilities.clone(), requests.clone());
-        let state = ForkState::new(
+        let mut state = ForkState::new(
             pubgrub,
             self.env.clone(),
             self.python_requirement.clone(),
             prefetcher,
         );
+        // Pending forks keep solver checkpoints; the active branch exclusively owns the arena.
+        let mut incompatibility_arena = state.pubgrub.take_incompatibility_arena();
         let mut preferences = self.preferences.clone();
         let mut forked_states = self.env.initial_forked_states(state)?;
+
+        // Fork before choosing an index, but only if the unpinned requirement spans
+        // both sides of the pin in this environment. The lock can supply initial
+        // forks from a previous resolution even after the pin changes.
+        //
+        // As with dependency forks, marker overlap can overestimate reachability.
+        // For example, `sys_platform == 'linux'` and `sys_platform not in 'linux,darwin'`
+        // can appear compatible. A parent and its dependency can also each overlap
+        // the fork without overlapping each other. Either can cause a default-index
+        // lookup for a package that's only needed on a different index.
+        for &(marker, requested) in &self.indexes.fork_markers {
+            for state in std::mem::take(&mut forked_states) {
+                if let Some((with, without)) = fork_by_marker(&state.env, marker)
+                    && with.included_by_marker(requested)
+                    && without.included_by_marker(requested)
+                {
+                    forked_states.push(state.clone().with_env(without));
+                    forked_states.push(state.with_env(with));
+                } else {
+                    forked_states.push(state);
+                }
+            }
+        }
 
         // Apply the same Python-bound scheduling used for dependency-created forks. Since states
         // are popped from the end of the stack, sort lower Python bounds last for `fewest` and
@@ -366,9 +432,31 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                 forked_states.sort_by(|a, b| cmp_requires_python(&a.env, &b.env));
             }
         }
-        let mut resolutions = vec![];
+        let mut forked_states: Vec<_> = forked_states
+            .into_iter()
+            .map(|state| PendingFork {
+                state: Rc::new(state),
+                action: ForkAction::Initial,
+            })
+            .collect();
+        let mut resolutions = ResolutionGraphBuilder::new(
+            self.project.as_ref(),
+            &self.workspace_members,
+            &self.preferences,
+            &self.hasher,
+            &self.index,
+            &self.git,
+        );
 
-        'FORK: while let Some(mut state) = forked_states.pop() {
+        let mut expansions = ExpansionCache::default();
+        'FORK: while let Some(fork) = forked_states.pop() {
+            requests.fork()?;
+            if !forked_states.is_empty() {
+                expansions.enable();
+            }
+
+            let mut directories = SelectedDirectories::default();
+            let mut state = self.materialize_fork(fork, incompatibility_arena, requests)?;
             if let Some(split) = state.env.end_user_fork_display() {
                 let requires_python = state.python_requirement.target();
                 debug!("Solving {split} (requires-python: {requires_python:?})");
@@ -399,23 +487,14 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                                 for (affected, incompatibility) in conflicts {
                                     // Conflict tracking: If there was a conflict, track affected and
                                     // culprit for all root cause incompatibilities
-                                    state.record_conflict(affected, None, incompatibility);
+                                    state.record_conflict(affected, None, &incompatibility);
                                 }
                             }
                         }
 
                         // Pre-visit all candidate packages, to allow metadata to be fetched in parallel.
                         if self.dependency_mode.is_transitive() {
-                            Self::pre_visit(
-                                state.pubgrub.partial_solution.prioritized_packages().map(
-                                    |(id, range)| (id, &state.pubgrub.package_store[id], range),
-                                ),
-                                &mut state.pre_visited,
-                                &self.urls,
-                                &self.indexes,
-                                &state.python_requirement,
-                                requests,
-                            )?;
+                            self.pre_visit(&mut state, &preferences, requests)?;
                         }
 
                         state.reprioritize_conflicts();
@@ -448,36 +527,55 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                                 start.elapsed().as_secs_f32()
                             );
 
-                            let resolution = state.into_resolution();
+                            let (resolution, mut arena) = state.into_resolution();
+                            if let Some(next) = forked_states.last() {
+                                arena.rewind_to(&next.state.pubgrub);
+                            } else {
+                                // Release the final arena before merging the completed graph.
+                                arena = IncompatibilityArena::default();
+                            }
+                            incompatibility_arena = arena;
 
-                            // Walk over the selected versions, and mark them as preferences. We have to
-                            // add forks back as to not override the preferences from the lockfile for
-                            // the next fork
+                            // Let later forks reuse these versions, giving pins from the lockfile
+                            // precedence when the preferences would otherwise tie.
                             //
-                            // If we're using a resolution mode that varies based on whether a dependency is
-                            // direct or transitive, skip preferences, as we risk adding a preference from
-                            // one fork (in which it's a transitive dependency) to another fork (in which
-                            // it's direct).
-                            if matches!(
-                                self.options.resolution_mode,
-                                ResolutionMode::Lowest | ResolutionMode::Highest
-                            ) {
+                            // With `lowest-direct`, a transitive dependency in this fork could be a
+                            // direct dependency in the next, where we'd prefer the lowest version.
+                            if !forked_states.is_empty()
+                                && matches!(
+                                    self.options.resolution_mode,
+                                    ResolutionMode::Lowest | ResolutionMode::Highest
+                                )
+                            {
                                 let marker = resolution
                                     .env
                                     .try_universal_markers()
                                     .unwrap_or(UniversalMarker::TRUE);
                                 for (package, version) in &resolution.nodes {
-                                    preferences.insert(
+                                    preferences.insert_fork(
                                         package.name.clone(),
                                         package.index.clone(),
                                         marker,
-                                        version.clone(),
-                                        PreferenceSource::Resolver,
+                                        version,
                                     );
                                 }
                             }
 
-                            resolutions.push(resolution);
+                            if tracing::enabled!(Level::DEBUG)
+                                && let Some(env) = resolution.env.end_user_fork_display()
+                            {
+                                let packages: FxHashSet<_> = resolution
+                                    .nodes
+                                    .iter()
+                                    .map(|(package, _)| &package.name)
+                                    .collect();
+                                debug!(
+                                    "Distinct solution for {env} with {} package(s)",
+                                    packages.len()
+                                );
+                            }
+                            resolution.trace_resolution();
+                            resolutions.push(resolution)?;
                             continue 'FORK;
                         };
                         trace!(
@@ -516,17 +614,20 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                 // since we weren't sure whether it might also be a URL requirement when
                 // transforming the requirements. For that case, we do another request here
                 // (idempotent due to caching).
-                self.request_package(next_package, source, requests)?;
+                self.request_package(next_package, source, Some(&directories), requests)?;
 
                 let version = if let Some(version) = initial_version {
                     version
                 } else {
-                    let term_intersection = state
+                    let range = state
                         .pubgrub
                         .partial_solution
                         .term_intersection_for_package(next_id)
-                        .expect("a package was chosen but we don't have a term");
-                    let range = term_intersection.unwrap_positive();
+                        .and_then(|term| match term {
+                            Term::Positive(range) => Some(range),
+                            Term::Negative(_) => None,
+                        })
+                        .expect("a package was chosen but we don't have a positive term");
 
                     // Within a fixed resolver environment, an implicit registry candidate is
                     // stable for a given range and pre-release policy. Avoid repeating candidate
@@ -548,6 +649,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                             source,
                             range,
                             &mut state.pins,
+                            &mut directories,
                             &preferences,
                             &state.env,
                             &state.python_requirement,
@@ -571,39 +673,27 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     let Some(version) = decision else {
                         debug!("No compatible version found for: {next_package}");
 
-                        let term_intersection = state
-                            .pubgrub
-                            .partial_solution
-                            .term_intersection_for_package(next_id)
-                            .expect("a package was chosen but we don't have a term");
-
                         if let PubGrubPackageInner::Package { name, .. } = &**next_package {
                             // Check if the decision was due to the package being unavailable
                             if let Some(reason) = self.unavailable_packages.pin().get(name) {
-                                state
-                                    .pubgrub
-                                    .add_incompatibility(Incompatibility::custom_term(
-                                        next_id,
-                                        term_intersection.clone(),
-                                        UnavailableReason::Package(reason.clone()),
-                                    ));
+                                state.pubgrub.add_unavailable(
+                                    next_id,
+                                    range.clone(),
+                                    UnavailableReason::Package(reason.clone()),
+                                );
                                 continue;
                             }
                         }
 
-                        state
-                            .pubgrub
-                            .add_incompatibility(Incompatibility::no_versions(
-                                next_id,
-                                term_intersection.clone(),
-                            ));
+                        state.pubgrub.add_no_versions(next_id, range.clone());
                         continue;
                     };
 
                     let version = match version {
                         ResolverVersion::Unforked(version) => version,
                         ResolverVersion::Forked(forks) => {
-                            forked_states.extend(self.version_forks_to_fork_states(state, forks));
+                            incompatibility_arena = state.pubgrub.take_incompatibility_arena();
+                            forked_states.extend(Self::version_forks_to_fork_states(state, forks));
                             continue 'FORK;
                         }
                         ResolverVersion::Unavailable(version, reason) => {
@@ -623,7 +713,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                             next_package,
                             index,
                             &version,
-                            term_intersection.unwrap_positive(),
+                            range,
                             state
                                 .pubgrub
                                 .partial_solution
@@ -657,6 +747,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
 
                 // Retrieve that package dependencies.
                 let forked_deps = self.get_dependencies_forking(
+                    &mut expansions,
                     next_id,
                     next_package,
                     &version,
@@ -675,13 +766,11 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                             &self.index,
                             &self.installed_packages,
                         );
-                        state
-                            .pubgrub
-                            .add_incompatibility(Incompatibility::custom_term(
-                                next_id,
-                                Term::Positive(versions),
-                                UnavailableReason::Version(reason),
-                            ));
+                        state.pubgrub.add_unavailable(
+                            next_id,
+                            versions,
+                            UnavailableReason::Version(reason),
+                        );
                     }
                     ForkedDependencies::Unforked(dependencies) => {
                         state
@@ -707,10 +796,15 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                             })?;
 
                         // Emit a request to fetch the metadata for each registry package.
-                        self.visit_dependencies(&dependencies, &state, requests)
-                            .map_err(|err| {
-                                enrich_dependency_error(err, next_id, &version, &state.pubgrub)
-                            })?;
+                        self.visit_dependencies(
+                            &dependencies,
+                            &state.fork_urls,
+                            &state.fork_indexes,
+                            requests,
+                        )
+                        .map_err(|err| {
+                            enrich_dependency_error(err, next_id, &version, &state.pubgrub)
+                        })?;
 
                         // Add the dependencies to the state.
                         state.add_package_version_dependencies(
@@ -759,15 +853,17 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                             }
                         }
 
-                        for new_fork_state in self.forks_to_fork_states(
+                        self.prefetch_forks(&state, &forks, requests)
+                            .map_err(|err| {
+                                enrich_dependency_error(err, next_id, &version, &state.pubgrub)
+                            })?;
+                        incompatibility_arena = state.pubgrub.take_incompatibility_arena();
+                        forked_states.extend(Self::forks_to_fork_states(
                             state,
                             &version,
                             forks,
-                            requests,
                             &diverging_packages,
-                        ) {
-                            forked_states.push(new_fork_state?);
-                        }
+                        ));
                         continue 'FORK;
                     }
                     ForkedDependencies::RequiresPython(requires_python) => {
@@ -803,8 +899,9 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                                         version: None,
                                     })
                                     .collect();
+                                incompatibility_arena = state.pubgrub.take_incompatibility_arena();
                                 forked_states
-                                    .extend(self.version_forks_to_fork_states(state, forks));
+                                    .extend(Self::version_forks_to_fork_states(state, forks));
                                 continue 'FORK;
                             }
                         }
@@ -814,57 +911,29 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                             &self.index,
                             &self.installed_packages,
                         );
-                        state
-                            .pubgrub
-                            .add_incompatibility(Incompatibility::custom_term(
-                                next_id,
-                                Term::Positive(versions),
-                                UnavailableReason::Version(UnavailableVersion::RequiresPython(
-                                    requires_python,
-                                )),
-                            ));
+                        state.pubgrub.add_unavailable(
+                            next_id,
+                            versions,
+                            UnavailableReason::Version(UnavailableVersion::RequiresPython(
+                                requires_python,
+                            )),
+                        );
                     }
                 }
             }
         }
-        if resolutions.len() > 1 {
+        drop(incompatibility_arena);
+
+        if resolutions.num_forks() > 1 {
             info!(
                 "Solved your requirements for {} environments",
-                resolutions.len()
+                resolutions.num_forks()
             );
         }
-        if tracing::enabled!(Level::DEBUG) {
-            for resolution in &resolutions {
-                if let Some(env) = resolution.env.end_user_fork_display() {
-                    let packages: FxHashSet<_> = resolution
-                        .nodes
-                        .keys()
-                        .map(|package| &package.name)
-                        .collect();
-                    debug!(
-                        "Distinct solution for {env} with {} package(s)",
-                        packages.len()
-                    );
-                }
-            }
-        }
-        for resolution in &resolutions {
-            resolution.trace_resolution();
-        }
-        let resolutions = resolutions
-            .into_iter()
-            .map(|resolution| resolution.finalize(&self.index, &self.git))
-            .collect::<Result<Vec<_>, _>>()?;
-        crate::resolution::from_state(
-            resolutions,
-            self.project.as_ref(),
-            &self.workspace_members,
+        resolutions.finish(
             self.requirements.clone(),
             self.constraints.clone(),
-            self.overrides.clone(),
-            &self.preferences,
-            &self.hasher,
-            &self.index,
+            self.modifiers.clone(),
             self.python_requirement.target().clone(),
             &self.conflicts,
             self.selector.resolution_strategy(),
@@ -872,15 +941,13 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         )
     }
 
-    /// Convert the dependency [`Fork`]s into [`ForkState`]s.
-    fn forks_to_fork_states<'a, 'index: 'a>(
-        &'a self,
+    /// Queue dependency forks against one immutable checkpoint.
+    fn forks_to_fork_states<'index>(
         current_state: ForkState<'index>,
-        version: &'a Version,
+        version: &Version,
         forks: Vec<Fork>,
-        requests: &'a MetadataRequests,
-        diverging_packages: &'a BTreeSet<PackageName>,
-    ) -> impl Iterator<Item = Result<ForkState<'index>, ResolveError>> + 'a {
+        diverging_packages: &BTreeSet<PackageName>,
+    ) -> impl Iterator<Item = PendingFork<'index>> {
         debug!(
             "Splitting resolution on {}=={} over {} into {} resolution{} with separate markers",
             current_state.pubgrub.package_store[current_state.next],
@@ -893,33 +960,61 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             if forks.len() == 1 { "" } else { "s" }
         );
         assert!(forks.len() >= 2);
-        // This is a somewhat tortured technique to ensure
-        // that our resolver state is only cloned as much
-        // as it needs to be. We basically move the state
-        // into `forked_states`, and then only clone it if
-        // there is at least one more fork to visit.
-        let package = current_state.next;
-        let mut cur_state = Some(current_state);
-        let forks_len = forks.len();
-        forks
-            .into_iter()
-            .enumerate()
-            .map(move |(i, fork)| {
-                let is_last = i == forks_len - 1;
-                let forked_state = cur_state.take().unwrap();
-                if !is_last {
-                    cur_state = Some(forked_state.clone());
-                }
+        let state = Rc::new(current_state);
+        let version = version.clone();
+        forks.into_iter().map(move |fork| PendingFork {
+            state: Rc::clone(&state),
+            action: ForkAction::Dependencies {
+                fork,
+                version: version.clone(),
+            },
+        })
+    }
 
-                let env = fork.env.clone();
-                (fork, forked_state.with_env(env))
-            })
-            .map(move |(fork, mut forked_state)| {
+    /// Queue version forks against one immutable checkpoint.
+    fn version_forks_to_fork_states(
+        current_state: ForkState<'_>,
+        forks: Vec<VersionFork>,
+    ) -> impl Iterator<Item = PendingFork<'_>> {
+        let state = Rc::new(current_state);
+        forks.into_iter().map(move |fork| PendingFork {
+            state: Rc::clone(&state),
+            action: ForkAction::Version(fork),
+        })
+    }
+
+    /// Materialize only the next fork, taking ownership of the checkpoint for its last sibling.
+    fn materialize_fork<'index>(
+        &self,
+        pending: PendingFork<'index>,
+        incompatibility_arena: IncompatibilityArena<UvDependencyProvider>,
+        requests: &MetadataRequests,
+    ) -> Result<ForkState<'index>, ResolveError> {
+        let mut state = Rc::unwrap_or_clone(pending.state);
+        state
+            .pubgrub
+            .restore_incompatibility_arena(incompatibility_arena);
+        match pending.action {
+            ForkAction::Initial => Ok(state),
+            ForkAction::Version(fork) => {
+                let continuation = match fork.version {
+                    Some(version) => ForkContinuation::UseVersion {
+                        package: fork.id,
+                        version,
+                    },
+                    None => ForkContinuation::SelectVersion { package: fork.id },
+                };
+                Ok(state.with_env(fork.env).with_continuation(continuation))
+            }
+            ForkAction::Dependencies { fork, version } => {
+                let mut state = state.with_env(fork.env);
+                let package = state.next;
+
                 // Enrich the state with any URLs, etc.
-                forked_state
+                state
                     .visit_package_version_dependencies(
                         package,
-                        version,
+                        &version,
                         &self.urls,
                         &self.indexes,
                         &fork.dependencies,
@@ -928,66 +1023,64 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                         self.selector.resolution_strategy(),
                     )
                     .map_err(|err| {
-                        enrich_dependency_error(err, package, version, &forked_state.pubgrub)
+                        enrich_dependency_error(err, package, &version, &state.pubgrub)
                     })?;
 
                 // Emit a request to fetch the metadata for each registry package.
-                self.visit_dependencies(&fork.dependencies, &forked_state, requests)
-                    .map_err(|err| {
-                        enrich_dependency_error(err, package, version, &forked_state.pubgrub)
-                    })?;
+                self.visit_dependencies(
+                    &fork.dependencies,
+                    &state.fork_urls,
+                    &state.fork_indexes,
+                    requests,
+                )
+                .map_err(|err| enrich_dependency_error(err, package, &version, &state.pubgrub))?;
 
-                // Add the dependencies to the state.
-                forked_state.add_package_version_dependencies(
+                state.add_package_version_dependencies(
                     package,
-                    version,
+                    &version,
                     fork.dependencies,
                     &self.index,
                     &self.installed_packages,
                 );
-
-                Ok(forked_state)
-            })
+                Ok(state)
+            }
+        }
     }
 
-    /// Convert the dependency [`Fork`]s into [`ForkState`]s.
-    #[expect(clippy::unused_self)]
-    fn version_forks_to_fork_states<'index>(
+    /// Prefetch every sibling's dependencies without copying its solver state.
+    fn prefetch_forks(
         &self,
-        current_state: ForkState<'index>,
-        forks: Vec<VersionFork>,
-    ) -> impl Iterator<Item = ForkState<'index>> {
-        // This is a somewhat tortured technique to ensure
-        // that our resolver state is only cloned as much
-        // as it needs to be. We basically move the state
-        // into `forked_states`, and then only clone it if
-        // there is at least one more fork to visit.
-        let mut cur_state = Some(current_state);
-        let forks_len = forks.len();
-        forks.into_iter().enumerate().map(move |(i, fork)| {
-            let is_last = i == forks_len - 1;
-            let forked_state = cur_state.take().unwrap();
-            if !is_last {
-                cur_state = Some(forked_state.clone());
+        state: &ForkState,
+        forks: &[Fork],
+        requests: &MetadataRequests,
+    ) -> Result<(), ResolveError> {
+        for fork in forks {
+            // Only source constraints are needed to schedule metadata requests. Discard these
+            // temporary maps before preparing the next sibling.
+            let mut fork_urls = state.fork_urls.clone();
+            let mut fork_indexes = state.fork_indexes.clone();
+            for dependency in &fork.dependencies {
+                apply_dependency_source(
+                    dependency,
+                    &fork.env,
+                    &mut fork_urls,
+                    &mut fork_indexes,
+                    &self.urls,
+                    &self.indexes,
+                    &self.git,
+                )?;
             }
-            let continuation = match fork.version {
-                Some(version) => ForkContinuation::UseVersion {
-                    package: fork.id,
-                    version,
-                },
-                None => ForkContinuation::SelectVersion { package: fork.id },
-            };
-            forked_state
-                .with_env(fork.env)
-                .with_continuation(continuation)
-        })
+            self.visit_dependencies(&fork.dependencies, &fork_urls, &fork_indexes, requests)?;
+        }
+        Ok(())
     }
 
     /// Visit a set of [`PubGrubDependency`] entities prior to selection.
     fn visit_dependencies(
         &self,
         dependencies: &[PubGrubDependency],
-        state: &ForkState,
+        fork_urls: &ForkUrls,
+        fork_indexes: &ForkIndexes,
         requests: &MetadataRequests,
     ) -> Result<(), ResolveError> {
         for dependency in dependencies {
@@ -997,15 +1090,12 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                 parent: _,
                 source: _,
             } = dependency;
-            let Some(source) = PackageSource::for_prefetch(
-                package,
-                &state.fork_urls,
-                &state.fork_indexes,
-                &self.urls,
-            ) else {
+            let Some(source) =
+                PackageSource::for_prefetch(package, fork_urls, fork_indexes, &self.urls)
+            else {
                 continue;
             };
-            self.request_package(package, source, requests)?;
+            self.request_package(package, source, None, requests)?;
         }
         Ok(())
     }
@@ -1014,6 +1104,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         &self,
         package: &PubGrubPackage,
         source: PackageSource<'_>,
+        directories: Option<&SelectedDirectories>,
         requests: &MetadataRequests,
     ) -> Result<(), ResolveError> {
         // Only request real packages.
@@ -1026,6 +1117,11 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                 // Verify that the package is allowed under the hash-checking policy.
                 if !self.hasher.allows_url(&url.verbatim) {
                     return Err(ResolveError::UnhashedPackage(name.clone()));
+                }
+
+                if let Some(selected) = directories.and_then(|dirs| dirs.get(name)) {
+                    selected.directory.ensure_exists()?;
+                    return Ok(());
                 }
 
                 // Emit a request to fetch the metadata for this distribution.
@@ -1041,23 +1137,16 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
 
     /// Visit the set of [`PubGrubPackage`] candidates prior to selection. This allows us to fetch
     /// metadata for all packages in parallel.
-    fn pre_visit<'data>(
-        packages: impl Iterator<
-            Item = (
-                Id<PubGrubPackage>,
-                &'data PubGrubPackage,
-                &'data Range<Version>,
-            ),
-        >,
-        pre_visited: &mut FxHashMap<Id<PubGrubPackage>, Range<Version>>,
-        urls: &Urls,
-        indexes: &Indexes,
-        python_requirement: &PythonRequirement,
+    fn pre_visit(
+        &self,
+        state: &mut ForkState<'_>,
+        preferences: &Preferences,
         requests: &MetadataRequests,
     ) -> Result<(), ResolveError> {
         // Iterate over the potential packages, and fetch file metadata for any of them. These
         // represent our current best guesses for the versions that we _might_ select.
-        for (id, package, range) in packages {
+        for (id, range) in state.pubgrub.partial_solution.prioritized_packages() {
+            let package = &state.pubgrub.package_store[id];
             let PubGrubPackageInner::Package {
                 name,
                 kind: PackageNodeKind::Base,
@@ -1068,20 +1157,26 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             };
             // Avoid pre-visiting packages that have any URLs in any fork. At this point we can't
             // tell whether they are registry distributions or which url they use.
-            if urls.any_url(name) {
+            if self.urls.any_url(name) {
                 continue;
             }
             // Avoid visiting packages that may use an explicit index.
-            if indexes.contains_key(name) {
+            if self.indexes.contains_key(name) {
                 continue;
             }
             // Unit propagation often leaves a package's range unchanged. Although prefetching the
             // same package and range is idempotent, selecting its candidate is not free.
-            if pre_visited.get(&id) == Some(range) {
+            if state.pre_visited.get(&id) == Some(range) {
                 continue;
             }
-            pre_visited.insert(id, range.clone());
-            requests.prefetch(name, range, python_requirement)?;
+            state.pre_visited.insert(id, range.clone());
+            requests.prefetch(
+                name,
+                range,
+                &state.python_requirement,
+                preferences.get(name).cloned(),
+                &state.env,
+            )?;
         }
         Ok(())
     }
@@ -1101,6 +1196,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         source: PackageSource<'_>,
         range: &Range<Version>,
         pins: &mut FilePins<'index>,
+        directories: &mut SelectedDirectories,
         preferences: &Preferences,
         env: &ResolverEnvironment,
         python_requirement: &PythonRequirement,
@@ -1141,6 +1237,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     python_requirement,
                     pubgrub,
                     pins,
+                    directories,
                     requests,
                 ),
                 PackageSource::Registry(index) => self.choose_version_registry(
@@ -1173,12 +1270,20 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         python_requirement: &PythonRequirement,
         pubgrub: &State<UvDependencyProvider>,
         pins: &mut FilePins<'index>,
+        directories: &mut SelectedDirectories,
         requests: &'index MetadataRequests,
     ) -> Result<Option<ResolverVersion>, ResolveError> {
         debug!(
-            "Searching for a compatible version of {name} @ {} ({range})",
+            "Searching for a compatible version of {name} @ `{}` ({range})",
             url.verbatim
         );
+
+        if let Some(selected) = directories.get(name) {
+            selected.directory.ensure_exists()?;
+            return Ok(range
+                .contains(&selected.version)
+                .then(|| ResolverVersion::Unforked(selected.version.clone())));
+        }
 
         let dist = Dist::from_url(name.clone(), url.clone())?;
         let registered = requests.metadata(&dist)?;
@@ -1206,21 +1311,25 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         };
 
         let version = &metadata.version;
+        validate_metadata_name(name, metadata).map_err(|err| {
+            let chain =
+                DerivationChainBuilder::from_state(id, version, pubgrub).unwrap_or_default();
+            ResolveError::Dist(
+                DistErrorKind::from_dist(&dist, &err),
+                Box::new(RequestedDist::Installable(dist.clone())),
+                chain,
+                Arc::new(err),
+            )
+        })?;
 
         // The version is incompatible with the requirement.
         if !range.contains(version) {
             return Ok(None);
         }
 
-        // If the URL points to a pre-built wheel, and the wheel's supported Python versions don't
-        // match our `Requires-Python`, mark it as incompatible.
+        // Check whether a wheel at a direct URL is compatible with the target environment.
         if let Dist::Built(dist) = &dist {
-            let filename = match &dist {
-                BuiltDist::Registry(dist) => &dist.best_wheel().filename,
-                BuiltDist::DirectUrl(dist) => &dist.filename,
-                BuiltDist::GitPath(dist) => &dist.filename,
-                BuiltDist::Path(dist) => &dist.filename,
-            };
+            let filename = dist.wheel_filename();
 
             // If the wheel does not cover a required environment, it is incompatible.
             if env.marker_environment().is_none() && !self.options.artifact_environments.is_empty()
@@ -1248,12 +1357,27 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                 }
             }
 
-            // If the wheel's Python tag doesn't match the target Python, it's incompatible.
-            if !python_requirement.target().matches_wheel_tag(filename) {
+            let incompatible_tag = if filename.variant().is_some()
+                && (!uv_preview::is_enabled(PreviewFeature::WheelVariants)
+                    || env.marker_environment().is_none())
+            {
+                // Universal lockfiles cannot yet record wheel variants.
+                Some(IncompatibleTag::Variant)
+            } else if !python_requirement.target().matches_wheel_tag(filename) {
+                Some(IncompatibleTag::AbiPythonVersion)
+            } else if filename.variant().is_some()
+                && let Some(tags) = &self.tags
+                && let TagCompatibility::Incompatible(tag) = filename.tag_compatibility(tags)
+            {
+                Some(tag)
+            } else {
+                None
+            };
+            if let Some(tag) = incompatible_tag {
                 return Ok(Some(ResolverVersion::Unavailable(
                     filename.version.clone(),
                     UnavailableVersion::IncompatibleDist(IncompatibleDist::Wheel(
-                        IncompatibleWheel::Tag(IncompatibleTag::AbiPythonVersion),
+                        IncompatibleWheel::Tag(tag),
                     )),
                 )));
             }
@@ -1273,6 +1397,45 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                         IncompatibleSource::RequiresPython(requires_python.clone(), kind),
                     )),
                 )));
+            }
+        }
+
+        if let Dist::Source(SourceDist::Directory(directory)) = dist {
+            if matches!(&url.parsed_url, ParsedUrl::Directory(source) if source.install_path.is_absolute())
+            {
+                directories.insert(
+                    name.clone(),
+                    SelectedDirectory {
+                        directory,
+                        version: version.clone(),
+                    },
+                );
+            }
+        } else if let Dist::Built(wheel) = dist
+            && let Some(label) = wheel.wheel_filename().variant().cloned()
+            && let Some(tags) = &self.tags
+            && let Some(variant) = requests.read_wheel_variant(wheel)?
+        {
+            let unavailable = match variant {
+                Ok(variant) => {
+                    let supported = supported_variant_properties(
+                        &variant,
+                        tags.python_platform(),
+                        self.variants_target.as_ref(),
+                    );
+                    // TODO(konsti): Include the unsupported properties in the resolver error.
+                    variant
+                        .unsupported_variant_properties(&label, &supported)
+                        .map(|_| {
+                            UnavailableVersion::IncompatibleDist(IncompatibleDist::Wheel(
+                                IncompatibleWheel::Tag(IncompatibleTag::Variant),
+                            ))
+                        })
+                }
+                Err(reason) => Some(self.record_unavailable_metadata(name, version, &reason)),
+            };
+            if let Some(reason) = unavailable {
+                return Ok(Some(ResolverVersion::Unavailable(version.clone(), reason)));
             }
         }
 
@@ -1327,19 +1490,44 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         debug!("Searching for a compatible version of {package} ({range})");
 
         // Find a version.
-        let Some(candidate) = self.selector.select(
+        let candidate = self.selector.select(
             name,
             range,
             version_maps,
-            preferences,
+            preferences.get(name),
             &self.installed_packages,
             &self.exclusions,
             index,
             env,
             self.tags.as_ref(),
-        ) else {
+        );
+
+        VersionMap::check_proxy_mapping_errors(version_maps)?;
+
+        let Some(candidate) = candidate else {
             // Short circuit: we couldn't find _any_ versions for a package.
             return Ok(None);
+        };
+
+        // Select a variant only for a specific environment and an installable candidate.
+        // TODO(konsti): Check variant compatibility before reusing an installed candidate.
+        let variant = if env.marker_environment().is_some()
+            && uv_preview::is_enabled(PreviewFeature::WheelVariants)
+            && let Some(prioritized) = candidate.prioritized()
+        {
+            self.select_wheel_variant(candidate.version(), prioritized, version_maps, requests)?
+        } else {
+            WheelVariantSelection::default()
+        };
+        let candidate = if let Some(prioritized) = &variant.distribution {
+            candidate.with_prioritized_dist(prioritized)
+        } else if let Some(reason) = &variant.unavailable {
+            return Ok(Some(ResolverVersion::Unavailable(
+                candidate.version().clone(),
+                self.record_unavailable_metadata(name, candidate.version(), reason),
+            )));
+        } else {
+            candidate
         };
 
         let dist = match candidate.dist() {
@@ -1459,6 +1647,77 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         Ok(Some(ResolverVersion::Unforked(version)))
     }
 
+    /// Select a wheel using only the variant metadata from the index that supplied it.
+    fn select_wheel_variant<'a>(
+        &self,
+        version: &Version,
+        prioritized: &'a PrioritizedDist,
+        version_maps: &'a [VersionMap],
+        requests: &MetadataRequests,
+    ) -> Result<WheelVariantSelection<'a>, ResolveError> {
+        let Some(tags) = &self.tags else {
+            return Ok(WheelVariantSelection::default());
+        };
+        // With unsafe-best-match we know the version, but not necessarily the index: a wheel
+        // we passed over can become compatible once we know its variant properties. Revisit the
+        // indexes in order, stopping as soon as one has a distribution we can use.
+        let candidates = if self.selector.index_strategy() == &IndexStrategy::UnsafeBestMatch {
+            Either::Left(version_maps.iter().filter_map(|map| map.get(version)))
+        } else {
+            Either::Right(std::iter::once(prioritized))
+        };
+
+        let platform = tags.python_platform();
+        let mut selection = WheelVariantSelection::default();
+        for dist in candidates {
+            // Queue all metadata requests for this candidate before waiting for any of them.
+            // A flat index can combine wheels from several sources, so keep each response
+            // paired with its source: the same variant label can mean different things on each.
+            // TODO(konsti): Prefetch `variants.json` alongside other candidate metadata so it
+            // is likely to be ready by the time we select a wheel.
+            let mut pending = Vec::new();
+            for variants_json in dist.variants_json_for_selection() {
+                let request = requests.request_variants_json(variants_json)?;
+                pending.push((&variants_json.index, request));
+            }
+            let responses: Vec<_> = pending
+                .into_iter()
+                .map(|(index, request)| (index, request.wait()))
+                .collect();
+            let mut metadata = Vec::with_capacity(responses.len());
+            for (index, response) in &responses {
+                match response.as_ref() {
+                    Ok(content) => {
+                        let supported = supported_variant_properties(
+                            content,
+                            platform,
+                            self.variants_target.as_ref(),
+                        );
+                        metadata.push((*index, content, supported));
+                    }
+                    Err(reason) => {
+                        // Keep the first error to report if no distribution works.
+                        selection.unavailable.get_or_insert_with(|| reason.clone());
+                    }
+                }
+            }
+            // Try this index's variants, then its ordinary wheel or sdist, before moving on
+            // to the next index.
+            if !metadata.is_empty()
+                && let Some((_, index)) = dist.scored_variants(&metadata).max()
+                && let Some(selected) = dist.select_variant(index)
+            {
+                selection.distribution = Some(Cow::Owned(selected));
+                break;
+            }
+            if dist.get().is_some() {
+                selection.distribution = Some(Cow::Borrowed(dist));
+                break;
+            }
+        }
+        Ok(selection)
+    }
+
     /// Determine whether a candidate covers all supported platforms; and, if not, generate a fork.
     ///
     /// This only ever applies to versions that lack source distributions And, for now, we only
@@ -1512,7 +1771,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     // Darwin >= 25. This avoids introducing forks for unrelated wheel tags.
                     let coverage = dist.implied_markers().and(fork_markers);
                     let split = marker.restrict(marker.or(coverage));
-                    let Some((left, right)) = fork_version_by_marker(env, split) else {
+                    let Some((left, right)) = fork_by_marker(env, split) else {
                         return Ok(Some(ResolverVersion::Unavailable(
                             candidate.version().clone(),
                             UnavailableVersion::IncompatibleDist(IncompatibleDist::Wheel(
@@ -1565,17 +1824,20 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             candidate.version().clone().without_local(),
         ));
 
-        let Some(base_candidate) = self.selector.select(
+        let base_candidate = self.selector.select(
             name,
             &range,
             version_maps,
-            preferences,
+            preferences.get(name),
             &self.installed_packages,
             &self.exclusions,
             index,
             env,
             self.tags.as_ref(),
-        ) else {
+        );
+        VersionMap::check_proxy_mapping_errors(version_maps)?;
+
+        let Some(base_candidate) = base_candidate else {
             return Ok(None);
         };
         let CandidateDist::Compatible(base_dist) = base_candidate.dist() else {
@@ -1650,7 +1912,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         }
 
         // Otherwise, we need to fork.
-        let Some((base_env, local_env)) = fork_version_by_marker(env, remainder) else {
+        let Some((base_env, local_env)) = fork_by_marker(env, remainder) else {
             return Ok(None);
         };
 
@@ -1692,6 +1954,25 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         pins: &mut FilePins<'index>,
         requests: &'index MetadataRequests,
     ) -> Result<(), ResolveError> {
+        let index = match dist {
+            CompatibleDist::InstalledDist(_) => None,
+            CompatibleDist::SourceDist { sdist, .. }
+            | CompatibleDist::IncompatibleWheel { sdist, .. } => Some(&sdist.index),
+            CompatibleDist::CompatibleWheel { wheel, .. } => Some(&wheel.index),
+        };
+        let variants_json = if uv_preview::is_enabled(PreviewFeature::WheelVariants)
+            && let Some(index) = index
+            && let Some(variants_json) = candidate.prioritized().and_then(|prioritized| {
+                prioritized
+                    .variants_json()
+                    .iter()
+                    .find(|variants_json| &variants_json.index == index)
+            }) {
+            Some(requests.request_variants_json(variants_json)?)
+        } else {
+            None
+        };
+
         let request = if matches!(&**package, PubGrubPackageInner::Package { .. })
             && self.dependency_mode.is_transitive()
         {
@@ -1720,7 +2001,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         } else {
             None
         };
-        pins.insert(candidate, dist, request)
+        pins.insert(candidate, dist, variants_json, request)
     }
 
     /// Check if the distribution is incompatible with the Python requirement, and if so, return
@@ -1759,6 +2040,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
     /// Given a candidate package and version, return its dependencies.
     fn get_dependencies_forking(
         &self,
+        expansions: &mut ExpansionCache,
         id: Id<PubGrubPackage>,
         package: &PubGrubPackage,
         version: &Version,
@@ -1767,8 +2049,16 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         python_requirement: &PythonRequirement,
         pubgrub: &State<UvDependencyProvider>,
     ) -> Result<ForkedDependencies, ResolveError> {
-        let dependencies =
-            self.get_dependencies(id, package, version, pins, env, python_requirement, pubgrub)?;
+        let dependencies = self.get_dependencies(
+            expansions,
+            id,
+            package,
+            version,
+            pins,
+            env,
+            python_requirement,
+            pubgrub,
+        )?;
         if env.marker_environment().is_some() {
             Ok(ForkedDependencies::from_dependencies_platform_specific(
                 dependencies,
@@ -1787,6 +2077,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
     #[instrument(skip_all, fields(%package, %version))]
     fn get_dependencies(
         &self,
+        expansions: &mut ExpansionCache,
         id: Id<PubGrubPackage>,
         package: &PubGrubPackage,
         version: &Version,
@@ -1795,15 +2086,14 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         python_requirement: &PythonRequirement,
         pubgrub: &State<UvDependencyProvider>,
     ) -> Result<Dependencies, ResolveError> {
-        let expander = RequirementExpander::new(
-            &self.constraints,
-            &self.overrides,
-            &self.excludes,
-            env,
-            python_requirement,
-        );
         let dependencies = match &**package {
             PubGrubPackageInner::Root(_) => {
+                let expander = RequirementExpander::new(
+                    &self.constraints,
+                    &self.modifiers,
+                    env,
+                    python_requirement,
+                );
                 let requirements = expander.expand(&self.requirements, RequirementContext::Root);
 
                 PubGrubDependency::from_requirements(
@@ -1819,16 +2109,27 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                 kind,
                 marker: _,
             } => {
+                if uv_preview::is_enabled(PreviewFeature::WheelVariants)
+                    && let Some(variants_json) = pins.variants_json(name, version)
+                    && let Err(reason) = &*variants_json.wait()
+                {
+                    return Ok(Dependencies::Unavailable(
+                        self.record_unavailable_metadata(name, version, reason),
+                    ));
+                }
+
                 // If we're excluding transitive dependencies, short-circuit.
                 if self.dependency_mode.is_direct() {
                     return Ok(Dependencies::Unforkable(Vec::default()));
                 }
 
-                let registered = pins
+                let (registered, index) = pins
                     .metadata(name, version)
                     .ok_or_else(|| ResolveError::UnregisteredTask(format!("{name}=={version}")))?;
 
-                // If the package does not exist in the registry or locally, we cannot fetch its dependencies
+                // If the package does not exist in the registry or locally, we cannot fetch its dependencies.
+                // A miss is recorded by name, so it can mask a successful lookup
+                // on another index in a different fork.
                 if self.dependency_mode.is_transitive()
                     && self.unavailable_packages.pin().contains_key(name)
                     && self.installed_packages.get_packages(name).is_empty()
@@ -1840,27 +2141,14 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     return Err(ResolveError::PackageUnavailable(name.clone()));
                 }
 
-                // Wait for the metadata to be available.
                 let response = registered.wait();
 
                 let metadata = match &*response {
                     MetadataResponse::Found(archive) => &archive.metadata,
                     MetadataResponse::Unavailable(reason) => {
-                        let unavailable_version = UnavailableVersion::from(reason);
-                        let message = unavailable_version.singular_message();
-                        if let Some(err) = reason.source() {
-                            // Show the detailed error for metadata parse errors.
-                            warn!("{name} {message}: {err}");
-                        } else {
-                            warn!("{name} {message}");
-                        }
-                        let incomplete_packages = self.incomplete_packages.pin();
-                        let versions = incomplete_packages.get_or_insert(
-                            name.clone(),
-                            HashMap::builder().resize_mode(ResizeMode::Blocking).build(),
-                        );
-                        versions.pin().insert(version.clone(), reason.clone());
-                        return Ok(Dependencies::Unavailable(unavailable_version));
+                        return Ok(Dependencies::Unavailable(
+                            self.record_unavailable_metadata(name, version, reason),
+                        ));
                     }
                     MetadataResponse::Error(dist, err) => {
                         let chain = DerivationChainBuilder::from_state(id, version, pubgrub)
@@ -1874,66 +2162,20 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     }
                 };
 
-                // If there was no requires-python on the index page, we may have an incompatible
-                // distribution or need to fork.
-                if let Some(requires_python) = &metadata.requires_python {
-                    if !python_requirement.target().is_contained_by(requires_python) {
-                        return Ok(Dependencies::RequiresPython(requires_python.clone()));
-                    }
-                }
+                validate_metadata_name(name, metadata)?;
 
-                // Identify any system dependencies based on the index URL.
-                let system_dependencies = self
-                    .options
-                    .torch_backend
-                    .as_ref()
-                    .filter(|torch_backend| matches!(torch_backend, TorchStrategy::Cuda { .. }))
-                    .filter(|torch_backend| torch_backend.has_system_dependency(name))
-                    .and_then(|_| pins.get(name, version).and_then(ResolvedDist::index))
-                    .map(IndexUrl::url)
-                    .and_then(SystemDependency::from_index)
-                    .into_iter()
-                    .inspect(|system_dependency| {
-                        debug!(
-                            "Adding system dependency `{}` for `{package}@{version}`",
-                            system_dependency
-                        );
-                    })
-                    .map(PubGrubDependency::from);
-
-                let (requirements, context) = match kind {
-                    PackageNodeKind::Group(group) => (
-                        metadata
-                            .dependency_groups
-                            .get(group)
-                            .map_or(&[][..], AsRef::as_ref),
-                        RequirementContext::Group { name, version },
-                    ),
-                    PackageNodeKind::Extra(extra) => (
-                        metadata.requires_dist.as_ref(),
-                        RequirementContext::Extra {
-                            name,
-                            version,
-                            extra,
-                        },
-                    ),
-                    PackageNodeKind::Base => (
-                        metadata.requires_dist.as_ref(),
-                        RequirementContext::Package { name, version },
-                    ),
-                };
-                let requirements = expander.expand(requirements, context);
-
-                PubGrubDependency::from_requirements(
-                    &self.conflicts,
-                    requirements,
-                    kind.group(),
-                    Some(package),
-                )
-                .map(|mut dependencies| {
-                    dependencies.extend(system_dependencies);
-                    dependencies
-                })
+                return Ok(self.dependencies_from_metadata(
+                    expansions,
+                    &response,
+                    package,
+                    name,
+                    version,
+                    kind,
+                    metadata,
+                    index,
+                    env,
+                    python_requirement,
+                ));
             }
 
             PubGrubPackageInner::Python(_) => return Ok(Dependencies::Unforkable(Vec::default())),
@@ -2013,12 +2255,113 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                 ));
             }
         };
-        Ok(match dependencies {
-            Ok(dependencies) => Dependencies::Available(dependencies),
-            Err(requirement) => {
-                Dependencies::Unavailable(UnavailableVersion::UnsatisfiableDependency(requirement))
-            }
-        })
+        Ok(Dependencies::from_requirements(dependencies))
+    }
+
+    /// Expand the selected distribution's metadata for the requested package, extra, or group.
+    fn dependencies_from_metadata(
+        &self,
+        expansions: &mut ExpansionCache,
+        response: &Arc<MetadataResponse>,
+        package: &PubGrubPackage,
+        name: &PackageName,
+        version: &Version,
+        kind: &PackageNodeKind,
+        metadata: &Metadata,
+        index: Option<&IndexUrl>,
+        env: &ResolverEnvironment,
+        python_requirement: &PythonRequirement,
+    ) -> Dependencies {
+        // If there was no requires-python on the index page, we may have an incompatible
+        // distribution or need to fork.
+        if let Some(requires_python) = &metadata.requires_python
+            && !python_requirement.target().is_contained_by(requires_python)
+        {
+            return Dependencies::RequiresPython(requires_python.clone());
+        }
+
+        // Identify any system dependencies based on the index URL.
+        let system_dependencies = self
+            .options
+            .torch_backend
+            .as_ref()
+            .filter(|torch_backend| matches!(torch_backend, TorchStrategy::Cuda { .. }))
+            .filter(|torch_backend| torch_backend.has_system_dependency(name))
+            .and(index)
+            .map(IndexUrl::url)
+            .and_then(SystemDependency::from_index)
+            .into_iter()
+            .inspect(|system_dependency| {
+                debug!(
+                    "Adding system dependency `{}` for `{package}@{version}`",
+                    system_dependency
+                );
+            })
+            .map(PubGrubDependency::from);
+
+        let (requirements, context) = match kind {
+            PackageNodeKind::Group(group) => (
+                metadata
+                    .dependency_groups
+                    .get(group)
+                    .map_or(&[][..], AsRef::as_ref),
+                RequirementContext::Group { name, version },
+            ),
+            PackageNodeKind::Extra(extra) => (
+                metadata.requires_dist.as_ref(),
+                RequirementContext::Extra {
+                    name,
+                    version,
+                    extra,
+                },
+            ),
+            PackageNodeKind::Base => (
+                metadata.requires_dist.as_ref(),
+                RequirementContext::Package { name, version },
+            ),
+        };
+
+        let expander =
+            RequirementExpander::new(&self.constraints, &self.modifiers, env, python_requirement);
+        let dependencies = expansions.expand(package, version, response, expander, |expander| {
+            let requirements = expander.expand(requirements, context);
+            PubGrubDependency::from_requirements(
+                &self.conflicts,
+                requirements,
+                kind.group(),
+                Some(package),
+            )
+        });
+
+        // System dependencies depend on the selected index, which can vary across forks.
+        let dependencies = dependencies.map(|mut dependencies| {
+            dependencies.extend(system_dependencies);
+            dependencies
+        });
+
+        Dependencies::from_requirements(dependencies)
+    }
+
+    fn record_unavailable_metadata(
+        &self,
+        name: &PackageName,
+        version: &Version,
+        reason: &MetadataUnavailable,
+    ) -> UnavailableVersion {
+        let unavailable_version = UnavailableVersion::from(reason);
+        let message = unavailable_version.singular_message();
+        if let Some(error) = reason.source() {
+            warn!("{name} {message}: {error}");
+        } else {
+            warn!("{name} {message}");
+        }
+        let incomplete_packages = self.incomplete_packages.pin();
+        let versions = incomplete_packages.get_or_insert(
+            name.clone(),
+            HashMap::builder().resize_mode(ResizeMode::Blocking).build(),
+        );
+        versions.pin().insert(version.clone(), reason.clone());
+        unavailable_version
     }
 
     /// Fetch the metadata for a stream of packages and versions.
@@ -2027,8 +2370,26 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         provider: Arc<Provider>,
         request_stream: Receiver<Request>,
     ) -> Result<(), ResolveError> {
+        let mut prefetches = Prefetches::default();
         let mut response_stream = ReceiverStream::new(request_stream)
-            .map(|request| self.process_request(request, &*provider).boxed_local())
+            .map(|request| {
+                // Process fork boundaries and prefetches in channel order before
+                // `buffer_unordered` polls the requests.
+                let prefetch = match &request {
+                    Request::Fork => {
+                        prefetches.clear();
+                        None
+                    }
+                    Request::Prefetch(name, ..) => Some(prefetches.schedule(name)),
+                    Request::Package(..)
+                    | Request::Dist(_)
+                    | Request::Installed(_)
+                    | Request::VariantsJson(_)
+                    | Request::WheelVariant { .. } => None,
+                };
+                self.process_request(request, &*provider, prefetch)
+                    .boxed_local()
+            })
             // Allow as many futures as possible to start in the background.
             // Backpressure is provided by at a more granular level by `DistributionDatabase`
             // and `SourceDispatch`, as well as the bounded request channel.
@@ -2062,14 +2423,23 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                         let message = UnavailableVersion::from(reason).singular_message();
                         if let Some(err) = reason.source() {
                             // Show the detailed error for metadata parse errors.
-                            warn!("{dist} {message}: {err}");
+                            warn!("`{dist}` {message}: {err}");
                         } else {
-                            warn!("{dist} {message}");
+                            warn!("`{dist}` {message}");
                         }
                     }
                     self.index
                         .distributions()
                         .done(dist.distribution_id(), Arc::new(metadata));
+                }
+                Some(Response::VariantsJson {
+                    variants_json,
+                    response,
+                }) => {
+                    trace!("Received variant metadata for: {}", variants_json.filename);
+                    self.index
+                        .variants_json()
+                        .done(variants_json, Arc::new(response));
                 }
                 None => {}
             }
@@ -2083,8 +2453,68 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         &self,
         request: Request,
         provider: &Provider,
+        prefetch: Option<Prefetch>,
     ) -> Result<Option<Response>, ResolveError> {
         match request {
+            // The fetcher already handled the fork boundary when it received the request.
+            Request::Fork => Ok(None),
+            // TODO(konsti): This read stands in for a request to evaluate arbitrary providers
+            // off the resolver thread.
+            Request::WheelVariant { wheel, response } => {
+                let result = match provider
+                    .get_wheel_variant_metadata(&wheel)
+                    .boxed_local()
+                    .await
+                {
+                    Ok(metadata) => Ok(metadata.map(Ok)),
+                    Err(uv_distribution::Error::WheelMetadata(_, err)) => {
+                        Ok(Some(Err(classify_wheel_metadata_error(*err))))
+                    }
+                    Err(uv_distribution::Error::Client(err)) => classify_metadata_error(err)
+                        .map(|reason| Some(Err(reason)))
+                        .map_err(uv_distribution::Error::from),
+                    Err(err) => Err(err),
+                }
+                .map_err(|err| {
+                    let dist = Box::new(RequestedDist::Installable(Dist::Built(wheel)));
+                    ResolveError::Dist(
+                        DistErrorKind::from_requested_dist(&dist, &err),
+                        dist,
+                        DerivationChain::default(),
+                        Arc::new(err),
+                    )
+                })?;
+                let _ = response.send(result);
+                Ok(None)
+            }
+            Request::VariantsJson(variants_json) => {
+                let response = provider
+                    .fetch_variants_json(
+                        &variants_json.filename.name,
+                        &variants_json.file,
+                        &variants_json.index,
+                    )
+                    .boxed_local()
+                    .await
+                    .map_err(ResolveError::Client)?;
+                let response = match response {
+                    VariantsJsonResponse::Found(contents) => {
+                        VariantsJsonContent::from_slice(&contents).map_err(|source| {
+                            MetadataUnavailable::InvalidVariantMetadata(Arc::new(
+                                VariantsJsonMetadataError::Index {
+                                    filename: variants_json.filename.clone(),
+                                    source,
+                                },
+                            ))
+                        })
+                    }
+                    VariantsJsonResponse::Unavailable(reason) => Err(reason),
+                };
+                Ok(Some(Response::VariantsJson {
+                    variants_json,
+                    response,
+                }))
+            }
             // Fetch package metadata from the registry.
             Request::Package(package_name, index) => {
                 let package_versions = provider
@@ -2154,37 +2584,17 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     .boxed_local()
                     .await?;
 
-                if let MetadataResponse::Found(metadata) = &metadata {
-                    if &metadata.metadata.name != dist.name() {
-                        return Err(ResolveError::MismatchedPackageName {
-                            request: "distribution metadata",
-                            expected: dist.name().clone(),
-                            actual: metadata.metadata.name.clone(),
-                        });
-                    }
-                }
-
                 Ok(Some(Response::Dist { dist, metadata }))
             }
 
             Request::Installed(dist) => {
                 let metadata = provider.get_installed_metadata(&dist).boxed_local().await?;
 
-                if let MetadataResponse::Found(metadata) = &metadata {
-                    if &metadata.metadata.name != dist.name() {
-                        return Err(ResolveError::MismatchedPackageName {
-                            request: "installed metadata",
-                            expected: dist.name().clone(),
-                            actual: metadata.metadata.name.clone(),
-                        });
-                    }
-                }
-
                 Ok(Some(Response::Installed { dist, metadata }))
             }
 
             // Pre-fetch the package and distribution metadata.
-            Request::Prefetch(package_name, range, python_requirement) => {
+            Request::Prefetch(package_name, range, python_requirement, preferences, env) => {
                 // Wait for the package metadata to become available.
                 let versions_response = self
                     .index
@@ -2220,22 +2630,22 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     }
                 };
 
-                // We don't have access to the fork state when prefetching.
-                let env = ResolverEnvironment::universal(vec![]);
-
                 // Try to find a compatible version. If there aren't any compatible versions,
                 // short-circuit.
-                let Some(candidate) = self.selector.select(
+                let candidate = self.selector.select(
                     &package_name,
                     &range,
                     version_map,
-                    &self.preferences,
+                    preferences.as_ref(),
                     &self.installed_packages,
                     &self.exclusions,
                     None,
                     &env,
                     self.tags.as_ref(),
-                ) else {
+                );
+                VersionMap::check_proxy_mapping_errors(version_map)?;
+
+                let Some(candidate) = candidate else {
                     return Ok(None);
                 };
 
@@ -2312,8 +2722,19 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
 
                 // Emit a request to fetch the metadata for this version.
                 let dist = dist.for_resolution();
+                // A later range in this fork can supersede a guess while the index request is pending.
+                // Leave the archive unregistered so a solver decision can still fetch it.
+                if matches!(dist, ResolvedDistRef::InstallableRegistrySourceDist { .. })
+                    && prefetch.is_some_and(|prefetch| prefetch.is_superseded())
+                {
+                    return Ok(None);
+                }
                 if self.index.distributions().register(dist.distribution_id()) {
                     let dist = dist.to_owned();
+
+                    // Release the snapshot so later forks can update their pins in place.
+                    drop(preferences);
+
                     if &package_name != dist.name() {
                         return Err(ResolveError::MismatchedPackageName {
                             request: "distribution",
@@ -2536,6 +2957,15 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
     }
 }
 
+type SelectedDirectories = FxHashMap<PackageName, SelectedDirectory>;
+
+/// All extras, groups, and markers for a name in a fork use the same URL and
+/// Python requirement. A successful selection pins the metadata for that URL.
+struct SelectedDirectory {
+    directory: DirectorySourceDist,
+    version: Version,
+}
+
 /// All known versions for each package, from the version maps and the installed packages,
 /// used to keep the version sets in the partial solution minimal.
 #[derive(Clone, Default)]
@@ -2608,6 +3038,21 @@ enum ForkContinuation {
         package: Id<PubGrubPackage>,
         version: Version,
     },
+}
+
+/// A pending fork shares its parent's checkpoint until it is selected for resolution.
+///
+/// Forks run sequentially. Keeping only their changes here avoids copying the incompatibility
+/// arena and assignment history for every sibling while those siblings are still waiting.
+struct PendingFork<'index> {
+    state: Rc<ForkState<'index>>,
+    action: ForkAction,
+}
+
+enum ForkAction {
+    Initial,
+    Dependencies { fork: Fork, version: Version },
+    Version(VersionFork),
 }
 
 /// State that is used during unit propagation in the resolver, one instance per fork.
@@ -2741,29 +3186,18 @@ impl<'index> ForkState<'index> {
                 package,
                 version,
                 parent: _,
-                source,
+                source: _,
             } = dependency;
 
-            let mut has_url = false;
-            if let Some(name) = package.name() {
-                // From the [`Requirement`] to [`PubGrubDependency`] conversion, we get a URL if the
-                // requirement was a URL requirement. `Urls` applies canonicalization to this and
-                // override URLs to both URL and registry requirements, which we then check for
-                // conflicts using [`ForkUrl`].
-                for url in urls.get_url(&self.env, name, source.verbatim_url(), git)? {
-                    self.fork_urls.insert(name, url, &self.env)?;
-                    has_url = true;
-                }
-
-                if let Some(index) = source.explicit_index() {
-                    self.fork_indexes.insert(name, index, &self.env)?;
-                }
-
-                // If the package is pinned to an exact index, add it to the fork.
-                for index in indexes.get(name, &self.env) {
-                    self.fork_indexes.insert(name, index, &self.env)?;
-                }
-            }
+            let has_url = apply_dependency_source(
+                dependency,
+                &self.env,
+                &mut self.fork_urls,
+                &mut self.fork_indexes,
+                urls,
+                indexes,
+                git,
+            )?;
 
             if let Some(name) = self.pubgrub.package_store[for_package]
                 .name_no_root()
@@ -2851,10 +3285,12 @@ impl<'index> ForkState<'index> {
 
             let proxy_package = self.pubgrub.package_store.alloc(package.clone());
             let base_package_id = self.pubgrub.package_store.alloc(base_package.clone());
-            self.pubgrub.add_proxy_package_incompatibility(
+            // Constrain the proxy and base to the same version range so conflicts reject the
+            // whole range without enumerating each proxy version.
+            self.pubgrub.add_dependency(
                 proxy_package,
-                base_package_id,
                 version.clone(),
+                (base_package_id, version.clone()),
             );
         }
 
@@ -2879,7 +3315,7 @@ impl<'index> ForkState<'index> {
         // Conflict tracking: If the version was rejected due to its dependencies, record culprit
         // and affected.
         if let Some(incompatibility) = conflict {
-            self.record_conflict(for_package, Some(for_version), incompatibility);
+            self.record_conflict(for_package, Some(for_version), &incompatibility);
         }
     }
 
@@ -2909,10 +3345,10 @@ impl<'index> ForkState<'index> {
         &mut self,
         affected: Id<PubGrubPackage>,
         version: Option<&Version>,
-        incompatibility: IncompId<PubGrubPackage, Range<Version>, UnavailableReason>,
+        conflict: &ConflictId<UvDependencyProvider>,
     ) {
         let mut culprit_is_real = false;
-        for (incompatible, _term) in self.pubgrub.incompatibility_store[incompatibility].iter() {
+        for incompatible in self.pubgrub.conflict_packages(conflict) {
             if incompatible == affected {
                 continue;
             }
@@ -2938,9 +3374,10 @@ impl<'index> ForkState<'index> {
         // marker is "copying" the obligations from the main package through conflicts.
         if culprit_is_real {
             if tracing::enabled!(Level::DEBUG) {
-                let incompatibility = self.pubgrub.incompatibility_store[incompatibility]
-                    .iter()
-                    .map(|(package, _term)| &self.pubgrub.package_store[package])
+                let incompatibility = self
+                    .pubgrub
+                    .conflict_packages(conflict)
+                    .map(|package| &self.pubgrub.package_store[package])
                     .join(", ");
                 if let Some(version) = version {
                     debug!(
@@ -3044,26 +3481,21 @@ impl<'index> ForkState<'index> {
                     PythonRequirementKind::Target => PubGrubPython::Target,
                 }),
             ));
-            self.pubgrub
-                .add_incompatibility(Incompatibility::from_dependency(
-                    *package,
-                    versions,
-                    (
-                        python,
-                        Range::from_versions(release_specifiers_to_ranges(requires_python)),
-                    ),
-                ));
+            self.pubgrub.add_dependency(
+                *package,
+                versions,
+                (
+                    python,
+                    Range::from_versions(release_specifiers_to_ranges(requires_python)),
+                ),
+            );
             self.pubgrub
                 .partial_solution
                 .add_decision(self.next, version);
             return;
         }
         self.pubgrub
-            .add_incompatibility(Incompatibility::custom_term(
-                self.next,
-                Term::Positive(versions),
-                UnavailableReason::Version(reason),
-            ));
+            .add_unavailable(self.next, versions, UnavailableReason::Version(reason));
     }
 
     fn with_continuation(mut self, continuation: ForkContinuation) -> Self {
@@ -3090,7 +3522,7 @@ impl<'index> ForkState<'index> {
         &self,
         name: &PackageName,
         version: &Version,
-    ) -> (Option<&VerbatimParsedUrl>, Option<&IndexUrl>) {
+    ) -> (Option<&Arc<VerbatimParsedUrl>>, Option<&IndexUrl>) {
         let url = self.fork_urls.get(name);
         let index = url
             .is_none()
@@ -3104,56 +3536,94 @@ impl<'index> ForkState<'index> {
         (url, index)
     }
 
-    fn into_resolution(self) -> Resolution<'index> {
+    fn into_resolution(
+        mut self,
+    ) -> (
+        Resolution<'index>,
+        IncompatibilityArena<UvDependencyProvider>,
+    ) {
         let solution: FxHashMap<_, _> = self.pubgrub.partial_solution.extract_solution().collect();
+        // Node order can affect diagnostic order and which artifact hashes `requirements.txt`
+        // emits when it merges the same package version from different sources.
+        let nodes: FxHashMap<_, _> = solution
+            .iter()
+            .filter_map(|(&package, version)| {
+                if let PubGrubPackageInner::Package {
+                    name,
+                    kind,
+                    marker: MarkerTree::TRUE,
+                } = &*self.pubgrub.package_store[package]
+                {
+                    let (url, index) = self.source(name, version);
+                    Some((
+                        ResolutionPackage {
+                            name: name.clone(),
+                            kind: kind.clone(),
+                            url: url.cloned(),
+                            index: index.cloned(),
+                        },
+                        version.clone(),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let nodes: Vec<_> = nodes.into_iter().collect();
+        let node_indices: FxHashMap<_, _> = nodes
+            .iter()
+            .enumerate()
+            .map(|(index, (package, version))| {
+                (
+                    (
+                        &package.name,
+                        &package.kind,
+                        package.url.as_ref(),
+                        package.index.as_ref(),
+                        version,
+                    ),
+                    ResolutionNodeId(index),
+                )
+            })
+            .collect();
+
         let edge_count: usize = solution
             .keys()
-            .map(|package| self.pubgrub.incompatibilities[package].len())
+            .filter_map(|package| self.pubgrub.dependencies(*package).size_hint().1)
             .sum();
         let mut edges: Vec<ResolutionDependencyEdge> = Vec::with_capacity(edge_count);
         for (package, self_version) in &solution {
-            for id in &self.pubgrub.incompatibilities[package] {
-                let incompatibility = &self.pubgrub.incompatibility_store[*id];
-                let pubgrub::Kind::FromDependencyOf(self_package, dependency_package) =
-                    &incompatibility.kind
-                else {
-                    continue;
-                };
-                let (self_package, dependency_package) = (*self_package, *dependency_package);
-                let Some((self_range, dependency_range)) =
-                    incompatibility.dependency_version_sets()
-                else {
-                    continue;
-                };
-                let dependency_range =
-                    dependency_range.map_or_else(|| Cow::Owned(Range::empty()), Cow::Borrowed);
-                if *package != self_package {
-                    continue;
-                }
-                if !self_range.contains(self_version) {
+            let (self_name, self_kind) = match &*self.pubgrub.package_store[*package] {
+                PubGrubPackageInner::Package { name, kind, .. } => (Some(name), kind),
+                PubGrubPackageInner::Root(_) => (None, &PackageNodeKind::Base),
+                PubGrubPackageInner::Python(_)
+                | PubGrubPackageInner::System(_)
+                | PubGrubPackageInner::Marker { .. }
+                | PubGrubPackageInner::Extra { .. }
+                | PubGrubPackageInner::Group { .. } => continue,
+            };
+            let from = self_name.map(|name| {
+                let (url, index) = self.source(name, self_version);
+                node_indices[&(name, self_kind, url, index, self_version)]
+            });
+            for dependency in self.pubgrub.dependencies(*package) {
+                if *package != dependency.dependent {
                     continue;
                 }
-                let Some(dependency_version) = solution.get(&dependency_package) else {
+                if !dependency.dependent_versions.contains(self_version) {
+                    continue;
+                }
+                let Some(dependency_range) = dependency.dependency_versions else {
+                    continue;
+                };
+                let Some(dependency_version) = solution.get(&dependency.dependency) else {
                     continue;
                 };
                 if !dependency_range.contains(dependency_version) {
                     continue;
                 }
 
-                let self_package = &self.pubgrub.package_store[self_package];
-                let dependency_package = &self.pubgrub.package_store[dependency_package];
-
-                let (self_name, self_kind) = match &**self_package {
-                    PubGrubPackageInner::Package {
-                        name: self_name,
-                        kind: self_kind,
-                        marker: _,
-                    } => (Some(self_name), self_kind),
-
-                    PubGrubPackageInner::Root(_) => (None, &PackageNodeKind::Base),
-
-                    _ => continue,
-                };
+                let dependency_package = &self.pubgrub.package_store[dependency.dependency];
 
                 let (name, kind, marker) = match &**dependency_package {
                     PubGrubPackageInner::Package { name, kind, marker } => {
@@ -3194,76 +3664,68 @@ impl<'index> ForkState<'index> {
                     | PubGrubPackageInner::Python(_)
                     | PubGrubPackageInner::System(_) => continue,
                 };
-                let from = self_name.map(|name| {
-                    let (url, index) = self.source(name, self_version);
-                    ResolutionNode {
-                        package: ResolutionPackage {
-                            name: name.clone(),
-                            kind: self_kind.clone(),
-                            url: url.cloned(),
-                            index: index.cloned(),
-                        },
-                        version: self_version.clone(),
-                    }
-                });
-
                 let (url, index) = self.source(name, dependency_version);
-                let to = ResolutionNode {
-                    package: ResolutionPackage {
-                        name: name.clone(),
-                        kind,
-                        url: url.cloned(),
-                        index: index.cloned(),
-                    },
-                    version: dependency_version.clone(),
-                };
-                let edge = ResolutionDependencyEdge { from, to, marker };
+                edges.push(ResolutionDependencyEdge {
+                    from,
+                    to: node_indices[&(name, &kind, url, index, dependency_version)],
+                    marker,
+                });
 
                 // An extra proxy requires both the extra and its base package. A group proxy
                 // only requires the group itself.
                 if let PubGrubPackageInner::Extra { .. } = &**dependency_package {
-                    let mut base_edge = edge.clone();
-                    base_edge.to.package.kind = PackageNodeKind::Base;
-                    edges.push(edge);
-                    edges.push(base_edge);
-                } else {
-                    edges.push(edge);
+                    edges.push(ResolutionDependencyEdge {
+                        from,
+                        to: node_indices
+                            [&(name, &PackageNodeKind::Base, url, index, dependency_version)],
+                        marker,
+                    });
                 }
             }
         }
 
-        let nodes = solution
-            .into_iter()
-            .filter_map(|(package, version)| {
-                if let PubGrubPackageInner::Package {
-                    name,
-                    kind,
-                    marker: MarkerTree::TRUE,
-                } = &*self.pubgrub.package_store[package]
-                {
-                    let (url, index) = self.source(name, &version);
-                    Some((
-                        ResolutionPackage {
-                            name: name.clone(),
-                            kind: kind.clone(),
-                            url: url.cloned(),
-                            index: index.cloned(),
-                        },
-                        version,
-                    ))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        Resolution {
-            nodes,
-            edges,
-            pins: self.pins,
-            env: self.env,
-        }
+        // The owned result contains no solver IDs or borrowed incompatibility records.
+        let arena = self.pubgrub.take_incompatibility_arena();
+        (
+            Resolution {
+                nodes,
+                edges,
+                pins: self.pins,
+                env: self.env,
+            },
+            arena,
+        )
     }
+}
+
+/// Apply one dependency's canonical URL and explicit index constraints to a fork.
+///
+/// Returns whether the dependency supplies a URL, for lower-bound diagnostics.
+fn apply_dependency_source(
+    dependency: &PubGrubDependency,
+    env: &ResolverEnvironment,
+    fork_urls: &mut ForkUrls,
+    fork_indexes: &mut ForkIndexes,
+    urls: &Urls,
+    indexes: &Indexes,
+    git: &GitResolver,
+) -> Result<bool, ResolveError> {
+    let Some(name) = dependency.package.name() else {
+        return Ok(false);
+    };
+    let mut has_url = false;
+    // Apply URL canonicalization and overrides before checking for conflicting sources.
+    for url in urls.get_url(env, name, dependency.source.verbatim_url(), git)? {
+        fork_urls.insert(name, url, env)?;
+        has_url = true;
+    }
+    if let Some(index) = dependency.source.explicit_index() {
+        fork_indexes.insert(name, index, env)?;
+    }
+    for index in indexes.get(name, env) {
+        fork_indexes.insert(name, index, env)?;
+    }
+    Ok(has_url)
 }
 
 /// Widens a single version to the largest interval that contains no other known version
@@ -3284,18 +3746,32 @@ fn widen_to_gap(version: &Version, known_versions: Option<&[Version]>) -> Range<
     }
 }
 
-/// Fetch the metadata for an item
+/// A message from the solver to the metadata fetcher.
 #[derive(Debug)]
-#[expect(clippy::large_enum_variant)]
 pub(crate) enum Request {
+    /// Start a new resolver fork with an independent set of prefetches.
+    Fork,
     /// A request to fetch the metadata for a package.
     Package(PackageName, Option<IndexMetadata>),
     /// A request to fetch the metadata for a built or source distribution.
     Dist(Dist),
     /// A request to fetch the metadata from an already-installed distribution.
     Installed(InstalledDist),
-    /// A request to pre-fetch the metadata for a package and the best-guess distribution.
-    Prefetch(PackageName, Range<Version>, PythonRequirement),
+    /// A request to fetch variant metadata for a selected version.
+    VariantsJson(RegistryVariantsJson),
+    /// A request to read embedded variant metadata from a wheel.
+    WheelVariant {
+        wheel: BuiltDist,
+        response: oneshot::Sender<Option<ParsedVariantsJsonResponse>>,
+    },
+    /// Prefetch metadata for the candidate favored by the requesting fork's environment and pins.
+    Prefetch(
+        PackageName,
+        Range<Version>,
+        PythonRequirement,
+        Option<PackagePreferences>,
+        ResolverEnvironment,
+    ),
 }
 
 impl<'a> From<ResolvedDistRef<'a>> for Request {
@@ -3338,16 +3814,23 @@ impl<'a> From<ResolvedDistRef<'a>> for Request {
 impl Display for Request {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Fork => f.write_str("Fork"),
             Self::Package(package_name, _) => {
                 write!(f, "Versions {package_name}")
             }
             Self::Dist(dist) => {
-                write!(f, "Metadata {dist}")
+                write!(f, "Metadata `{dist}`")
             }
             Self::Installed(dist) => {
-                write!(f, "Installed metadata {dist}")
+                write!(f, "Installed metadata `{dist}`")
             }
-            Self::Prefetch(package_name, range, _) => {
+            Self::VariantsJson(variants_json) => {
+                write!(f, "Variant metadata `{}`", variants_json.filename)
+            }
+            Self::WheelVariant { wheel, .. } => {
+                write!(f, "Variant metadata `{}`", wheel.wheel_filename())
+            }
+            Self::Prefetch(package_name, range, ..) => {
                 write!(f, "Prefetch {package_name} {range}")
             }
         }
@@ -3368,6 +3851,11 @@ enum Response {
     Installed {
         dist: InstalledDist,
         metadata: MetadataResponse,
+    },
+    /// The response to a variant metadata request.
+    VariantsJson {
+        variants_json: RegistryVariantsJson,
+        response: ParsedVariantsJsonResponse,
     },
 }
 
@@ -3395,12 +3883,20 @@ enum Dependencies {
     Unforkable(Vec<PubGrubDependency>),
 }
 
-/// Information about the (possibly forked) dependencies for a particular
-/// package.
-///
-/// This is like `Dependencies` but with an extra variant that only occurs when
-/// a `Dependencies` list has multiple dependency specifications with the same
-/// name and non-overlapping marker expressions (i.e., a fork occurs).
+impl Dependencies {
+    fn from_requirements(
+        dependencies: Result<Vec<PubGrubDependency>, UnsatisfiableRequirement>,
+    ) -> Self {
+        match dependencies {
+            Ok(dependencies) => Self::Available(dependencies),
+            Err(requirement) => {
+                Self::Unavailable(UnavailableVersion::UnsatisfiableDependency(requirement))
+            }
+        }
+    }
+}
+
+/// A package's [`Dependencies`], possibly split by requirement markers or declared conflicts.
 #[derive(Debug)]
 enum ForkedDependencies {
     /// Package dependencies are not available.
@@ -3409,14 +3905,10 @@ enum ForkedDependencies {
     ///
     /// This is the same as `Dependencies::Available`.
     Unforked(Vec<PubGrubDependency>),
-    /// Forked containers for all available package versions.
-    ///
-    /// Note that there is always at least two forks. If there would
-    /// be fewer than 2 forks, then there is no fork at all and the
-    /// `Unforked` variant is used instead.
+    /// Two or more forks for this package version.
     Forked {
         forks: Vec<Fork>,
-        /// The package(s) with different requirements for disjoint markers.
+        /// Packages whose requirements or conflicts were considered for splitting.
         diverging_packages: BTreeSet<PackageName>,
     },
     /// Package metadata has a `Requires-Python` specifier that is incompatible with the target.
@@ -3426,10 +3918,6 @@ enum ForkedDependencies {
 impl ForkedDependencies {
     /// Turn a flat list of dependencies into a potential set of forked
     /// groups of dependencies.
-    ///
-    /// A fork *only* occurs when there are multiple dependencies with the same
-    /// name *and* those dependency specifications have corresponding marker
-    /// expressions that are completely disjoint with one another.
     fn from_dependencies_universal(
         dependencies: Dependencies,
         env: &ResolverEnvironment,
@@ -3482,8 +3970,7 @@ impl ForkedDependencies {
     /// Any time a marker expression is seen that is not true for all possible
     /// marker environments, it is possible for it to introduce a new fork.
     ///
-    /// Returns the forks discovered among the dependencies and the package(s) that
-    /// provoked at least one additional fork.
+    /// Returns the forks and the package names to report in split diagnostics.
     fn fork(
         name_to_deps: BTreeMap<PackageName, Vec<PubGrubDependency>>,
         env: &ResolverEnvironment,
@@ -3494,107 +3981,54 @@ impl ForkedDependencies {
 
         let mut forks = vec![Fork::new(env.clone())];
         let mut diverging_packages = BTreeSet::new();
-        for (name, mut deps) in name_to_deps {
-            assert!(!deps.is_empty(), "every name has at least one dependency");
-            // We never fork if there's only one dependency
-            // specification for a given package name. This particular
-            // strategy results in a "conservative" approach to forking
-            // that gives up correctness in some cases in exchange for
-            // more limited forking. More limited forking results in
-            // simpler-and-easier-to-understand lock files and faster
-            // resolving. The correctness we give up manifests when
-            // two transitive non-sibling dependencies conflict. In
-            // that case, we don't detect the fork ahead of time (at
-            // present).
-            if let [dep] = deps.as_slice() {
-                // There's one exception: if the requirement increases the minimum-supported Python
-                // version, we also fork in order to respect that minimum in the subsequent
-                // resolution.
-                //
-                // For example, given `requires-python = ">=3.7"` and `uv ; python_version >= "3.8"`,
-                // where uv itself only supports Python 3.8 and later, we need to fork to ensure
-                // that the resolution can find a solution.
-                if marker::requires_python(dep.package.marker())
-                    .is_none_or(|bound| !python_requirement.raises(&bound))
-                {
-                    let dep = deps.pop().unwrap();
-                    let marker = dep.package.marker();
-                    for fork in &mut forks {
-                        if fork.env.included_by_marker(marker) {
-                            fork.add_dependency(dep.clone());
-                        }
+        for (name, deps) in name_to_deps {
+            // Fork when sibling requirements have different markers. Keeping a single
+            // solution otherwise limits the number of forks, but can miss conflicts
+            // between requirements from different parents.
+            //
+            // Also fork when the marker raises the Python lower bound. For example, a
+            // project supporting Python 3.10 can select a version requiring Python 3.11
+            // if the dependency is conditional on `python_version >= '3.11'`.
+            let first_marker = deps[0].package.marker();
+            let fork_on_requirements = deps.iter().any(|dep| dep.package.marker() != first_marker)
+                || marker::requires_python(first_marker)
+                    .is_some_and(|bound| python_requirement.raises(&bound));
+
+            for dep in deps {
+                let dependency_marker = dep.package.marker();
+                if fork_on_requirements && !dependency_marker.is_true() {
+                    if !env.included_by_marker(dependency_marker) {
+                        continue;
                     }
-                    continue;
-                }
-            } else {
-                // If all dependencies have the same markers, we should also avoid forking.
-                if let Some(dep) = deps.first() {
-                    let marker = dep.package.marker();
-                    if deps.iter().all(|dep| marker == dep.package.marker()) {
-                        // Unless that "same marker" is a Python requirement that is stricter than
-                        // the current Python requirement. In that case, we need to fork to respect
-                        // the stricter requirement.
-                        if marker::requires_python(marker)
-                            .is_none_or(|bound| !python_requirement.raises(&bound))
-                        {
-                            for dep in deps {
-                                for fork in &mut forks {
-                                    if fork.env.included_by_marker(marker) {
-                                        fork.add_dependency(dep.clone());
-                                    }
-                                }
+                    diverging_packages.insert(name.clone());
+                    let mut new = Vec::new();
+                    for fork in std::mem::take(&mut forks) {
+                        let Some((with, without)) = fork_by_marker(&fork.env, dependency_marker)
+                        else {
+                            // Forking on wheel availability can produce a fork outside
+                            // Requires-Python even if the dependency applies to the entire fork.
+                            if fork.env.included_by_marker(python_marker) {
+                                new.push(fork);
                             }
                             continue;
+                        };
+                        // Push the matching fork last so it's solved first when priorities tie.
+                        for env in [without, with] {
+                            if env.included_by_marker(python_marker) {
+                                let mut fork = fork.clone();
+                                fork.set_env(env);
+                                new.push(fork);
+                            }
                         }
+                    }
+                    forks = new;
+                }
+
+                for fork in &mut forks {
+                    if fork.env.included_by_marker(dependency_marker) {
+                        fork.add_dependency(dep.clone());
                     }
                 }
-            }
-            for dep in deps {
-                let mut forker = match ForkingPossibility::new(env, &dep) {
-                    ForkingPossibility::Possible(forker) => forker,
-                    ForkingPossibility::DependencyAlwaysExcluded => {
-                        // If the markers can never be satisfied by the parent
-                        // fork, then we can drop this dependency unceremoniously.
-                        continue;
-                    }
-                    ForkingPossibility::NoForkingPossible => {
-                        // Or, if the markers are always true, then we just
-                        // add the dependency to every fork unconditionally.
-                        for fork in &mut forks {
-                            fork.add_dependency(dep.clone());
-                        }
-                        continue;
-                    }
-                };
-                // Otherwise, we *should* need to add a new fork...
-                diverging_packages.insert(name.clone());
-
-                let mut new = vec![];
-                for fork in std::mem::take(&mut forks) {
-                    let Some((remaining_forker, envs)) = forker.fork(&fork.env) else {
-                        new.push(fork);
-                        continue;
-                    };
-                    forker = remaining_forker;
-
-                    for fork_env in envs {
-                        let mut new_fork = fork.clone();
-                        new_fork.set_env(fork_env);
-                        // We only add the dependency to this fork if it
-                        // satisfies the fork's markers. Some forks are
-                        // specifically created to exclude this dependency,
-                        // so this isn't always true!
-                        if forker.included(&new_fork.env) {
-                            new_fork.add_dependency(dep.clone());
-                        }
-                        // Filter out any forks we created that are disjoint with our
-                        // Python requirement.
-                        if new_fork.env.included_by_marker(python_marker) {
-                            new.push(new_fork);
-                        }
-                    }
-                }
-                forks = new;
             }
         }
         // When there is a conflicting group configuration, we need
@@ -3900,6 +4334,23 @@ pub(crate) struct VersionFork {
     version: Option<Version>,
 }
 
+/// Verify that the metadata belongs to the selected package.
+///
+/// A prefetch or another requirement for the same URL may have registered the metadata
+/// before the solver selected this package.
+fn validate_metadata_name(
+    name: &PackageName,
+    metadata: &Metadata,
+) -> Result<(), uv_distribution::Error> {
+    if &metadata.name != name {
+        return Err(uv_distribution::Error::WheelMetadataNameMismatch {
+            given: name.clone(),
+            metadata: metadata.name.clone(),
+        });
+    }
+    Ok(())
+}
+
 /// Enrich a [`ResolveError`] with additional information about why a given package was included.
 fn enrich_dependency_error(
     error: ResolveError,
@@ -3929,22 +4380,16 @@ fn find_environments(id: Id<PubGrubPackage>, state: &State<UvDependencyProvider>
     ancestors.insert(id);
 
     while let Some(current) = stack.pop() {
-        let Some(incompatibilities) = state.incompatibilities.get(&current) else {
-            continue;
-        };
-
-        for index in incompatibilities {
-            let incompat = &state.incompatibility_store[*index];
-            if let Kind::FromDependencyOf(parent, child) = &incompat.kind {
-                if current != *child {
-                    continue;
+        for dependency in state.dependencies(current) {
+            let parent = dependency.dependent;
+            if current != dependency.dependency {
+                continue;
+            }
+            if ancestors.insert(parent) {
+                if state.package_store[parent].is_root() {
+                    root = Some(parent);
                 }
-                if ancestors.insert(*parent) {
-                    if state.package_store[*parent].is_root() {
-                        root = Some(*parent);
-                    }
-                    stack.push(*parent);
-                }
+                stack.push(parent);
             }
         }
     }
@@ -3963,28 +4408,22 @@ fn find_environments(id: Id<PubGrubPackage>, state: &State<UvDependencyProvider>
         let Some(current_environment) = environments.get(&current).copied() else {
             continue;
         };
-        let Some(incompatibilities) = state.incompatibilities.get(&current) else {
-            continue;
-        };
-
-        for index in incompatibilities {
-            let incompat = &state.incompatibility_store[*index];
-            let Kind::FromDependencyOf(parent, child) = &incompat.kind else {
-                continue;
-            };
-            if current != *parent || !ancestors.contains(child) {
+        for dependency in state.dependencies(current) {
+            let parent = dependency.dependent;
+            let child = dependency.dependency;
+            if current != parent || !ancestors.contains(&child) {
                 continue;
             }
 
-            let mut next_environment = state.package_store[*child].marker();
+            let mut next_environment = state.package_store[child].marker();
             next_environment = next_environment.and(current_environment);
 
-            let entry = environments.entry(*child).or_insert(MarkerTree::FALSE);
+            let entry = environments.entry(child).or_insert(MarkerTree::FALSE);
             let mut combined = *entry;
             combined = combined.or(next_environment);
             if combined != *entry {
                 *entry = combined;
-                queue.push_back(*child);
+                queue.push_back(child);
             }
         }
     }

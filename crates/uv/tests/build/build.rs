@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use anyhow::{Result, anyhow};
 use assert_cmd::assert::OutputAssertExt;
 use assert_fs::prelude::*;
@@ -11,14 +9,16 @@ use predicates::prelude::predicate;
 use sha2::{Digest, Sha256};
 use std::env::current_dir;
 use std::path::Path;
-use url::Url;
+use std::process::Command;
+use test_case::test_case;
+use uv_redacted::SafeUrl;
 use uv_static::EnvVars;
-use uv_test::packse::generate_wheel;
-use uv_test::{DEFAULT_PYTHON_VERSION, apply_filters, get_bin, uv_snapshot};
-use wiremock::{
-    Mock, MockServer, ResponseTemplate,
-    matchers::{method, path as url_path},
+use uv_test::package_server::PackageServer;
+use uv_test::packse::WheelBuilder;
+use uv_test::{
+    DEFAULT_PYTHON_VERSION, TestContext, apply_filters, capture_uv_snapshot, get_bin, uv_snapshot,
 };
+use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
 
 fn zip_file_names(path: &Path) -> Result<Vec<String>> {
     block_on(async {
@@ -32,6 +32,17 @@ fn zip_file_names(path: &Path) -> Result<Vec<String>> {
         files.sort();
         Ok(files)
     })
+}
+
+/// Sort concurrent workspace build progress for deterministic snapshots.
+fn workspace_build_snapshot(context: &TestContext, command: &mut Command) -> String {
+    let snapshot = capture_uv_snapshot!(context.filters(), command);
+    let mut lines: Vec<_> = snapshot.lines().collect();
+    let is_progress = |line: &&str| line.starts_with('[') && line.contains("] Building ");
+    for progress in lines.split_mut(|line| !is_progress(line)) {
+        progress.sort_unstable();
+    }
+    lines.join("\n")
 }
 
 #[test]
@@ -106,11 +117,11 @@ fn build_basic() -> Result<()> {
 
     // Error if there's nothing to build.
     uv_snapshot!(context.filters(), context.build(), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     error: Failed to build `[TEMP_DIR]/`
-      cause: [TEMP_DIR]/ does not appear to be a Python project, as neither `pyproject.toml` nor `setup.py` are present in the directory
+      cause: `[TEMP_DIR]/` does not appear to be a Python project, as neither `pyproject.toml` nor `setup.py` are present in the directory
     ");
 
     // Build to a specified path, even if builds are disabled for the project by name.
@@ -152,6 +163,152 @@ fn build_basic() -> Result<()> {
         .child("dist")
         .child("project-0.1.0-py3-none-any.whl")
         .assert(predicate::path::is_file());
+
+    Ok(())
+}
+
+/// Global lazy imports are opt-in on supported build interpreters.
+#[test]
+fn build_lazy_imports() -> Result<()> {
+    let context = uv_test::test_context!("3.15");
+    let project = context.temp_dir.child("project");
+    project.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+
+        [build-system]
+        requires = []
+        build-backend = "backend"
+        backend-path = ["."]
+    "#})?;
+    project.child("unused_module.py").write_str("VALUE = 1\n")?;
+    project.child("backend.py").write_str(indoc! {r#"
+        import sys
+        import unused_module
+
+        def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+            import pathlib
+            import zipfile
+
+            pathlib.Path("mode").write_text(
+                "eager" if "unused_module" in sys.modules else "lazy"
+            )
+            name = "project-0.1.0-py3-none-any.whl"
+            with zipfile.ZipFile(pathlib.Path(wheel_directory) / name, "w") as wheel:
+                wheel.writestr("project-0.1.0.dist-info/METADATA", "Metadata-Version: 2.3\nName: project\nVersion: 0.1.0\n")
+                wheel.writestr("project-0.1.0.dist-info/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+                wheel.writestr("project-0.1.0.dist-info/RECORD", "")
+            return name
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.build().arg("--wheel").arg("project").env("PYTHON_LAZY_IMPORTS", "normal"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Building wheel...
+    Successfully built project/dist/project-0.1.0-py3-none-any.whl
+    ");
+    project.child("mode").assert("eager");
+
+    uv_snapshot!(context.filters(), context.build().arg("--wheel").arg("project").arg("--preview-features").arg("build-lazy-imports").env("PYTHON_LAZY_IMPORTS", "normal"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Building wheel...
+    Successfully built project/dist/project-0.1.0-py3-none-any.whl
+    ");
+    project.child("mode").assert("lazy");
+
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        preview-features = ["build-lazy-imports"]
+    "#})?;
+    uv_snapshot!(context.filters(), context.build().arg("--wheel").arg("project").env("PYTHON_LAZY_IMPORTS", "normal"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Building wheel...
+    Successfully built project/dist/project-0.1.0-py3-none-any.whl
+    ");
+    project.child("mode").assert("lazy");
+
+    uv_snapshot!(context.filters(), context.build().arg("--wheel").arg("project").arg("--no-preview").env("PYTHON_LAZY_IMPORTS", "normal"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Building wheel...
+    Successfully built project/dist/project-0.1.0-py3-none-any.whl
+    ");
+    project.child("mode").assert("eager");
+
+    Ok(())
+}
+
+/// Global lazy imports remain disabled on unsupported build interpreters.
+#[test]
+fn build_lazy_imports_unsupported_python() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let project = context.temp_dir.child("project");
+    project.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+
+        [build-system]
+        requires = []
+        build-backend = "backend"
+        backend-path = ["."]
+    "#})?;
+    project.child("unused_module.py").write_str("VALUE = 1\n")?;
+    project.child("backend.py").write_str(indoc! {r#"
+        import sys
+        import unused_module
+
+        def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+            import pathlib
+            import zipfile
+
+            pathlib.Path("mode").write_text(
+                "eager" if "unused_module" in sys.modules else "lazy"
+            )
+            name = "project-0.1.0-py3-none-any.whl"
+            with zipfile.ZipFile(pathlib.Path(wheel_directory) / name, "w") as wheel:
+                wheel.writestr("project-0.1.0.dist-info/METADATA", "Metadata-Version: 2.3\nName: project\nVersion: 0.1.0\n")
+                wheel.writestr("project-0.1.0.dist-info/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+                wheel.writestr("project-0.1.0.dist-info/RECORD", "")
+            return name
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.build().arg("--wheel").arg("project").env("PYTHON_LAZY_IMPORTS", "normal"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Building wheel...
+    Successfully built project/dist/project-0.1.0-py3-none-any.whl
+    ");
+    project.child("mode").assert("eager");
+
+    uv_snapshot!(context.filters(), context.build().arg("--wheel").arg("project").arg("--preview-features").arg("build-lazy-imports").env("PYTHON_LAZY_IMPORTS", "normal"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Building wheel...
+    Successfully built project/dist/project-0.1.0-py3-none-any.whl
+    ");
+    project.child("mode").assert("eager");
+
+    context.temp_dir.child("uv.toml").write_str(indoc! {r#"
+        preview-features = ["build-lazy-imports"]
+    "#})?;
+    uv_snapshot!(context.filters(), context.build().arg("--wheel").arg("project").env("PYTHON_LAZY_IMPORTS", "normal"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Building wheel...
+    Successfully built project/dist/project-0.1.0-py3-none-any.whl
+    ");
+    project.child("mode").assert("eager");
+
+    uv_snapshot!(context.filters(), context.build().arg("--wheel").arg("project").arg("--no-preview").env("PYTHON_LAZY_IMPORTS", "normal"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Building wheel...
+    Successfully built project/dist/project-0.1.0-py3-none-any.whl
+    ");
+    project.child("mode").assert("eager");
 
     Ok(())
 }
@@ -235,10 +392,14 @@ fn build_sdist_missing_backend_path() -> Result<()> {
     project.child("src/project/__init__.py").touch()?;
     project
         .child("backend_dir/my_backend.py")
-        .write_str("from flit_core import buildapi\n\nbuilder = buildapi\n")?;
+        .write_str(indoc! {"
+            from flit_core import buildapi
+
+            builder = buildapi
+        "})?;
 
     uv_snapshot!(context.filters(), context.build().arg(project.path()), @r"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     Building wheel from source distribution...
@@ -272,7 +433,7 @@ fn build_backend_path_outside_source_tree() -> Result<()> {
         .write_str("raise RuntimeError('outside backend was executed')\n")?;
 
     uv_snapshot!(context.filters(), context.build().arg("--wheel").arg(project.path()), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building wheel...
     error: Failed to build `[TEMP_DIR]/project`
@@ -306,7 +467,7 @@ fn build_backend_path_absolute_inside_source_tree() -> Result<()> {
         .write_str("raise RuntimeError('absolute backend was executed')\n")?;
 
     uv_snapshot!(context.filters(), context.build().arg("--wheel").arg(project.path()), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building wheel...
     error: Failed to build `[TEMP_DIR]/project`
@@ -341,7 +502,7 @@ fn build_backend_path_symlink_outside_source_tree() -> Result<()> {
     fs_err::os::unix::fs::symlink(context.temp_dir.child("backend"), project.child("backend"))?;
 
     uv_snapshot!(context.filters(), context.build().arg("--wheel").arg(project.path()), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building wheel...
     error: Failed to build `[TEMP_DIR]/project`
@@ -367,8 +528,8 @@ fn build_sdist() -> Result<()> {
         dependencies = ["anyio==3.7.0"]
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
         "#,
     )?;
 
@@ -463,8 +624,8 @@ fn build_sdist_wheel() -> Result<()> {
         dependencies = ["anyio==3.7.0"]
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
         "#,
     )?;
 
@@ -629,17 +790,17 @@ fn build_fail() -> Result<()> {
 
     // Build the specified path.
     uv_snapshot!(context.filters(), context.build().arg("project"), @r#"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     Traceback (most recent call last):
       File "<string>", line 14, in <module>
-      File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 328, in get_requires_for_build_sdist
+      File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 328, in get_requires_for_build_sdist
         return self._get_build_requires(config_settings, requirements=[])
                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-      File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
+      File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 295, in _get_build_requires
         self.run_setup()
-      File "[CACHE_DIR]/builds-v0/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
+      File "[CACHE_DIR]/builds-[VERSION]/[TMP]/[PYTHON-LIB]/site-packages/setuptools/build_meta.py", line 311, in run_setup
         exec(code, locals())
       File "<string>", line 2
         from setuptools import setup
@@ -656,10 +817,7 @@ fn build_fail() -> Result<()> {
 
 #[test]
 fn build_workspace() -> Result<()> {
-    let context = uv_test::test_context!("3.12")
-        .with_filter((r"\\\.", ""))
-        .with_filter((r"\[project\]", "[PKG]"))
-        .with_filter((r"\[member\]", "[PKG]"));
+    let context = uv_test::test_context!("3.12").with_filter((r"\\\.", ""));
 
     let project = context.temp_dir.child("project");
 
@@ -676,8 +834,8 @@ fn build_workspace() -> Result<()> {
         members = ["packages/*"]
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
         "#,
     )?;
 
@@ -700,8 +858,8 @@ fn build_workspace() -> Result<()> {
         dependencies = ["iniconfig"]
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
         "#,
     )?;
 
@@ -752,13 +910,19 @@ fn build_workspace() -> Result<()> {
         .assert(predicate::path::is_file());
 
     // Build all packages.
-    uv_snapshot!(context.filters(), context.build().arg("--all").arg("--no-build-logs").current_dir(&project), @"
+    assert_snapshot!(workspace_build_snapshot(
+        &context,
+        context
+            .build()
+            .args(["--all", "--no-build-logs"])
+            .current_dir(&project),
+    ), @"
     exit_code: 0 (success)
     ----- stderr -----
-    [PKG] Building source distribution...
-    [PKG] Building source distribution...
-    [PKG] Building wheel from source distribution...
-    [PKG] Building wheel from source distribution...
+    [member] Building source distribution...
+    [member] Building wheel from source distribution...
+    [project] Building source distribution...
+    [project] Building wheel from source distribution...
     Successfully built dist/member-0.1.0.tar.gz
     Successfully built dist/member-0.1.0-py3-none-any.whl
     Successfully built dist/project-0.1.0.tar.gz
@@ -793,13 +957,18 @@ fn build_workspace() -> Result<()> {
     ");
 
     // If a source is provided, discover the workspace from the source.
-    uv_snapshot!(context.filters(), context.build().arg("./project").arg("--all").arg("--no-build-logs"), @"
+    assert_snapshot!(workspace_build_snapshot(
+        &context,
+        context
+            .build()
+            .args(["./project", "--all", "--no-build-logs"]),
+    ), @"
     exit_code: 0 (success)
     ----- stderr -----
-    [PKG] Building source distribution...
-    [PKG] Building source distribution...
-    [PKG] Building wheel from source distribution...
-    [PKG] Building wheel from source distribution...
+    [member] Building source distribution...
+    [member] Building wheel from source distribution...
+    [project] Building source distribution...
+    [project] Building wheel from source distribution...
     Successfully built project/dist/member-0.1.0.tar.gz
     Successfully built project/dist/member-0.1.0-py3-none-any.whl
     Successfully built project/dist/project-0.1.0.tar.gz
@@ -812,6 +981,8 @@ fn build_workspace() -> Result<()> {
     ----- stderr -----
     error: `--package` was provided, but no workspace was found
       cause: No `pyproject.toml` found in current directory or any parent directory
+
+    hint: To create a project, run `uv init`.
     ");
 
     // Fail when `--all` is provided without a workspace.
@@ -820,6 +991,8 @@ fn build_workspace() -> Result<()> {
     ----- stderr -----
     error: `--all-packages` was provided, but no workspace was found
       cause: No `pyproject.toml` found in current directory or any parent directory
+
+    hint: To create a project, run `uv init`.
     ");
 
     // Fail when `--package` is a non-existent member without a workspace.
@@ -834,10 +1007,7 @@ fn build_workspace() -> Result<()> {
 
 #[test]
 fn build_all_with_failure() -> Result<()> {
-    let context = uv_test::test_context!("3.12")
-        .with_filter((r"\\\.", ""))
-        .with_filter((r"\[project\]", "[PKG]"))
-        .with_filter((r"\[member-\w+\]", "[PKG]"));
+    let context = uv_test::test_context!("3.12").with_filter((r"\\\.", ""));
 
     let project = context.temp_dir.child("project");
 
@@ -854,8 +1024,8 @@ fn build_all_with_failure() -> Result<()> {
         members = ["packages/*"]
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
         "#,
     )?;
 
@@ -881,8 +1051,8 @@ fn build_all_with_failure() -> Result<()> {
         dependencies = ["iniconfig"]
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
         "#,
     )?;
 
@@ -929,23 +1099,29 @@ fn build_all_with_failure() -> Result<()> {
     )?;
 
     // Build all the packages
-    uv_snapshot!(context.filters(), context.build().arg("--all").arg("--no-build-logs").current_dir(&project), @"
-    exit_code: 2 (failure)
+    assert_snapshot!(workspace_build_snapshot(
+        &context,
+        context
+            .build()
+            .args(["--all", "--no-build-logs"])
+            .current_dir(&project),
+    ), @"
+    exit_code: 1 (failure)
     ----- stderr -----
-    [PKG] Building source distribution...
-    [PKG] Building source distribution...
-    [PKG] Building source distribution...
-    [PKG] Building wheel from source distribution...
-    [PKG] Building wheel from source distribution...
+    [member-a] Building source distribution...
+    [member-a] Building wheel from source distribution...
+    [member-b] Building source distribution...
+    [project] Building source distribution...
+    [project] Building wheel from source distribution...
     Successfully built dist/member_a-0.1.0.tar.gz
     Successfully built dist/member_a-0.1.0-py3-none-any.whl
+    Successfully built dist/project-0.1.0.tar.gz
+    Successfully built dist/project-0.1.0-py3-none-any.whl
     error: Failed to build `member-b @ [TEMP_DIR]/project/packages/member_b`
       cause: The build backend returned an error
       cause: Call to `setuptools.build_meta.get_requires_for_build_sdist` failed (exit status: 1)
 
     hint: Build failures usually indicate a problem with the package or the build environment
-    Successfully built dist/project-0.1.0.tar.gz
-    Successfully built dist/project-0.1.0-py3-none-any.whl
     ");
 
     // project and member_a should be built, regardless of member_b build failure
@@ -967,6 +1143,59 @@ fn build_all_with_failure() -> Result<()> {
         .child("member_a-0.1.0-py3-none-any.whl")
         .assert(predicate::path::is_file());
 
+    Ok(())
+}
+
+/// A workspace with an unsatisfiable build requirement still needs a fix after an index recovers.
+#[tokio::test]
+async fn build_all_mixed_failures() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = MockServer::start().await;
+    Mock::given(path("/simple/unavailable/"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+
+    let project = context.temp_dir.child("project");
+    project.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "a"
+        version = "1.0"
+
+        [tool.uv.workspace]
+        members = ["b"]
+
+        [build-system]
+        requires = ["unavailable"]
+        build-backend = "unavailable"
+    "#})?;
+    project.child("b/pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "b"
+        version = "1.0"
+
+        [build-system]
+        requires = ["missing"]
+        build-backend = "missing"
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.build()
+        .arg("project")
+        .args(["--all", "--quiet", "--default-index"])
+        .arg(format!("{}/simple", server.uri()))
+        .env(EnvVars::UV_HTTP_RETRIES, "0"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    error: Failed to build `a @ [TEMP_DIR]/project`
+      cause: Failed to resolve requirements from `build-system.requires`
+      cause: No solution found when resolving: `unavailable`
+      cause: Failed to fetch: http://[LOCALHOST]/simple/unavailable/
+      cause: HTTP status server error (503 Service Unavailable) for url (http://[LOCALHOST]/simple/unavailable/)
+    error: Failed to build `b @ [TEMP_DIR]/project/b`
+      cause: Failed to resolve requirements from `build-system.requires`
+      cause: No solution found when resolving: `missing`
+      cause: Because missing was not found in the package registry and you require missing, we can conclude that your requirements are unsatisfiable.
+    ");
     Ok(())
 }
 
@@ -1002,7 +1231,7 @@ fn build_constraints() -> Result<()> {
     project.child("README").touch()?;
 
     uv_snapshot!(context.filters(), context.build().arg("--build-constraint").arg("constraints.txt").current_dir(&project), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     error: Failed to build `[TEMP_DIR]/project`
@@ -1044,7 +1273,7 @@ fn build_dependency_check_missing_declared_requirement() -> Result<()> {
     uv_snapshot!(context.filters(), context.build().args([
         "--preview-features", "build-dependency-check", "--no-build-isolation",
     ]).arg("--offline").current_dir(&project), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     error: Failed to build `[TEMP_DIR]/project`
@@ -1114,7 +1343,7 @@ fn build_dependency_check_dynamic_requirements() -> Result<()> {
         "--preview-features", "build-dependency-check", "--no-build-isolation",
     ]).arg("--wheel").arg("--offline")
         .arg("-Cdependency=idna>=3.6").env("BUILD_CHECK_ENV", "preserved").current_dir(&project), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building wheel...
     error: Failed to build `[TEMP_DIR]/project`
@@ -1190,21 +1419,21 @@ fn build_dependency_check_constraints_and_extra_build_dependencies() -> Result<(
         "--preview-features", "build-dependency-check", "--no-build-isolation",
     ]).arg("--offline")
         .arg("--build-constraint").arg(constraints.path()).current_dir(&project), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     error: Failed to build `[TEMP_DIR]/project`
       cause: Build requirement is not satisfied: `idna>=3.6`
     ");
-    project.child("pyproject.toml").write_str(&format!(
-        "{}\n{}",
-        fs_err::read_to_string(project.child("pyproject.toml"))?,
-        "[tool.uv.extra-build-dependencies]\nproject = ['extra-build-dependency>=1']\n",
-    ))?;
+    project.child("pyproject.toml").write_str(&formatdoc! {"
+        {}
+        [tool.uv.extra-build-dependencies]
+        project = ['extra-build-dependency>=1']
+    ", context.read("project/pyproject.toml")})?;
     uv_snapshot!(context.filters(), context.build().args([
         "--preview-features", "build-dependency-check", "--no-build-isolation",
     ]).arg("--offline").current_dir(&project), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     error: Failed to build `[TEMP_DIR]/project`
@@ -1339,7 +1568,7 @@ fn build_dependency_check_checks_extracted_sdist() -> Result<()> {
     uv_snapshot!(context.filters(), context.build().args([
         "--preview-features", "build-dependency-check", "--no-build-isolation",
     ]).arg("--offline").current_dir(&project), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     Building wheel from source distribution...
@@ -1377,7 +1606,7 @@ fn build_dependency_check_package_specific_isolation() -> Result<()> {
         "--wheel", "--offline", "--preview-features", "build-dependency-check",
         "--no-build-isolation-package", "project",
     ]).current_dir(&project), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building wheel...
     error: Failed to build `[TEMP_DIR]/project`
@@ -1516,7 +1745,7 @@ fn build_all_respects_workspace_build_constraint_dependencies() -> Result<()> {
         "expected `uv build --all` to fail when workspace build constraints make `hatchling` \
          unsatisfiable, but it succeeded:\n{stderr}"
     );
-    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.status.code(), Some(1));
     assert!(
         stderr.contains("Failed to resolve requirements from `build-system.requires`"),
         "expected build constraint failure in stderr:\n{stderr}"
@@ -1743,7 +1972,9 @@ fn build_workspace_transitive_build_dependency() -> Result<()> {
 
 #[test]
 fn build_sha() -> Result<()> {
-    let context = uv_test::test_context!(DEFAULT_PYTHON_VERSION).with_filter((r"\\\.", ""));
+    let context = uv_test::test_context!(DEFAULT_PYTHON_VERSION)
+        .with_filter((r"\\\.", ""))
+        .with_filtered_http_retries();
 
     let project = context.temp_dir.child("project");
 
@@ -1774,7 +2005,7 @@ fn build_sha() -> Result<()> {
     constraints.write_str("hatchling[foo]")?;
 
     uv_snapshot!(context.filters(), context.build().arg("--build-constraint").arg("constraints.txt").arg("--require-hashes").current_dir(&project), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     error: Failed to build `[TEMP_DIR]/project`
       cause: In `--require-hashes` mode, all requirements must have their versions pinned with `==`, but found: hatchling[foo]
@@ -1808,7 +2039,7 @@ fn build_sha() -> Result<()> {
     "})?;
 
     uv_snapshot!(context.filters(), context.build().arg("--build-constraint").arg("constraints.txt").current_dir(&project), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     error: Failed to build `[TEMP_DIR]/project`
@@ -1837,7 +2068,7 @@ fn build_sha() -> Result<()> {
 
     // Reject a missing hash with `--requires-hashes`.
     uv_snapshot!(context.filters(), context.build().arg("--build-constraint").arg("constraints.txt").arg("--require-hashes").current_dir(&project), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     error: Failed to build `[TEMP_DIR]/project`
@@ -1869,13 +2100,13 @@ fn build_sha() -> Result<()> {
     constraints.write_str("hatchling==1.22.4")?;
 
     uv_snapshot!(context.filters(), context.build().arg("--build-constraint").arg("constraints.txt").arg("--require-hashes").current_dir(&project), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     error: Failed to build `[TEMP_DIR]/project`
       cause: Failed to resolve requirements from `build-system.requires`
       cause: No solution found when resolving: `hatchling`
-      cause: In `--require-hashes` mode, all requirements must be pinned upfront with `==`, but found: `hatchling`
+      cause: Hash-checking is required, but no trusted hash was provided for: `hatchling`
     ");
 
     project
@@ -1938,29 +2169,81 @@ fn build_sha() -> Result<()> {
     Ok(())
 }
 
+/// The resolver treats a Python prerelease as its final release when evaluating markers.
+/// A build requirement selected this way must still have its URL hash checked.
+#[test]
+fn build_requirement_hash_on_prerelease_python() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    fs_err::write(
+        context.site_packages().join("sitecustomize.py"),
+        indoc! {r#"
+            import platform
+            platform.python_version = lambda: "3.12.99rc1"
+        "#},
+    )?;
+
+    let wheel = context
+        .workspace_root
+        .join("test/links/ok-2.0.0-py3-none-any.whl");
+    let wheel_url = SafeUrl::from_file_path(&wheel).map_err(|()| anyhow!("invalid wheel path"))?;
+    context.temp_dir.child("pyproject.toml").write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+
+        [build-system]
+        requires = ["ok @ {wheel_url}#sha256=0000000000000000000000000000000000000000000000000000000000000000 ; python_full_version == '3.12.99'"]
+        build-backend = "backend"
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.build()
+        .arg("--wheel")
+        .arg("--offline")
+        .arg("--no-cache")
+        .arg("--python")
+        .arg(context.interpreter()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Building wheel...
+    error: Failed to build `[TEMP_DIR]/`
+      cause: Failed to install requirements from `build-system.requires`
+      cause: Failed to read `ok @ file://[WORKSPACE]/test/links/ok-2.0.0-py3-none-any.whl#sha256=0000000000000000000000000000000000000000000000000000000000000000`
+      cause: Hash mismatch for `ok @ file://[WORKSPACE]/test/links/ok-2.0.0-py3-none-any.whl#sha256=0000000000000000000000000000000000000000000000000000000000000000`
+
+             Expected:
+               sha256:0000000000000000000000000000000000000000000000000000000000000000
+
+             Computed:
+               sha256:8163cd4f0477f8e93b856ac6a517fe5fa0f29339291fe2807d5376df685f6697
+    ");
+    Ok(())
+}
+
 #[tokio::test]
 async fn build_transitive_url_build_requirement_hashes() -> Result<()> {
     let context = uv_test::test_context!("3.12").with_filter((r"\\\.", ""));
 
-    let ok_wheel = current_dir()?.join("../../test/links/ok-1.0.0-py3-none-any.whl");
-    let validation_wheel =
-        current_dir()?.join("../../test/links/validation-1.0.0-py3-none-any.whl");
-    let server = MockServer::start().await;
-    let ok_wheel_url = Url::parse(&format!("{}/ok-1.0.0-py3-none-any.whl", server.uri()))?;
-    let validation_wheel_url = Url::parse(&format!(
-        "{}/validation-1.0.0-py3-none-any.whl",
-        server.uri()
-    ))?;
+    let links = context.workspace_root.join("test/links");
+    let ok_filename = "ok-1.0.0-py3-none-any.whl";
+    let validation_filename = "validation-1.0.0-py3-none-any.whl";
+    let ok_server = PackageServer::new(&"ok".parse()?).await;
+    let validation_server = PackageServer::new(&"validation".parse()?).await;
+    let ok_wheel_url = ok_server.file_url(ok_filename);
+    let validation_wheel_url = validation_server.file_url(validation_filename);
 
-    Mock::given(method("GET"))
-        .and(url_path("/ok-1.0.0-py3-none-any.whl"))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(fs_err::read(ok_wheel)?))
-        .mount(&server)
+    ok_server
+        .serve(
+            ok_filename,
+            &context.read_bytes(links.join(ok_filename)),
+            None,
+        )
         .await;
-    Mock::given(method("GET"))
-        .and(url_path("/validation-1.0.0-py3-none-any.whl"))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(fs_err::read(validation_wheel)?))
-        .mount(&server)
+    validation_server
+        .serve(
+            validation_filename,
+            &context.read_bytes(links.join(validation_filename)),
+            None,
+        )
         .await;
 
     let project = context.temp_dir.child("project");
@@ -2051,8 +2334,8 @@ fn build_quiet() -> Result<()> {
         dependencies = ["anyio==3.7.0"]
 
         [build-system]
-        requires = ["hatchling"]
-        build-backend = "hatchling.build"
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
         "#,
     )?;
 
@@ -2183,7 +2466,7 @@ fn build_hide_build_output_on_failure() -> Result<()> {
 
     // With `UV_HIDE_BUILD_OUTPUT`, the output is hidden even on failure.
     uv_snapshot!(context.filters(), context.build().arg("project").env(EnvVars::UV_HIDE_BUILD_OUTPUT, "1").env("FOO", "bar"), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     error: Failed to build `[TEMP_DIR]/project`
@@ -2265,7 +2548,7 @@ fn build_tool_uv_sources() -> Result<()> {
     // Build restrictions still apply to dependencies. Check before building the backend so a
     // cached wheel cannot make these commands succeed.
     uv_snapshot!(context.filters(), context.build().arg("--no-build").current_dir(project.path()), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     error: Failed to build `[TEMP_DIR]/project`
@@ -2274,7 +2557,7 @@ fn build_tool_uv_sources() -> Result<()> {
     ");
 
     uv_snapshot!(context.filters(), context.build().arg("--no-build-package").arg("backend").current_dir(project.path()), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     error: Failed to build `[TEMP_DIR]/project`
@@ -2343,7 +2626,7 @@ fn build_named_index_config_file_hint() -> Result<()> {
     )?;
 
     uv_snapshot!(context.filters(), context.build().current_dir(project.path()), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     error: Failed to build `[TEMP_DIR]/project`
@@ -2449,11 +2732,11 @@ fn build_non_package() -> Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     error: Package `member` is missing a `build-system`. For example, to build with `uv_build`, add the following to `packages/member/pyproject.toml`:
-    ```toml
-    [build-system]
-    requires = ["uv_build>=[CURRENT_VERSION],<[NEXT_BREAKING]"]
-    build-backend = "uv_build"
-    ```
+           ```toml
+           [build-system]
+           requires = ["uv_build>=[CURRENT_VERSION],<[NEXT_BREAKING]"]
+           build-backend = "uv_build"
+           ```
     "#);
 
     project
@@ -2470,11 +2753,11 @@ fn build_non_package() -> Result<()> {
     exit_code: 2 (failure)
     ----- stderr -----
     error: Workspace does not contain any buildable packages. For example, to build `member` with `uv_build`, add a `build-system` to `packages/member/pyproject.toml`:
-    ```toml
-    [build-system]
-    requires = ["uv_build>=[CURRENT_VERSION],<[NEXT_BREAKING]"]
-    build-backend = "uv_build"
-    ```
+           ```toml
+           [build-system]
+           requires = ["uv_build>=[CURRENT_VERSION],<[NEXT_BREAKING]"]
+           build-backend = "uv_build"
+           ```
     "#);
 
     project
@@ -2581,6 +2864,57 @@ fn build_fast_path() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn build_fast_path_require_hashes() -> Result<()> {
+    let context = uv_test::test_context!("3.12").with_filter(("/crates/uv/../../", "/"));
+    let built_by_uv = current_dir()?.join("../../test/packages/built-by-uv");
+    let (filename, wheel) =
+        WheelBuilder::new(&"uv-build".parse()?, &uv_version::version().parse()?).build();
+    context
+        .temp_dir
+        .child("wheels")
+        .child(filename)
+        .write_binary(&wheel)?;
+
+    let build = || {
+        let mut command = context.build();
+        command
+            .arg(&built_by_uv)
+            .arg("--out-dir")
+            .arg(context.temp_dir.join("dist"))
+            .args([
+                "--no-index",
+                "--find-links=wheels",
+                "--no-cache",
+                "--preview-features=build-dependency-hashes",
+                "--require-build-hashes",
+            ]);
+        command
+    };
+
+    uv_snapshot!(context.filters(), build(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Building source distribution...
+    Building wheel from source distribution...
+    Successfully built dist/built_by_uv-0.1.0.tar.gz
+    Successfully built dist/built_by_uv-0.1.0-py3-none-any.whl
+    ");
+
+    // Installing the backend instead of using the bundled version still requires hashes.
+    uv_snapshot!(context.filters(), build().arg("--force-pep517"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Building source distribution...
+    error: Failed to build `[WORKSPACE]/test/packages/built-by-uv`
+      cause: Failed to resolve requirements from `build-system.requires`
+      cause: No solution found when resolving: `uv-build>=0.8.0, <0.15`
+      cause: Hash-checking is required, but no trusted hash was provided for: `uv-build`
+    ");
+
+    Ok(())
+}
+
 /// Warn about an unbounded build backend only when producing a source distribution.
 #[test]
 fn build_fast_path_unbounded_backend() -> Result<()> {
@@ -2672,7 +3006,36 @@ fn build_fast_path_verbose() -> Result<()> {
     Ok(())
 }
 
-/// Exact backend pins must match the running uv version; compatible ranges can use the fast path.
+#[test]
+fn build_fast_path_compatible_range() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let project = context.temp_dir.child("project");
+    project.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [build-system]
+        requires = ["uv_build>=0.14,<0.15"]
+        build-backend = "uv_build"
+    "#})?;
+    project.child("src/project/__init__.py").touch()?;
+
+    uv_snapshot!(context.filters(), context.build()
+        .arg("project")
+        .arg("--wheel")
+        .arg("--no-index"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Building wheel...
+    Successfully built project/dist/project-0.1.0-py3-none-any.whl
+    ");
+
+    Ok(())
+}
+
+/// Exact backend pins must match the running uv version to use the fast path.
 #[test]
 fn build_fast_path_exact_pin() -> Result<()> {
     let context = uv_test::test_context!("3.12");
@@ -2695,7 +3058,7 @@ fn build_fast_path_exact_pin() -> Result<()> {
         .arg("project")
         .arg("--wheel")
         .arg("--no-index"), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building wheel...
     error: Failed to build `[TEMP_DIR]/project`
@@ -2706,31 +3069,71 @@ fn build_fast_path_exact_pin() -> Result<()> {
     hint: Packages were unavailable because index lookups were disabled and no additional package locations were provided (try: `--find-links <uri>`)
     ");
 
-    for requirement in [
-        format!("uv_build=={}", uv_version::version()),
-        "uv_build>=0.11,<0.12".to_string(),
-        "uv_build==0.11.*".to_string(),
-        "uv_build==0.11.33 ; python_version < '0'".to_string(),
-    ] {
-        pyproject_toml.write_str(&formatdoc! {r#"
-            [project]
-            name = "project"
-            version = "0.1.0"
-            requires-python = ">=3.12"
+    Ok(())
+}
 
-            [build-system]
-            requires = ["{requirement}"]
-            build-backend = "uv_build"
-        "#})?;
+/// Script name validation changed in 0.14. Disable index lookups to observe the fallback to
+/// PEP 517 without installing an older backend.
+#[test]
+fn build_fast_path_pre_0_14_backend() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let project = context.temp_dir.child("project");
+    project.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
 
-        context
-            .build()
-            .arg("project")
-            .arg("--wheel")
-            .arg("--no-index")
-            .assert()
-            .success();
-    }
+        [build-system]
+        requires = ["uv_build>=0.13.17,<0.14"]
+        build-backend = "uv_build"
+    "#})?;
+    project.child("src/project/__init__.py").touch()?;
+
+    uv_snapshot!(context.filters(), context.build()
+        .arg("project")
+        .arg("--wheel")
+        .arg("--no-index"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Building wheel...
+    error: Failed to build `[TEMP_DIR]/project`
+      cause: Failed to resolve requirements from `build-system.requires`
+      cause: No solution found when resolving: `uv-build>=0.13.17, <0.14`
+      cause: Because uv-build was not found in the provided package locations and you require uv-build>=0.13.17,<0.14, we can conclude that your requirements are unsatisfiable.
+
+    hint: Packages were unavailable because index lookups were disabled and no additional package locations were provided (try: `--find-links <uri>`)
+    ");
+
+    Ok(())
+}
+
+/// Compatible ranges can use the fast path.
+#[test_case(&format!("uv_build=={}", uv_version::version()); "running version")]
+#[test_case("uv_build==0.14.*"; "wildcard")]
+#[test_case("uv_build==0.11.33 ; python_version < '0'"; "inactive marker")]
+fn build_fast_path_compatible_backend_requirement(requirement: &str) -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let project = context.temp_dir.child("project");
+    project.child("pyproject.toml").write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [build-system]
+        requires = ["{requirement}"]
+        build-backend = "uv_build"
+    "#})?;
+    project.child("src/project/__init__.py").touch()?;
+
+    context
+        .build()
+        .arg("project")
+        .arg("--wheel")
+        .arg("--no-index")
+        .assert()
+        .success();
 
     Ok(())
 }
@@ -2780,7 +3183,7 @@ fn build_fast_path_constraint_exact_pin() -> Result<()> {
         .arg("--no-index")
         .arg("--build-constraint")
         .arg("constraints.txt"), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building wheel...
     error: Failed to build `[TEMP_DIR]/project`
@@ -2804,25 +3207,43 @@ fn build_fast_path_constraint_exact_pin() -> Result<()> {
       cause: Can only use `--list` with a compatible uv build backend, but `project` is not compatible because `uv_build==0.11.33` does not match the running uv version
     ");
 
-    for constraint in [
-        format!("uv_build=={}", uv_version::version()),
-        "uv_build==0.11.33 ; python_version < '0'".to_string(),
-        "uv_build==0.11.*".to_string(),
-        "other-package==0.11.33".to_string(),
-        "uv_build>=0.11,<0.12".to_string(),
-    ] {
-        constraints.write_str(&constraint)?;
+    Ok(())
+}
 
-        context
-            .build()
-            .arg("project")
-            .arg("--wheel")
-            .arg("--no-index")
-            .arg("--build-constraint")
-            .arg("constraints.txt")
-            .assert()
-            .success();
-    }
+#[test_case(&format!("uv_build=={}", uv_version::version()); "running version")]
+#[test_case("uv_build==0.11.33 ; python_version < '0'"; "inactive marker")]
+#[test_case("uv_build==0.11.*"; "wildcard")]
+#[test_case("other-package==0.11.33"; "unrelated package")]
+#[test_case("uv_build>=0.11,<0.12"; "compatible range")]
+fn build_fast_path_compatible_build_constraint(constraint: &str) -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let project = context.temp_dir.child("project");
+
+    project.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+
+        [build-system]
+        requires = ["uv_build>=0.11,<10000"]
+        build-backend = "uv_build"
+    "#})?;
+    project.child("src/project/__init__.py").touch()?;
+    context
+        .temp_dir
+        .child("constraints.txt")
+        .write_str(constraint)?;
+
+    context
+        .build()
+        .arg("project")
+        .arg("--wheel")
+        .arg("--no-index")
+        .arg("--build-constraint")
+        .arg("constraints.txt")
+        .assert()
+        .success();
 
     Ok(())
 }
@@ -3191,8 +3612,8 @@ fn build_with_symlink() -> Result<()> {
             requires-python = ">=3.12"
 
             [build-system]
-            requires = ["hatchling"]
-            build-backend = "hatchling.build"
+            requires = ["uv_build>=0.7,<10000"]
+            build-backend = "uv_build"
     "#})?;
     fs_err::os::unix::fs::symlink(
         "pyproject.toml.real",
@@ -3385,7 +3806,7 @@ fn force_pep517() -> Result<()> {
     ");
 
     uv_snapshot!(context.filters(), context.build().arg("--force-pep517").env(EnvVars::RUST_BACKTRACE, "0"), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building source distribution...
     Error: Missing module directory for `does_not_exist` in `src`. Found: `temp`
@@ -3441,31 +3862,13 @@ fn venv_included_in_sdist() -> Result<()> {
 
     context.venv().arg("--clear").assert().success();
 
-    // The default astral-tokio-tar backend recognizes the external virtual-environment link.
-    uv_snapshot!(context.filters(), context.build(), @"
-    exit_code: 2 (failure)
-    ----- stderr -----
-    Building source distribution...
-    error: Failed to build `[TEMP_DIR]/`
-      cause: Invalid tar file
-      cause: failed to unpack `[CACHE_DIR]/sdists-v9/[TMP]/project-0.1.0/.venv/bin/python`
-      cause: symlink path `[PYTHON-3.12]` is absolute, but external symlinks are not allowed
-
-    hint: The source distribution includes a virtual environment. Virtual environments must be excluded from source distributions.
-    ");
-
     // Point the virtual environment at the test interpreter's `python/3.12/python3` shim to
     // exercise a base interpreter outside `bin`, as in Gentoo's test layout.
     let venv_python = context.venv.child("bin").child("python");
     fs_err::remove_file(&venv_python)?;
     venv_python.symlink_to_file(context.root.child("python").child("3.12").child("python3"))?;
 
-    // The preview tar-codec backend reports a structured unsafe-link error and preserves the same
-    // user-facing hint, regardless of the base interpreter's installation layout.
-    uv_snapshot!(context.filters(), context
-        .build()
-        .arg("--preview-features")
-        .arg("tar-codec"), @r#"
+    uv_snapshot!(context.filters(), context.build(), @r#"
     exit_code: 2 (failure)
     ----- stderr -----
     Building source distribution...
@@ -3475,17 +3878,6 @@ fn venv_included_in_sdist() -> Result<()> {
 
     hint: The source distribution includes a virtual environment. Virtual environments must be excluded from source distributions.
     "#);
-
-    uv_snapshot!(context.filters(), context.build().arg("-q"), @"
-    exit_code: 2 (failure)
-    ----- stderr -----
-    error: Failed to build `[TEMP_DIR]/`
-      cause: Invalid tar file
-      cause: failed to unpack `[CACHE_DIR]/sdists-v9/[TMP]/project-0.1.0/.venv/bin/python`
-      cause: symlink path `[PYTHON-3.12]` is absolute, but external symlinks are not allowed
-
-    hint: The source distribution includes a virtual environment. Virtual environments must be excluded from source distributions.
-    ");
 
     uv_snapshot!(context.filters(), context.build().arg("-qq"), @"
     exit_code: 2 (failure)
@@ -3605,6 +3997,164 @@ fn build_clear() -> Result<()> {
     Ok(())
 }
 
+/// Test that `uv build --clear` does not remove the build source.
+#[test]
+fn build_clear_preserves_source() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let sources = context.temp_dir.child("sources");
+    let project = sources.child("project");
+    context.init().arg(project.path()).assert().success();
+    project.child("marker.txt").write_str("marker")?;
+
+    uv_snapshot!(context.filters(), context.build().arg("sources/project").arg("--clear").arg("--out-dir").arg("sources/project"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to build `[TEMP_DIR]/sources/project`
+      cause: Refusing to clear output directory `[TEMP_DIR]/sources/project` because it contains the build source `[TEMP_DIR]/sources/project`
+    ");
+    project
+        .child("pyproject.toml")
+        .assert(predicate::path::is_file());
+    project
+        .child("marker.txt")
+        .assert(predicate::path::is_file());
+
+    uv_snapshot!(context.filters(), context.build().arg("sources/project").arg("--clear").arg("--out-dir").arg("sources"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to build `[TEMP_DIR]/sources/project`
+      cause: Refusing to clear output directory `[TEMP_DIR]/sources` because it contains the build source `[TEMP_DIR]/sources/project`
+    ");
+    project
+        .child("pyproject.toml")
+        .assert(predicate::path::is_file());
+    project
+        .child("marker.txt")
+        .assert(predicate::path::is_file());
+
+    Ok(())
+}
+
+/// Test that `uv build --all --clear` validates every workspace source before clearing.
+#[test]
+fn build_clear_preserves_workspace_member() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let workspace = context.temp_dir.child("workspace");
+    workspace.child("pyproject.toml").write_str(indoc! {r#"
+        [tool.uv.workspace]
+        members = ["packages/*"]
+    "#})?;
+
+    let first = workspace.child("packages/first");
+    first.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "first"
+        version = "0.1.0"
+
+        [build-system]
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
+    "#})?;
+    first.child("src/first/__init__.py").touch()?;
+
+    let second = workspace.child("packages/second");
+    second.child("pyproject.toml").write_str(indoc! {r#"
+        [project]
+        name = "second"
+        version = "0.1.0"
+
+        [build-system]
+        requires = ["uv_build>=0.7,<10000"]
+        build-backend = "uv_build"
+    "#})?;
+    second.child("src/second/__init__.py").touch()?;
+    second.child("marker.txt").write_str("marker")?;
+
+    uv_snapshot!(context.filters(), context.build().arg("--all").arg("--clear").arg("--out-dir").arg(second.path()).current_dir(workspace.path()), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to build `second @ [TEMP_DIR]/workspace/packages/second`
+      cause: Refusing to clear output directory `[TEMP_DIR]/workspace/packages/second` because it contains the build source `[TEMP_DIR]/workspace/packages/second`
+    ");
+    first
+        .child("pyproject.toml")
+        .assert(predicate::path::is_file());
+    second
+        .child("pyproject.toml")
+        .assert(predicate::path::is_file());
+    second
+        .child("marker.txt")
+        .assert(predicate::path::is_file());
+
+    Ok(())
+}
+
+/// Test that `uv build --clear` recognizes a source directory behind a symlink.
+#[cfg(unix)]
+#[test]
+fn build_clear_preserves_symlinked_source() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let sources = context.temp_dir.child("sources");
+    let project = sources.child("project");
+    context.init().arg(project.path()).assert().success();
+    project.child("marker.txt").write_str("marker")?;
+    fs_err::os::unix::fs::symlink(project.path(), context.temp_dir.child("project-link"))?;
+
+    uv_snapshot!(context.filters(), context.build().arg("project-link").arg("--clear").arg("--out-dir").arg("sources"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to build `[TEMP_DIR]/project-link`
+      cause: Refusing to clear output directory `[TEMP_DIR]/sources` because it contains the build source `[TEMP_DIR]/project-link`
+    ");
+    project
+        .child("pyproject.toml")
+        .assert(predicate::path::is_file());
+    project
+        .child("marker.txt")
+        .assert(predicate::path::is_file());
+
+    Ok(())
+}
+
+/// Test that `uv build --clear` rejects an output directory containing the input source distribution.
+#[test]
+fn build_clear_rejects_output_containing_input_sdist() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let project = context.temp_dir.child("project");
+    context.init().arg(project.path()).assert().success();
+    context
+        .build()
+        .arg("project")
+        .arg("--sdist")
+        .arg("--out-dir")
+        .arg("artifacts")
+        .assert()
+        .success();
+
+    let artifacts = context.temp_dir.child("artifacts");
+    artifacts.child("marker.txt").write_str("marker")?;
+    let sdist = artifacts.child("project-0.1.0.tar.gz");
+    sdist.assert(predicate::path::is_file());
+
+    // Without `--out-dir`, the wheel is written beside the input sdist. Clearing that directory
+    // would remove the input before it is read.
+    uv_snapshot!(context.filters(), context.build().arg("artifacts/project-0.1.0.tar.gz").arg("--wheel").arg("--clear"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to build `[TEMP_DIR]/artifacts/project-0.1.0.tar.gz`
+      cause: Refusing to clear output directory `[TEMP_DIR]/artifacts` because it contains the build source `[TEMP_DIR]/artifacts/project-0.1.0.tar.gz`
+    ");
+    sdist.assert(predicate::path::is_file());
+    artifacts
+        .child("marker.txt")
+        .assert(predicate::path::is_file());
+
+    Ok(())
+}
+
 /// Test `uv build --no-create-gitignore`.
 #[test]
 fn build_no_gitignore() -> Result<()> {
@@ -3653,16 +4203,12 @@ fn build_no_gitignore() -> Result<()> {
 fn build_workspace_constraint_hashes() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let mut build_hash = String::new();
-    for (name, version) in [("build-dependency", "1.0.0"), ("project", "0.1.0")] {
-        let (filename, wheel) = generate_wheel(
-            &name.parse()?,
-            &version.parse()?,
-            &[],
-            &BTreeMap::new(),
-            None,
-            "py3-none-any",
-            &[],
-        );
+    for (name, version) in [
+        ("build-dependency", "1.0.0"),
+        ("dynamic-dependency", "1.0.0"),
+        ("project", "0.1.0"),
+    ] {
+        let (filename, wheel) = WheelBuilder::new(&name.parse()?, &version.parse()?).build();
         if name == "build-dependency" {
             build_hash = hex::encode(Sha256::digest(&wheel));
         }
@@ -3715,7 +4261,7 @@ fn build_workspace_constraint_hashes() -> Result<()> {
     uv_snapshot!(context.filters(), context.build()
         .arg("--wheel")
         .arg("--no-cache"), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building wheel...
     error: Failed to build `[TEMP_DIR]/`
@@ -3738,8 +4284,9 @@ fn build_workspace_constraint_hashes() -> Result<()> {
     uv_snapshot!(context.filters(), context.build()
         .arg("--wheel")
         .arg("--no-cache")
+        .arg("--no-require-hashes")
         .args(["--build-constraint", "constraints.txt"]), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building wheel...
     error: Failed to build `[TEMP_DIR]/`
@@ -3775,7 +4322,7 @@ fn build_workspace_constraint_hashes() -> Result<()> {
         .temp_dir
         .child("wheels/build_dependency-1.0.0-py3-none-any.whl");
     let wheel_url =
-        Url::from_file_path(wheel.path()).map_err(|()| anyhow!("invalid wheel path"))?;
+        SafeUrl::from_file_path(wheel.path()).map_err(|()| anyhow!("invalid wheel path"))?;
     let requirement = format!("build-dependency @ {wheel_url}");
     pyproject.write_str(&registry_pyproject.replace(
         "requirement = \"build-dependency==1.0.0\"",
@@ -3786,7 +4333,7 @@ fn build_workspace_constraint_hashes() -> Result<()> {
         .arg("--wheel")
         .arg("--no-cache")
         .args(["--build-constraint", "constraints.txt"]), @"
-    exit_code: 2 (failure)
+    exit_code: 1 (failure)
     ----- stderr -----
     Building wheel...
     error: Failed to build `[TEMP_DIR]/`
@@ -3823,5 +4370,83 @@ fn build_workspace_constraint_hashes() -> Result<()> {
         .temp_dir
         .child("backend-executed")
         .assert(predicate::path::exists());
+
+    // Without isolation, neither hash-checking mode installs or verifies build dependencies.
+    context.temp_dir.child("backend.py").write_str(
+        &context
+            .read("backend.py")
+            .replace("import build_dependency", ""),
+    )?;
+    uv_snapshot!(context.filters(), context.build()
+        .arg("--wheel")
+        .arg("--no-cache")
+        .args(["--no-build-isolation", "--require-hashes"])
+        .args(["--build-constraint", "constraints.txt"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Building wheel...
+    Successfully built dist/project-0.1.0-py3-none-any.whl
+    ");
+
+    uv_snapshot!(context.filters(), context.build()
+        .arg("--wheel")
+        .arg("--no-cache")
+        .arg("--no-build-isolation")
+        .args(["--build-constraint", "constraints.txt"])
+        .arg("--preview-features=build-dependency-hashes")
+        .arg("--require-build-hashes"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Building wheel...
+    Successfully built dist/project-0.1.0-py3-none-any.whl
+    ");
+
+    let dynamic_wheel = context
+        .temp_dir
+        .child("wheels/dynamic_dependency-1.0.0-py3-none-any.whl");
+    let dynamic_hash = hex::encode(Sha256::digest(context.read_bytes(dynamic_wheel.path())));
+    let context = context.with_filter((dynamic_hash.clone(), "[DYNAMIC_HASH]"));
+    let dynamic_url = SafeUrl::from_file_path(dynamic_wheel.path())
+        .map_err(|()| anyhow!("invalid wheel path"))?;
+    let backend = context.read("backend.py").replace(
+        "shutil.copyfile(source,",
+        indoc! {"
+            import dynamic_dependency
+                shutil.copyfile(source,"
+        },
+    );
+    context
+        .temp_dir
+        .child("backend.py")
+        .write_str(&formatdoc! {r#"
+        {backend}
+
+        def get_requires_for_build_wheel(config_settings=None):
+            return ["dynamic-dependency @ {dynamic_url}#sha256={dynamic_hash}"]
+    "#})?;
+    uv_snapshot!(context.filters(), context.build()
+        .arg("--wheel")
+        .arg("--no-cache")
+        .args(["--require-hashes", "--build-constraint", "constraints.txt"]), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Building wheel...
+    Successfully built dist/project-0.1.0-py3-none-any.whl
+    ");
+
+    uv_snapshot!(context.filters(), context.build()
+        .arg("--wheel")
+        .arg("--no-cache")
+        .args(["--build-constraint", "constraints.txt"])
+        .env(EnvVars::UV_REQUIRE_BUILD_HASHES, "true")
+        .arg("--preview-features=build-dependency-hashes"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+    Building wheel...
+    error: Failed to build `[TEMP_DIR]/`
+      cause: Failed to resolve requirements from `build-system.requires`
+      cause: No solution found when resolving: `build-dependency==1.0.0`, `dynamic-dependency @ file://[TEMP_DIR]/wheels/dynamic_dependency-1.0.0-py3-none-any.whl#sha256=[DYNAMIC_HASH]`
+      cause: Hash-checking is required, but no trusted hash was provided for: `dynamic-dependency`
+    ");
     Ok(())
 }

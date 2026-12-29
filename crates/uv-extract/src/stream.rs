@@ -1,27 +1,24 @@
 use std::io;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 
 use async_zip::base::read::cd::Entry;
 use async_zip::error::ZipError;
+use futures::AsyncReadExt;
 use futures::executor::block_on;
 use futures::io::AllowStdIo;
-use futures::{AsyncReadExt, StreamExt};
 use rustc_hash::{FxHashMap, FxHashSet};
 use tar_codec::extract::{ExtractPolicy, LinkPolicy, SymlinkPolicy};
 use tar_codec::{
-    Archive, DecodeError, DecodePolicy, ExtractError, Member, PaxDecodePolicy,
-    PaxVendorExtensionPolicy, TarArchive,
+    Archive, DecodePolicy, Member, PaxDecodePolicy, PaxVendorExtensionPolicy, TarArchive,
 };
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt as TokioAsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt as TokioAsyncReadExt, AsyncWriteExt};
 use tokio_util::compat::{
     FuturesAsyncReadCompatExt, FuturesAsyncWriteCompatExt, TokioAsyncReadCompatExt,
 };
 use tracing::{debug, warn};
 
 use uv_distribution_filename::{LegacySourceDistExtension, SourceDistExtension};
-use uv_preview::PreviewFeature;
 
 use crate::archive_path::SanitizedArchivePath;
 use crate::dirhash::{
@@ -39,14 +36,14 @@ struct LocalHeaderEntry {
     relpath: SanitizedArchivePath,
     /// Whether the local file header identifies the entry as a directory.
     is_dir: bool,
+    /// The compression method from the local file header.
+    compression_method: u16,
     /// The computed CRC32 checksum of the entry.
     crc32: u32,
-    /// The computed compressed size of the entry.
+    /// The compressed size from the data descriptor or local file header.
     compressed_size: u64,
     /// The computed uncompressed size of the entry.
     uncompressed_size: u64,
-    /// Whether the entry has a data descriptor.
-    data_descriptor: bool,
     /// The digest of the extracted file contents.
     digest: Option<blake3::Hash>,
 }
@@ -216,6 +213,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
         }
 
         let file_offset = zip_entry.file_offset();
+        let compression_method = u16::from(zip_entry.compression());
         let expected_compressed_size = zip_entry.compressed_size();
         let expected_uncompressed_size = zip_entry.uncompressed_size();
         let expected_data_descriptor = zip_entry.data_descriptor();
@@ -306,7 +304,15 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                         (bytes_read, None)
                     }
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    // Distinct paths can alias on disk. Even if the bytes match, the entries
+                    // can disagree on the executable bit, so we can't safely cache both.
+                    if hash_contents {
+                        return Err(Error::DuplicateOutputPath {
+                            path: relpath.into_path_buf(),
+                        });
+                    }
+
                     debug!(
                         "Found duplicate local file header for: {}",
                         relpath.as_path().display()
@@ -332,8 +338,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                         }
                     }
 
-                    let digest = hash_contents.then(|| blake3::hash(&expected_contents));
-                    (bytes_read as u64, digest)
+                    (bytes_read as u64, None)
                 }
                 Err(err) => return Err(Error::Io(err)),
             };
@@ -412,7 +417,7 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
         }
 
         // If we have a data descriptor, validate it.
-        if let Some(descriptor) = descriptor {
+        let compressed_size = if let Some(descriptor) = descriptor {
             if descriptor.crc != computed.crc32 {
                 if !skip_validation {
                     return Err(Error::BadCrc32 {
@@ -440,7 +445,10 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                     });
                 }
             }
-        }
+            descriptor.compressed_size
+        } else {
+            expected_compressed_size
+        };
 
         // Store the offset, for validation, and error if we see a duplicate file.
         match local_headers.entry(file_offset) {
@@ -448,10 +456,10 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                 entry.insert(LocalHeaderEntry {
                     relpath,
                     is_dir,
+                    compression_method,
                     crc32: computed.crc32,
                     uncompressed_size: computed.uncompressed_size,
-                    compressed_size: expected_compressed_size,
-                    data_descriptor: expected_data_descriptor,
+                    compressed_size,
                     digest: computed.digest,
                 });
             }
@@ -481,7 +489,14 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
 
     let mut directory = async_zip::base::read::cd::CentralDirectoryReader::new(&mut reader, offset);
     loop {
-        match directory.next().await? {
+        let entry = match directory.next().await {
+            Ok(entry) => entry,
+            // Trailing validation happens after all directory entries. Leave the remainder for
+            // callers to drain when finalizing download hashes.
+            Err(ZipError::TrailingContents) if skip_validation => break,
+            Err(error) => return Err(error.into()),
+        };
+        match entry {
             Entry::CentralDirectoryEntry(entry) => {
                 // Count the number of entries in the central directory.
                 num_entries += 1;
@@ -529,6 +544,16 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                                 });
                             }
                         }
+                        if local_header.compression_method != entry.compression_method()
+                            && !skip_validation
+                        {
+                            return Err(Error::ConflictingCompressionMethods {
+                                path: relpath.to_path_buf(),
+                                offset: entry.file_offset(),
+                                local_method: local_header.compression_method,
+                                central_directory_method: entry.compression_method(),
+                            });
+                        }
                         if local_header.crc32 != entry.crc32() {
                             if !skip_validation {
                                 return Err(Error::ConflictingChecksums {
@@ -549,18 +574,19 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                                 });
                             }
                         }
-                        if local_header.compressed_size != entry.compressed_size() {
-                            if !local_header.data_descriptor {
-                                if !skip_validation {
-                                    return Err(Error::ConflictingCompressedSizes {
-                                        path: relpath.to_path_buf(),
-                                        offset: entry.file_offset(),
-                                        local_compressed_size: local_header.compressed_size,
-                                        central_directory_compressed_size: entry.compressed_size(),
-                                    });
-                                }
-                            }
+                        if local_header.compressed_size != entry.compressed_size()
+                            && !skip_validation
+                        {
+                            return Err(Error::ConflictingCompressedSizes {
+                                path: relpath.to_path_buf(),
+                                offset: entry.file_offset(),
+                                local_compressed_size: local_header.compressed_size,
+                                central_directory_compressed_size: entry.compressed_size(),
+                            });
                         }
+                        let executable = entry
+                            .unix_permissions()
+                            .is_some_and(|mode| mode & 0o111 != 0);
                         if is_dir {
                             if hash_contents {
                                 digest_directories.insert(relpath.clone());
@@ -570,14 +596,13 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
                                 relpath.clone(),
                                 local_header.uncompressed_size,
                                 digest,
-                                entry
-                                    .unix_permissions()
-                                    .is_some_and(|mode| mode & 0o111 != 0),
+                                executable,
                             ));
                         } else {
                             files.push(UnhashedFile::new(
                                 relpath.to_path_buf(),
                                 local_header.uncompressed_size,
+                                executable,
                             ));
                         }
                     }
@@ -723,27 +748,36 @@ async fn unzip_inner<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
+/// The tar decoding policy for archive extraction and source distribution metadata reads.
+pub fn tar_decode_policy() -> DecodePolicy {
+    DecodePolicy::default()
+        // NOTE: Some encoders (notably CPython's `tarfile`) will pack a 32-byte uname/gname
+        // directly into the member header, despite pax saying that the uname/gname should
+        // always be NUL terminated and therefore 31 bytes at the most.
+        .allow_header_uname_and_gname_without_terminator(true)
+        .pax_policy(
+            PaxDecodePolicy::default()
+                // NOTE: We intentionally allow (ignore) `SCHILY.*` and `LIBARCHIVE.*`
+                // pax extensions here, but continue to forbid others.
+                // The rationale here is that we know these vendor namespaces don't affect framing in
+                // any way, whereas others (like GNU sparse extensions) can.
+                .vendor_extension_policy(PaxVendorExtensionPolicy::ignore(["SCHILY", "LIBARCHIVE"]))
+                // NOTE: We allow pax records to contain non-UTF-8 values.
+                // This is a violation of the pax spec, but is prevalent in the
+                // wild thanks to both GNU tar and libarchive encoding `SCHILY.xattr`
+                // as raw binary.
+                .allow_non_utf8_pax_vendor_values(true),
+        )
+}
+
 /// Unpack the given tar archive into the destination directory.
 ///
 /// Returns the list of unpacked files and their sizes.
-async fn untar_in_tar_codec<R: tokio::io::AsyncRead + Unpin>(
+async fn untar_in<R: tokio::io::AsyncRead + Unpin>(
     reader: R,
     dst: &Path,
-) -> Result<Vec<UnhashedFile>, ExtractError<DecodeError>> {
-    let decode_policy = DecodePolicy::default().pax_policy(
-        PaxDecodePolicy::default()
-            // NOTE: We intentionally allow (ignore) `SCHILY.*` and `LIBARCHIVE.*`
-            // pax extensions here, but continue to forbid others.
-            // The rationale here is that we know these vendor namespaces don't affect framing in
-            // any way, whereas others (like GNU sparse extensions) can.
-            .vendor_extension_policy(PaxVendorExtensionPolicy::ignore(["SCHILY", "LIBARCHIVE"]))
-            // NOTE: We allow pax records to contain non-UTF-8 values.
-            // This is a violation of the pax spec, but is prevalent in the
-            // wild thanks to both GNU tar and libarchive encoding `SCHILY.xattr`
-            // as raw binary.
-            .allow_non_utf8_pax_vendor_values(true),
-    );
-    let archive = TarArchive::new(reader).with_policy(decode_policy);
+) -> Result<Vec<UnhashedFile>, Error> {
+    let archive = TarArchive::new(reader).with_policy(tar_decode_policy());
 
     let mut files = Vec::new();
     RecordingArchive::new(archive, &mut files)
@@ -781,114 +815,37 @@ impl<A: Archive> Archive for RecordingArchive<'_, A> {
         if let Some(Member::SymbolicLink { metadata, .. }) = &member {
             warn!("Skipping symlink in tar archive: {}", metadata.path);
         }
-        if let Some(Member::File { metadata, size, .. }) = &member {
-            files.push(UnhashedFile::new(PathBuf::from(&metadata.path), *size));
+        if let Some(Member::File {
+            metadata,
+            size,
+            executable,
+            ..
+        }) = &member
+        {
+            files.push(UnhashedFile::new(
+                PathBuf::from(&metadata.path),
+                *size,
+                *executable,
+            ));
         }
         Ok(member)
     }
 }
 
 fn tar_extract_policy() -> ExtractPolicy {
-    // Keep tar-codec's defaults, including name validation, hardlink rejection, and rejection of
-    // pre-existing link targets. uv extracts archives into new temporary directories.
+    // NOTE(ww): We tweak tar-codec's defaults slightly.
+    //
+    // For one, we allow hard-links. These really shouldn't occur in sdists, but they can in practice,
+    // especially with older (pre-standard) sdists. See `pybabel-json==0.2.0` for an example of this.
+    // In the future, we may want to disable hard-link extraction again.
+    //
+    // On Windows, we additionally skip i.e. ignore symbolic link members since Windows lacks
+    // an unprivileged symbolic linking mechanism.
+    let link_policy = LinkPolicy::default().allow_hard_links(true);
     if cfg!(windows) {
-        ExtractPolicy::default()
-            .link_policy(LinkPolicy::default().symlink_policy(SymlinkPolicy::Skip))
+        ExtractPolicy::default().link_policy(link_policy.symlink_policy(SymlinkPolicy::Skip))
     } else {
-        ExtractPolicy::default()
-    }
-}
-
-/// Unpack the given tar archive into the destination directory with `astral-tokio-tar`.
-///
-/// This is equivalent to `archive.unpack_in(dst)`, but it also preserves the executable bit.
-///
-/// Returns the list of unpacked files and their sizes.
-async fn untar_in_tokio_tar(
-    mut archive: tokio_tar::Archive<&'_ mut (dyn tokio::io::AsyncRead + Unpin)>,
-    dst: &Path,
-) -> std::io::Result<Vec<UnhashedFile>> {
-    // Like `tokio-tar`, canonicalize the destination prior to unpacking.
-    let dst = fs_err::tokio::canonicalize(dst).await?;
-
-    // Memoize filesystem calls to canonicalize paths.
-    let mut memo = FxHashSet::default();
-
-    let mut files = Vec::new();
-
-    let mut entries = archive.entries()?;
-    let mut pinned = Pin::new(&mut entries);
-    while let Some(entry) = pinned.next().await {
-        // Unpack the file into the destination directory.
-        let mut file = entry?;
-
-        // On Windows, skip symlink entries, as they're not supported. pip recursively copies the
-        // symlink target instead.
-        if cfg!(windows) && file.header().entry_type().is_symlink() {
-            warn!(
-                "Skipping symlink in tar archive: {}",
-                file.path()?.display()
-            );
-            continue;
-        }
-
-        let entry_type = file.header().entry_type();
-
-        // Unpack the file into the destination directory.
-        let unpacked_at = file.unpack_in_raw(&dst, &mut memo).await?;
-
-        // Collect file paths (excluding directories) that were unpacked successfully.
-        if unpacked_at.is_some() && (entry_type.is_file() || entry_type.is_hard_link()) {
-            let relpath = file.path()?.into_owned();
-            let size = file.effective_size();
-            files.push(UnhashedFile::new(relpath, size));
-        }
-
-        // Preserve the executable bit.
-        #[cfg(unix)]
-        {
-            use std::fs::Permissions;
-            use std::os::unix::fs::PermissionsExt;
-
-            if entry_type.is_file() || entry_type.is_hard_link() {
-                let mode = file.header().mode()?;
-                let has_any_executable_bit = mode & 0o111;
-                if has_any_executable_bit != 0 {
-                    if let Some(path) = unpacked_at.as_deref() {
-                        let permissions = fs_err::tokio::metadata(&path).await?.permissions();
-                        if permissions.mode() & 0o111 != 0o111 {
-                            fs_err::tokio::set_permissions(
-                                &path,
-                                Permissions::from_mode(permissions.mode() | 0o111),
-                            )
-                            .await?;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(files)
-}
-
-/// Select the tar implementation and unpack the archive into the destination directory.
-async fn untar_in<R: tokio::io::AsyncRead + Unpin>(
-    mut reader: R,
-    dst: &Path,
-) -> Result<Vec<UnhashedFile>, Error> {
-    if uv_preview::is_enabled(PreviewFeature::TarCodec) {
-        untar_in_tar_codec(reader, dst).await.map_err(Error::from)
-    } else {
-        let archive =
-            tokio_tar::ArchiveBuilder::new(&mut reader as &mut (dyn tokio::io::AsyncRead + Unpin))
-                .set_preserve_mtime(false)
-                .set_preserve_permissions(false)
-                .set_allow_external_symlinks(false)
-                .build();
-        untar_in_tokio_tar(archive, dst)
-            .await
-            .map_err(Error::io_or_tar)
+        ExtractPolicy::default().link_policy(link_policy)
     }
 }
 
@@ -938,8 +895,9 @@ async fn untar<R: tokio::io::AsyncRead + Unpin>(
 ///
 /// Returns the temporary directory and the list of unpacked files and their sizes.
 /// ZIP extraction transfers ownership of the directory to a blocking worker; see [`unzip`].
-pub async fn archive<R: tokio::io::AsyncRead + Unpin>(
-    reader: R,
+pub async fn archive(
+    // Share dispatch and decompression across file, network, and hashing reader adapters.
+    reader: &mut (dyn AsyncRead + Unpin),
     ext: SourceDistExtension,
     target: TempDir,
 ) -> Result<(TempDir, Vec<UnhashedFile>), Error> {

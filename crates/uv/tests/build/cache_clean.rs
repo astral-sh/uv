@@ -6,16 +6,98 @@ use std::os::unix::fs::PermissionsExt;
 use anyhow::Result;
 use assert_cmd::prelude::*;
 use assert_fs::prelude::*;
+use indoc::indoc;
 
 #[cfg(target_os = "linux")]
 use std::process::Command;
 
 use uv_cache::Cache;
+use uv_cache::CacheBucket;
+#[cfg(windows)]
+use uv_fs::cachedir::ensure_cachedir_tag;
+use uv_fs::cachedir::has_cachedir_tag;
 #[cfg(unix)]
 use uv_fs::link::{LinkMode, LinkOptions, link_dir};
 use uv_static::EnvVars;
 
-use uv_test::uv_snapshot;
+use uv_test::{assert_path_missing, uv_snapshot};
+
+/// An unrelated nonempty directory can be selected by mistake via `UV_CACHE_DIR`.
+#[test]
+fn clean_untagged_directory() -> Result<()> {
+    let mut context = uv_test::test_context!("3.12").with_filtered_sizes_and_units();
+    context.cache_dir = context.temp_dir.child("unrelated");
+    let sentinel = context.cache_dir.child("keep.txt");
+    sentinel.write_str("keep")?;
+    uv_snapshot!(context.filters(), context.clean(), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: The cache at `unrelated` does not have a valid `CACHEDIR.TAG` file
+
+    hint: Use `--force` to skip the cache tag check
+    ");
+    assert_eq!(fs_err::read_to_string(&sentinel)?, "keep");
+
+    uv_snapshot!(context.filters(), context.clean().arg("--force"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Clearing cache at: unrelated
+    Removed 1 file ([SIZE])
+    ");
+    assert_path_missing(sentinel);
+    Ok(())
+}
+
+/// A forced clean must remove a truncated tag so cache initialization can recreate it.
+#[tokio::test]
+async fn clean_force_invalid_tag() -> Result<()> {
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_file_counts()
+        .with_filtered_sizes_and_units();
+    let tag = context.cache_dir.child("CACHEDIR.TAG");
+    tag.write_str("Signature:")?;
+
+    uv_snapshot!(context.filters(), context.clean().arg("--force"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Clearing cache at: [CACHE_DIR]/
+    Removed [N] files ([SIZE])
+    ");
+    assert_path_missing(tag);
+
+    Cache::from_path(context.cache_dir.path()).init().await?;
+    uv_snapshot!(context.filters(), context.clean(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Clearing cache at: [CACHE_DIR]/
+    Removed [N] files ([SIZE])
+    ");
+    assert!(has_cachedir_tag(&context.cache_dir)?);
+    Ok(())
+}
+
+/// A symlink to another cache's valid tag must not authorize cleanup.
+#[cfg(unix)]
+#[test]
+fn clean_symlinked_tag() -> Result<()> {
+    let mut context = uv_test::test_context!("3.12");
+    assert!(has_cachedir_tag(&context.cache_dir)?);
+    let tag = context.cache_dir.child("CACHEDIR.TAG");
+    context.cache_dir = context.temp_dir.child("unrelated");
+    let sentinel = context.cache_dir.child("keep.txt");
+    sentinel.write_str("keep")?;
+    fs_err::os::unix::fs::symlink(&tag, context.cache_dir.child("CACHEDIR.TAG"))?;
+
+    uv_snapshot!(context.filters(), context.clean(), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: The cache at `unrelated` does not have a valid `CACHEDIR.TAG` file
+
+    hint: Use `--force` to skip the cache tag check
+    ");
+    assert_eq!(fs_err::read_to_string(&sentinel)?, "keep");
+    Ok(())
+}
 
 /// `cache clean` should remove all packages.
 #[test]
@@ -25,7 +107,10 @@ fn clean_all() -> Result<()> {
         .with_filtered_sizes_and_units();
 
     let requirements_txt = context.temp_dir.child("requirements.txt");
-    requirements_txt.write_str("typing-extensions\niniconfig")?;
+    requirements_txt.write_str(indoc! {"
+        typing-extensions
+        iniconfig
+    "})?;
 
     // Install a requirement, to populate the cache.
     context
@@ -37,11 +122,14 @@ fn clean_all() -> Result<()> {
     uv_snapshot!(context.filters(), context.clean().arg("--verbose"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    DEBUG Searching for user configuration in: `[UV_USER_CONFIG_DIR]/uv.toml`
+    DEBUG Searching for user configuration in: [UV_USER_CONFIG_DIR]/uv.toml
     DEBUG uv [VERSION] ([COMMIT] DATE)
     Clearing cache at: [CACHE_DIR]/
     Removed [N] files ([SIZE])
     ");
+
+    assert!(context.cache_dir.child(".lock").is_file());
+    assert!(has_cachedir_tag(&context.cache_dir)?);
 
     Ok(())
 }
@@ -254,7 +342,10 @@ fn clear_all_alias() -> Result<()> {
         .with_filtered_sizes_and_units();
 
     let requirements_txt = context.temp_dir.child("requirements.txt");
-    requirements_txt.write_str("typing-extensions\niniconfig")?;
+    requirements_txt.write_str(indoc! {"
+        typing-extensions
+        iniconfig
+    "})?;
 
     // Install a requirement, to populate the cache.
     context
@@ -269,7 +360,7 @@ fn clear_all_alias() -> Result<()> {
     uv_snapshot!(context.filters(), command, @"
     exit_code: 0 (success)
     ----- stderr -----
-    DEBUG Searching for user configuration in: `[UV_USER_CONFIG_DIR]/uv.toml`
+    DEBUG Searching for user configuration in: [UV_USER_CONFIG_DIR]/uv.toml
     DEBUG uv [VERSION] ([COMMIT] DATE)
     Clearing cache at: [CACHE_DIR]/
     Removed [N] files ([SIZE])
@@ -285,7 +376,10 @@ async fn clean_force() -> Result<()> {
         .with_filtered_sizes_and_units();
 
     let requirements_txt = context.temp_dir.child("requirements.txt");
-    requirements_txt.write_str("typing-extensions\niniconfig")?;
+    requirements_txt.write_str(indoc! {"
+        typing-extensions
+        iniconfig
+    "})?;
 
     // Install a requirement, to populate the cache.
     context
@@ -298,7 +392,7 @@ async fn clean_force() -> Result<()> {
     uv_snapshot!(context.filters(), context.clean().arg("--verbose").arg("--force"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    DEBUG Searching for user configuration in: `[UV_USER_CONFIG_DIR]/uv.toml`
+    DEBUG Searching for user configuration in: [UV_USER_CONFIG_DIR]/uv.toml
     DEBUG uv [VERSION] ([COMMIT] DATE)
     Clearing cache at: [CACHE_DIR]/
     Removed [N] files ([SIZE])
@@ -312,19 +406,21 @@ async fn clean_force() -> Result<()> {
         .success();
 
     // When locked, `--force` should proceed without blocking
-    let _cache = uv_cache::Cache::from_path(context.cache_dir.path())
+    let _cache = Cache::from_path(context.cache_dir.path())
         .with_exclusive_lock()
-        .await;
+        .await?;
     uv_snapshot!(context.filters(), context.clean().arg("--verbose").arg("--force"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    DEBUG Searching for user configuration in: `[UV_USER_CONFIG_DIR]/uv.toml`
+    DEBUG Searching for user configuration in: [UV_USER_CONFIG_DIR]/uv.toml
     DEBUG uv [VERSION] ([COMMIT] DATE)
     DEBUG Lock is busy for `[CACHE_DIR]/`
     DEBUG Cache is currently in use, proceeding due to `--force`
     Clearing cache at: [CACHE_DIR]/
     Removed [N] files ([SIZE])
     ");
+
+    assert!(context.cache_dir.child(".lock").is_file());
 
     Ok(())
 }
@@ -342,7 +438,10 @@ fn clean_package_pypi() -> Result<()> {
         ));
 
     let requirements_txt = context.temp_dir.child("requirements.txt");
-    requirements_txt.write_str("anyio\niniconfig")?;
+    requirements_txt.write_str(indoc! {"
+        anyio
+        iniconfig
+    "})?;
 
     // Install a requirement, to populate the cache.
     context
@@ -353,8 +452,7 @@ fn clean_package_pypi() -> Result<()> {
 
     // Assert that the `.rkyv` file is created for `iniconfig`.
     let rkyv = context
-        .cache_dir
-        .child("simple-v25")
+        .cache_bucket(CacheBucket::Simple)
         .child("pypi")
         .child("iniconfig.rkyv");
     assert!(
@@ -365,9 +463,9 @@ fn clean_package_pypi() -> Result<()> {
     uv_snapshot!(context.filters(), context.clean().arg("--verbose").arg("iniconfig"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    DEBUG Searching for user configuration in: `[UV_USER_CONFIG_DIR]/uv.toml`
+    DEBUG Searching for user configuration in: [UV_USER_CONFIG_DIR]/uv.toml
     DEBUG uv [VERSION] ([COMMIT] DATE)
-    DEBUG Removing dangling cache entry: [CACHE_DIR]/archive-v0/[ENTRY]
+    DEBUG Removing dangling cache entry: [CACHE_DIR]/archive-[VERSION]/[ENTRY]
     Removed [N] files ([SIZE])
     ");
 
@@ -381,7 +479,7 @@ fn clean_package_pypi() -> Result<()> {
     uv_snapshot!(context.filters(), context.prune().arg("--verbose"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    DEBUG Searching for user configuration in: `[UV_USER_CONFIG_DIR]/uv.toml`
+    DEBUG Searching for user configuration in: [UV_USER_CONFIG_DIR]/uv.toml
     DEBUG uv [VERSION] ([COMMIT] DATE)
     Pruning cache at: [CACHE_DIR]/
     No unused entries found
@@ -403,7 +501,10 @@ fn clean_package_index() -> Result<()> {
         ));
 
     let requirements_txt = context.temp_dir.child("requirements.txt");
-    requirements_txt.write_str("anyio\niniconfig")?;
+    requirements_txt.write_str(indoc! {"
+        anyio
+        iniconfig
+    "})?;
 
     // Install a requirement, to populate the cache.
     context
@@ -416,8 +517,7 @@ fn clean_package_index() -> Result<()> {
 
     // Assert that the `.rkyv` file is created for `iniconfig`.
     let rkyv = context
-        .cache_dir
-        .child("simple-v25")
+        .cache_bucket(CacheBucket::Simple)
         .child("index")
         .child("e8208120cae3ba69")
         .child("iniconfig.rkyv");
@@ -429,9 +529,9 @@ fn clean_package_index() -> Result<()> {
     uv_snapshot!(context.filters(), context.clean().arg("--verbose").arg("iniconfig"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    DEBUG Searching for user configuration in: `[UV_USER_CONFIG_DIR]/uv.toml`
+    DEBUG Searching for user configuration in: [UV_USER_CONFIG_DIR]/uv.toml
     DEBUG uv [VERSION] ([COMMIT] DATE)
-    DEBUG Removing dangling cache entry: [CACHE_DIR]/archive-v0/[ENTRY]
+    DEBUG Removing dangling cache entry: [CACHE_DIR]/archive-[VERSION]/[ENTRY]
     Removed [N] files ([SIZE])
     ");
 
@@ -446,13 +546,12 @@ fn clean_package_index() -> Result<()> {
 
 #[cfg(unix)]
 #[test]
-fn clean_package_does_not_follow_symlinks() -> Result<()> {
+fn clean_does_not_follow_symlinks() -> Result<()> {
     let context = uv_test::test_context!("3.12").with_filtered_sizes_and_units();
     let victim_dir = context.temp_dir.child("victim");
-    let archive_entry = context.cache_dir.child("archive-v0").child("archive");
+    let archive_entry = context.cache_bucket(CacheBucket::Archive).child("archive");
     let package_entry = context
-        .cache_dir
-        .child("wheels-v6")
+        .cache_bucket(CacheBucket::Wheels)
         .child("pypi")
         .child("demo");
 
@@ -465,8 +564,12 @@ fn clean_package_does_not_follow_symlinks() -> Result<()> {
     // Preserve external targets while still removing unreferenced entries in the archive bucket.
     fs_err::os::unix::fs::symlink(&victim_dir, package_entry.join("escape"))?;
     fs_err::os::unix::fs::symlink(&archive_entry, package_entry.join("archive"))?;
+    fs_err::os::unix::fs::symlink(
+        &victim_dir,
+        context.cache_bucket(CacheBucket::ArchiveMetadata),
+    )?;
 
-    let files = context.cache_dir.child("files-v0");
+    let files = context.cache_bucket(CacheBucket::Files);
     let shard = files.child("shard");
     shard.child("orphan").write_str("orphan")?;
     shard
@@ -492,8 +595,8 @@ fn clean_package_does_not_follow_symlinks() -> Result<()> {
 
     assert!(victim_dir.is_dir());
     assert!(victim_dir.child("payload.txt").is_file());
-    assert!(fs_err::symlink_metadata(package_entry).is_err());
-    assert!(fs_err::symlink_metadata(archive_entry).is_err());
+    assert_path_missing(package_entry);
+    assert_path_missing(archive_entry);
     assert!(!shard.child("orphan").exists());
     assert!(!shard.child("nested").exists());
     assert!(fs_err::symlink_metadata(files.child("escape"))?.is_symlink());
@@ -503,6 +606,23 @@ fn clean_package_does_not_follow_symlinks() -> Result<()> {
     assert!(flat_shard.child("retained").is_file());
     assert!(fs_err::symlink_metadata(flat_shard.child("escape"))?.is_symlink());
 
+    // A full clean also leaves external targets intact, even through a symlinked cache root.
+    let cache_link = context.temp_dir.child("cache-link");
+    fs_err::os::unix::fs::symlink(context.cache_dir.path(), cache_link.path())?;
+    let context = context
+        .with_cache_dir(cache_link.path())
+        .with_filtered_file_counts();
+    uv_snapshot!(context.filters(), context.clean(), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Clearing cache at: cache-link
+    Removed [N] files ([SIZE])
+    ");
+
+    assert!(cache_link.path().is_symlink());
+    assert!(!files.exists());
+    assert!(victim_dir.child("payload.txt").is_file());
+
     Ok(())
 }
 
@@ -511,7 +631,7 @@ fn clean_package_does_not_follow_symlinks() -> Result<()> {
 #[test]
 fn clean_package_empty_shard_without_search_permission() -> Result<()> {
     let context = uv_test::test_context!("3.12");
-    let shard = context.cache_dir.child("files-v0").child("shard");
+    let shard = context.cache_bucket(CacheBucket::Files).child("shard");
     shard.create_dir_all()?;
     fs_err::set_permissions(&shard, Permissions::from_mode(0o600))?;
 
@@ -554,8 +674,7 @@ fn clean_handles_verbatim_paths() -> Result<()> {
 
     // Cached sdist path resembling the uwsgi==2.0.31 build failure.
     let uwsgi_shard = context
-        .cache_dir
-        .child("sdists-v9")
+        .cache_bucket(CacheBucket::SourceDistributions)
         .child("pypi")
         .child("uwsgi")
         .child("2.0.31")
@@ -565,6 +684,7 @@ fn clean_handles_verbatim_paths() -> Result<()> {
 
     // Attempt to create a file with a trailing dot (we need to make it verbatim to do so)
     uwsgi_shard.create_dir_all()?;
+    ensure_cachedir_tag(&context.cache_dir)?;
     let invalid_path = uwsgi_shard.child("logging.").to_path_buf();
     let invalid_file = uv_fs::verbatim_path(invalid_path.as_path());
     fs_err::write(&invalid_file, b"")?;
@@ -577,10 +697,10 @@ fn clean_handles_verbatim_paths() -> Result<()> {
     uv_snapshot!(context.filters(), context.clean().arg("--verbose"), @"
     exit_code: 0 (success)
     ----- stderr -----
-    DEBUG Searching for user configuration in: `[UV_USER_CONFIG_DIR]/uv.toml`
+    DEBUG Searching for user configuration in: [UV_USER_CONFIG_DIR]/uv.toml
     DEBUG uv [VERSION] ([COMMIT] DATE)
     Clearing cache at: [CACHE_DIR]/
-    Removed 2 files (0B)
+    Removed 1 file (0B)
     ");
 
     Ok(())

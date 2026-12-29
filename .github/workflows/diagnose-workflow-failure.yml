@@ -8,9 +8,14 @@ on:
         description: "The failed workflow run ID"
         required: true
         type: string
-      head_sha:
+      head-sha:
         description: "The failed workflow run head SHA"
-        required: true
+        required: false
+        type: string
+      # Keep the old name until cached dispatch policies expire.
+      head_sha:
+        description: "Legacy alias for head-sha"
+        required: false
         type: string
 
 permissions: {}
@@ -21,116 +26,23 @@ env:
 
 jobs:
   diagnose:
-    if: github.repository == 'astral-sh/uv' || github.repository == 'astral-sh/uv-dev'
-    runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-4' || 'ubuntu-latest' }}
-    environment: automations
-    timeout-minutes: 20
+    if: >-
+      (github.repository == 'astral-sh/uv' || github.repository == 'astral-sh/uv-dev') &&
+      (inputs.head-sha || inputs.head_sha) &&
+      !(inputs.head-sha && inputs.head_sha)
     permissions:
       actions: read
       contents: read
+      id-token: write # Authenticate Codex to OpenAI via OIDC.
       issues: read
       pull-requests: read
-    outputs:
-      result: ${{ steps.diagnose.outputs.final-message }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: "Collect workflow failure context"
-        id: context
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          HEAD_SHA: ${{ inputs.head_sha }}
-          RUN_ID: ${{ inputs.run }}
-        run: |
-          if ! [[ "$RUN_ID" =~ ^[0-9]+$ ]]; then
-            echo "Invalid workflow run ID: $RUN_ID" >&2
-            exit 1
-          fi
-          if ! [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "Invalid workflow run head SHA: $HEAD_SHA" >&2
-            exit 1
-          fi
-
-          gh run view "$RUN_ID" \
-            --repo "$GITHUB_REPOSITORY" \
-            --json databaseId,workflowName,name,event,conclusion,attempt,headBranch,headSha,url,jobs \
-            > .workflow-failure-event.json
-
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" \
-            --jq '{repository: .repository.full_name, head_repository: .head_repository.full_name}' \
-            > "$RUNNER_TEMP/workflow-run-repositories.json"
-
-          if [ "$(jq -r '.headSha' .workflow-failure-event.json)" != "$HEAD_SHA" ]; then
-            echo "The workflow run head changed; refusing to diagnose a stale revision." >&2
-            exit 1
-          fi
-          if ! jq --exit-status --arg repository "$GITHUB_REPOSITORY" \
-            '.repository == $repository and (.head_repository | IN("astral-sh/uv", "astral-sh/uv-dev"))' \
-            "$RUNNER_TEMP/workflow-run-repositories.json" > /dev/null; then
-            echo "The workflow run is not from a trusted repository; refusing to diagnose untrusted code." >&2
-            exit 1
-          fi
-          if ! jq --exit-status '.event | IN("pull_request", "push", "schedule", "workflow_dispatch")' \
-            .workflow-failure-event.json > /dev/null; then
-            echo "The workflow run was not started by a trusted event; refusing to diagnose it." >&2
-            exit 1
-          fi
-          if ! jq --exit-status '.conclusion | IN("failure", "timed_out", "startup_failure")' \
-            .workflow-failure-event.json > /dev/null; then
-            echo "The workflow run is no longer failed; skipping diagnosis."
-            exit 0
-          fi
-
-          # Fetch jobs separately to avoid gh's limit of 25 per-job log fallbacks.
-          run_attempt="$(jq -r '.attempt' .workflow-failure-event.json)"
-          jq -r '
-            .jobs[]
-            | select(.conclusion | IN("action_required", "failure", "startup_failure", "timed_out"))
-            | .databaseId
-          ' .workflow-failure-event.json > "$RUNNER_TEMP/workflow-failure-job-ids.txt"
-
-          while IFS= read -r job_id; do
-            gh run view \
-              --repo "$GITHUB_REPOSITORY" \
-              --attempt "$run_attempt" \
-              --job "$job_id" \
-              --log-failed
-          done < "$RUNNER_TEMP/workflow-failure-job-ids.txt" > .workflow-failure-log.txt
-
-          {
-            printf 'Workflow failure diagnosis automation for run %s\n\n' "$RUN_ID"
-            cat agents/prompts/diagnose-workflow-failure.md
-          } > "$RUNNER_TEMP/diagnose-workflow-failure-prompt.md"
-
-          echo "ready=true" >> "$GITHUB_OUTPUT"
-
-      - name: "Diagnose workflow failure"
-        id: diagnose
-        if: steps.context.outputs.ready == 'true'
-        uses: openai/codex-action@52fe01ec70a42f454c9d2ebd47598f9fd6893d56 # v1.11
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
-          codex-version: "0.147.0"
-          codex-home: "agents/codex"
-          effort: high
-          permission-profile: "workflow-failure"
-          safety-strategy: drop-sudo
-          allow-users: "*"
-          allow-bot-users: "astral-automations-bot[bot]"
-          prompt-file: "${{ runner.temp }}/diagnose-workflow-failure-prompt.md"
-          output-schema-file: "agents/schemas/workflow-failure.json"
-
-      - name: "Upload Codex thread"
-        if: always() && steps.context.outputs.ready == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: codex-thread-workflow-failure-${{ github.run_id }}-${{ github.run_attempt }}
-          path: agents/codex/sessions
-          if-no-files-found: warn
+    uses: $/.github/workflows/codex-diagnose-workflow-failure.yml
+    secrets:
+      OPENAI_IDENTITY_PROVIDER_ID: ${{ secrets.OPENAI_IDENTITY_PROVIDER_ID }}
+      OPENAI_SERVICE_ACCOUNT_ID: ${{ secrets.OPENAI_SERVICE_ACCOUNT_ID }}
+    with:
+      run: ${{ inputs.run }}
+      head-sha: ${{ inputs.head-sha || inputs.head_sha }}
 
   retry:
     needs: diagnose
@@ -138,7 +50,9 @@ jobs:
       needs.diagnose.outputs.result != '' &&
       fromJSON(needs.diagnose.outputs.result).failure_kind == 'flaky'
     runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-4' || 'ubuntu-latest' }}
-    environment: automations
+    environment:
+      name: automations
+      deployment: false
     timeout-minutes: 5
     concurrency:
       group: workflow-failure-retry-${{ github.repository }}-${{ inputs.run }}
@@ -148,7 +62,7 @@ jobs:
     steps:
       - name: "Get workflow retry token"
         id: token
-        uses: open-security-tools/ost-simple-sts@9e012247e07c39080fb6a832dbfbcfeacebc19c4
+        uses: astral-sh/github-actions/simple-token-service@a1219d234dc374e5d5724f1295a66c59dd51e6d2 # 2026.12.19.0
         with:
           exchange-url: ${{ secrets.STS_API_URL }}/exchange
           audience: ${{ secrets.STS_API_URL }}
@@ -157,16 +71,25 @@ jobs:
             actions: write
             pull_requests: read
 
+      - uses: $/.github/actions/setup-uv-toolchain
+        with:
+          group: jaq
+
       - name: "Retry flaky workflow failures"
         env:
+          DIAGNOSED_ATTEMPT: ${{ needs.diagnose.outputs.attempt }}
           GH_TOKEN: ${{ steps.token.outputs.token }}
-          HEAD_SHA: ${{ inputs.head_sha }}
+          HEAD_SHA: ${{ inputs.head-sha || inputs.head_sha }}
           RUN_ID: ${{ inputs.run }}
         run: |
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" \
             > "$RUNNER_TEMP/workflow-run.json"
 
-          run_attempt="$(jq --raw-output '.run_attempt' "$RUNNER_TEMP/workflow-run.json")"
+          run_attempt="$(jaq --raw-output '.run_attempt' "$RUNNER_TEMP/workflow-run.json")"
+          if [ "$run_attempt" != "$DIAGNOSED_ATTEMPT" ]; then
+            echo "The diagnosis is for a different attempt of this workflow run."
+            exit 0
+          fi
           if [ "$run_attempt" -ge "$MAX_FLAKE_RERUN_ATTEMPTS" ]; then
             echo "The workflow run has exhausted its automatic retry budget."
             exit 0
@@ -179,20 +102,20 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" \
             > "$RUNNER_TEMP/workflow-run.json"
 
-          if ! jq --exit-status \
+          if ! jaq --exit-status \
             --arg head_sha "$HEAD_SHA" \
             --argjson attempt "$run_attempt" '
               .head_sha == $head_sha
               and .status == "completed"
-              and (.conclusion | IN("failure", "timed_out", "startup_failure"))
+              and (.conclusion | . == "failure" or . == "timed_out" or . == "startup_failure")
               and .run_attempt == $attempt
             ' "$RUNNER_TEMP/workflow-run.json" > /dev/null; then
             echo "The workflow run changed or was already retried."
             exit 0
           fi
 
-          if [ "$(jq --raw-output '.event' "$RUNNER_TEMP/workflow-run.json")" = "pull_request" ]; then
-            pull_request="$(jq --raw-output '
+          if [ "$(jaq --raw-output '.event' "$RUNNER_TEMP/workflow-run.json")" = "pull_request" ]; then
+            pull_request="$(jaq --raw-output '
               if (.pull_requests | length) == 1 then .pull_requests[0].number else empty end
             ' "$RUNNER_TEMP/workflow-run.json")"
             if [ -z "$pull_request" ]; then
@@ -204,7 +127,7 @@ jobs:
               --repo "$GITHUB_REPOSITORY" \
               --json state,headRefOid \
               > "$RUNNER_TEMP/workflow-run-pull-request.json"
-            if ! jq --exit-status --arg head_sha "$HEAD_SHA" '
+            if ! jaq --exit-status --arg head_sha "$HEAD_SHA" '
               .state == "OPEN" and .headRefOid == $head_sha
             ' "$RUNNER_TEMP/workflow-run-pull-request.json" > /dev/null; then
               echo "The pull request is closed or its head changed."
@@ -230,14 +153,16 @@ jobs:
       (fromJSON(needs.diagnose.outputs.result).decision == 'create' ||
       fromJSON(needs.diagnose.outputs.result).decision == 'duplicate')
     runs-on: ${{ github.repository_owner == 'astral-sh' && 'github-ubuntu-24.04-x86_64-4' || 'ubuntu-latest' }}
-    environment: automations
+    environment:
+      name: automations
+      deployment: false
     timeout-minutes: 5
     permissions:
       id-token: write # for the credential broker
     steps:
       - name: "Get uv-dev issue token"
         id: token
-        uses: open-security-tools/ost-simple-sts@9e012247e07c39080fb6a832dbfbcfeacebc19c4
+        uses: astral-sh/github-actions/simple-token-service@a1219d234dc374e5d5724f1295a66c59dd51e6d2 # 2026.12.19.0
         with:
           exchange-url: ${{ secrets.STS_API_URL }}/exchange
           audience: ${{ secrets.STS_API_URL }}
@@ -245,8 +170,13 @@ jobs:
           permissions: |
             issues: write
 
+      - uses: $/.github/actions/setup-uv-toolchain
+        with:
+          group: jaq
+
       - name: "Report workflow failure"
         env:
+          DIAGNOSED_ATTEMPT: ${{ needs.diagnose.outputs.attempt }}
           DIAGNOSIS: ${{ needs.diagnose.outputs.result }}
           GH_TOKEN: ${{ steps.token.outputs.token }}
           ISSUE_REPOSITORY: astral-sh/uv-dev
@@ -259,7 +189,7 @@ jobs:
             exit 1
           fi
 
-          if ! jq --exit-status '
+          if ! jaq --exit-status '
             (.comment_note | type == "string")
             and (.comment_note | test("@[A-Za-z0-9][A-Za-z0-9-]*") | not)
           ' "$RUNNER_TEMP/diagnosis.json" > /dev/null; then
@@ -267,14 +197,14 @@ jobs:
             exit 1
           fi
 
-          run_url="https://github.com/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
-          jq --raw-output --arg run_url "$run_url" '
+          run_url="https://github.com/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$DIAGNOSED_ATTEMPT"
+          jaq --raw-output --arg run_url "$run_url" '
             "Another workflow run encountered this failure: " + $run_url
             + (if (.comment_note | length) > 0 then "\n\n" + .comment_note else "" end)
           ' "$RUNNER_TEMP/diagnosis.json" > "$RUNNER_TEMP/comment.md"
 
-          if [ "$(jq -r '.decision' "$RUNNER_TEMP/diagnosis.json")" = "duplicate" ]; then
-            duplicate_issue="$(jq -r --arg repository "$ISSUE_REPOSITORY" '
+          if [ "$(jaq -r '.decision' "$RUNNER_TEMP/diagnosis.json")" = "duplicate" ]; then
+            duplicate_issue="$(jaq -r --arg repository "$ISSUE_REPOSITORY" '
               [
                 .related.items[]
                 | select(
@@ -296,20 +226,20 @@ jobs:
             exit 0
           fi
 
-          if ! jq --exit-status '
+          if ! jaq --exit-status '
             .decision == "create"
             and (.issue.title | type == "string" and length > 0)
             and (.issue.body | type == "string" and length > 0)
-            and (.issue.label | IN("bug", "internal:ci", "internal:ci-flake"))
+            and (.issue.label | . == "bug" or . == "internal:ci" or . == "internal:ci-flake")
             and (.issue.body | test("@[A-Za-z0-9][A-Za-z0-9-]*") | not)
           ' "$RUNNER_TEMP/diagnosis.json" > /dev/null; then
             echo "The workflow failure diagnosis is invalid or contains a user mention; refusing to open an issue." >&2
             exit 1
           fi
 
-          issue_title="$(jq -r '.issue.title' "$RUNNER_TEMP/diagnosis.json")"
-          issue_label="$(jq -r '.issue.label' "$RUNNER_TEMP/diagnosis.json")"
-          jq -r '.issue.body' "$RUNNER_TEMP/diagnosis.json" > "$RUNNER_TEMP/issue.md"
+          issue_title="$(jaq -r '.issue.title' "$RUNNER_TEMP/diagnosis.json")"
+          issue_label="$(jaq -r '.issue.label' "$RUNNER_TEMP/diagnosis.json")"
+          jaq -r '.issue.body' "$RUNNER_TEMP/diagnosis.json" > "$RUNNER_TEMP/issue.md"
 
           gh issue list \
             --repo "$ISSUE_REPOSITORY" \
@@ -318,7 +248,7 @@ jobs:
             --limit 100 \
             --json number,title,url \
             > "$RUNNER_TEMP/existing-issues.json"
-          existing_issue="$(jq -r --arg title "$issue_title" \
+          existing_issue="$(jaq -r --arg title "$issue_title" \
             '[.[] | select(.title == $title)][0].number // empty' \
             "$RUNNER_TEMP/existing-issues.json")"
           if [ -n "$existing_issue" ]; then
