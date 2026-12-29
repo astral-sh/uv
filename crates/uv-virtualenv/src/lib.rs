@@ -28,6 +28,13 @@ pub enum Error {
         /// The path to the existing environment.
         path: PathBuf,
     },
+    #[error("Cancelled. Existing {name} at `{}` left unchanged.", path.user_display())]
+    Cancelled {
+        /// The type of environment (e.g., "virtual environment" or "directory").
+        name: &'static str,
+        /// The path to the existing environment.
+        path: PathBuf,
+    },
     #[error("uv will not clear a directory that is not a virtual environment")]
     ClearNonVirtualenv {
         /// The non-virtual environment directory that would have been cleared.

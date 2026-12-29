@@ -271,7 +271,7 @@ pub(crate) async fn venv(
     };
 
     // Create the virtual environment.
-    let venv = uv_virtualenv::create_venv(
+    let venv = match uv_virtualenv::create_venv(
         &path,
         interpreter,
         prompt,
@@ -280,8 +280,18 @@ pub(crate) async fn venv(
         relocatable,
         seed,
         upgrade_policy,
-    )
-    .map_err(VenvError::Creation)?;
+    ) {
+        Ok(venv) => venv,
+        Err(uv_virtualenv::Error::Cancelled { name, path }) => {
+            writeln!(
+                printer.stderr(),
+                "Cancelled. Existing {name} at `{}` left unchanged.",
+                path.user_display().cyan()
+            )?;
+            return Ok(ExitStatus::Failure);
+        }
+        Err(err) => return Err(VenvError::Creation(err).into()),
+    };
 
     // Install seed packages.
     if let Seed::Enabled = seed {
