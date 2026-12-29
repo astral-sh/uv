@@ -216,8 +216,20 @@ impl GitResolver {
 
         let reference = RepositoryReference::from(url);
 
+        // Avoid races between different processes, too.
+        let lock_dir = cache.join("locks");
+        fs::create_dir_all(&lock_dir).await?;
+        let repository_url = url.repository().clone();
+        let _lock = LockedFile::acquire(
+            lock_dir.join(cache_digest(&repository_url)),
+            LockedFileMode::Exclusive,
+            &repository_url,
+        )
+        .await?;
+
         // If we know the precise commit already, reuse it, to ensure that all fetches within a
-        // single process are consistent.
+        // single process are consistent. Check while holding the lock, since another fetch of the
+        // same reference may have resolved the commit while we were waiting.
         let url = {
             if let Some(precise) = self.get(&reference) {
                 Cow::Owned(
@@ -229,17 +241,6 @@ impl GitResolver {
                 Cow::Borrowed(url)
             }
         };
-
-        // Avoid races between different processes, too.
-        let lock_dir = cache.join("locks");
-        fs::create_dir_all(&lock_dir).await?;
-        let repository_url = url.repository().clone();
-        let _lock = LockedFile::acquire(
-            lock_dir.join(cache_digest(&repository_url)),
-            LockedFileMode::Exclusive,
-            &repository_url,
-        )
-        .await?;
 
         // Fetch the Git repository.
         let source = GitSource::new(url.as_ref().clone(), cache, http_settings);

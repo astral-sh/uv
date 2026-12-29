@@ -27051,6 +27051,84 @@ fn lock_metadata_free_shared_git_direct_source() -> Result<()> {
     Ok(())
 }
 
+/// Packages from the same Git repository and reference share a single fetch.
+#[cfg(all(feature = "test-universal", feature = "test-git"))]
+#[test]
+fn lock_git_subdirectories_fetch_once() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let repository = context.temp_dir.child("repository");
+    repository
+        .child("first/pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "first"
+        version = "0.1.0"
+        "#})?;
+    repository
+        .child("second/pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "second"
+        version = "0.1.0"
+        "#})?;
+
+    Command::new("git")
+        .arg("init")
+        .arg("--initial-branch=main")
+        .arg(repository.path())
+        .assert()
+        .success();
+    Command::new("git")
+        .arg("-C")
+        .arg(repository.path())
+        .arg("add")
+        .arg(".")
+        .assert()
+        .success();
+    Command::new("git")
+        .arg("-C")
+        .arg(repository.path())
+        .arg("-c")
+        .arg("user.name=Example")
+        .arg("-c")
+        .arg("user.email=example@example.com")
+        .arg("commit")
+        .arg("--no-gpg-sign")
+        .arg("-m")
+        .arg("Initial commit")
+        .assert()
+        .success();
+
+    let repository_url = SafeUrl::from_directory_path(repository.path())
+        .map_err(|()| anyhow!("failed to convert repository path to file URL"))?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["first", "second"]
+
+        [tool.uv.sources]
+        first = {{ git = "{repository_url}", branch = "main", subdirectory = "first" }}
+        second = {{ git = "{repository_url}", branch = "main", subdirectory = "second" }}
+        "#})?;
+
+    uv_snapshot!(context.filters(), context.lock()
+        .env(EnvVars::RUST_LOG, "uv_git::source=debug"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    DEBUG Updating Git source `file://[TEMP_DIR]/repository/`
+    DEBUG Using existing Git source `file://[TEMP_DIR]/repository/`
+    Resolved 3 packages in [TIME]
+    ");
+
+    Ok(())
+}
+
 /// Direct sources selected by a non-workspace local dependency are shared across the resolution.
 #[cfg(feature = "test-universal")]
 #[test]
