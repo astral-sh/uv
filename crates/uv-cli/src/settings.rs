@@ -948,6 +948,7 @@ impl ToolRunSettings {
             python,
             python_platform,
             torch_backend,
+            torch_backend_index,
             generate_shell_completion: _,
         } = args;
 
@@ -989,6 +990,8 @@ impl ToolRunSettings {
         if torch_backend.is_some() {
             settings.resolver.torch_backend = torch_backend;
         }
+        settings.resolver.torch_backend_index =
+            torch_backend_index.or(environment.torch_backend_index.clone());
         let lfs = GitLfsSetting::new(lfs.then_some(true), environment.lfs);
 
         // Resolve flags from CLI and environment variables.
@@ -1088,6 +1091,7 @@ impl ToolInstallSettings {
             python,
             python_platform,
             torch_backend,
+            torch_backend_index,
         } = args;
 
         let filesystem_install_mirrors = filesystem
@@ -1102,6 +1106,8 @@ impl ToolInstallSettings {
         if torch_backend.is_some() {
             settings.resolver.torch_backend = torch_backend;
         }
+        settings.resolver.torch_backend_index =
+            torch_backend_index.or(environment.torch_backend_index.clone());
         let lfs = GitLfsSetting::new(lfs.then_some(true), environment.lfs);
 
         Ok(Self {
@@ -3374,6 +3380,7 @@ impl PipCompileSettings {
             emit_index_annotation,
             no_emit_index_annotation,
             torch_backend,
+            torch_backend_index,
             compat_args: _,
         } = args;
 
@@ -3509,6 +3516,7 @@ impl PipCompileSettings {
                     ..resolver.into_pip_options(configured_indexes(filesystem.as_ref()))?
                 }
                 .combine(PipOptions::try_from(build)?),
+                torch_backend_index,
                 filesystem,
                 environment,
             )?,
@@ -3565,6 +3573,7 @@ impl PipSyncSettings {
             dry_run,
             output_format,
             torch_backend,
+            torch_backend_index,
             compat_args: _,
             check,
         } = *args;
@@ -3616,6 +3625,7 @@ impl PipSyncSettings {
                     ..installer.into_pip_options(configured_indexes(filesystem.as_ref()))?
                 }
                 .combine(PipOptions::try_from(build)?),
+                torch_backend_index,
                 filesystem,
                 environment,
             )?,
@@ -3693,6 +3703,7 @@ impl PipInstallSettings {
             dry_run,
             output_format,
             torch_backend,
+            torch_backend_index,
             compat_args: _,
             check,
         } = args;
@@ -3806,6 +3817,7 @@ impl PipInstallSettings {
                     ..installer.into_pip_options(configured_indexes(filesystem.as_ref()))?
                 }
                 .combine(PipOptions::try_from(build)?),
+                torch_backend_index,
                 filesystem,
                 environment,
             )?,
@@ -3857,6 +3869,7 @@ impl PipUninstallSettings {
                     keyring_provider,
                     ..PipOptions::default()
                 },
+                None,
                 filesystem,
                 environment,
             )?,
@@ -3907,6 +3920,7 @@ impl PipFreezeSettings {
                     prefix,
                     ..PipOptions::default()
                 },
+                None,
                 filesystem,
                 environment,
             )?,
@@ -3963,6 +3977,7 @@ impl PipListSettings {
                     prefix,
                     ..fetch.into_pip_options(configured_indexes(filesystem.as_ref()))?
                 },
+                None,
                 filesystem,
                 environment,
             )?,
@@ -4010,6 +4025,7 @@ impl PipShowSettings {
                     prefix,
                     ..PipOptions::default()
                 },
+                None,
                 filesystem,
                 environment,
             )?,
@@ -4064,6 +4080,7 @@ impl PipTreeSettings {
                     strict: flag(strict, no_strict, "strict")?,
                     ..fetch.into_pip_options(configured_indexes(filesystem.as_ref()))?
                 },
+                None,
                 filesystem,
                 environment,
             )?,
@@ -4101,6 +4118,7 @@ impl PipCheckSettings {
                     python_platform,
                     ..PipOptions::default()
                 },
+                None,
                 filesystem,
                 environment,
             )?,
@@ -4315,6 +4333,7 @@ impl VenvSettings {
                     link_mode,
                     ..index_args.into_pip_options(configured_indexes(filesystem.as_ref()))?
                 },
+                None,
                 filesystem,
                 environment,
             )?,
@@ -4470,6 +4489,7 @@ fn combine_resolver_installer_settings(
     let base = ResolverInstallerSettings::try_from(options)?;
     Ok(ResolverInstallerSettings {
         resolver: ResolverSettings {
+            torch_backend_index: environment.torch_backend_index.clone(),
             cuda_driver_version: environment.cuda_driver_version.clone(),
             amd_gpu_architecture: environment.amd_gpu_architecture,
             ..base.resolver
@@ -4544,6 +4564,7 @@ pub struct PipSettings {
     pub index_strategy: IndexStrategy,
     pub keyring_provider: KeyringProviderType,
     pub torch_backend: Option<TorchMode>,
+    pub torch_backend_index: Option<IndexUrl>,
     pub cuda_driver_version: Option<Version>,
     pub amd_gpu_architecture: Option<AmdGpuArchitecture>,
     pub build_isolation: BuildIsolation,
@@ -4590,6 +4611,7 @@ impl PipSettings {
     /// Resolve the [`PipSettings`] from the CLI, environment, and filesystem configuration.
     fn combine(
         args: PipOptions,
+        torch_backend_index: Option<IndexUrl>,
         filesystem: Option<FilesystemOptions>,
         environment: EnvironmentOptions,
     ) -> Result<Self> {
@@ -4881,6 +4903,7 @@ impl PipSettings {
                 .combine(config_settings_package)
                 .unwrap_or_default(),
             torch_backend: args.torch_backend.combine(torch_backend),
+            torch_backend_index: torch_backend_index.or(environment.torch_backend_index),
             cuda_driver_version: environment.cuda_driver_version.clone(),
             amd_gpu_architecture: environment.amd_gpu_architecture,
             python_version: args.python_version.combine(python_version),

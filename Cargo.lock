@@ -8133,7 +8133,6 @@ name = "uv-torch"
 version = "0.0.110"
 dependencies = [
  "clap",
- "either",
  "fs-err",
  "indoc",
  "schemars",
