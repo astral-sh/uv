@@ -12772,6 +12772,52 @@ fn add_preserves_first_own_line_comment() -> Result<()> {
     Ok(())
 }
 
+/// An end-of-line comment stays with the entry before the insertion point, while an own-line comment
+/// stays with the entry after it.
+#[test]
+fn add_preserves_own_line_comment_on_next_dependency() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let pyproject_toml = context.temp_dir.child("pyproject.toml");
+    pyproject_toml.write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = [
+            "anyio==3.7.0", # comment 1
+            # comment 2
+            # comment 3
+            "sniffio==1.3.1",
+        ]
+    "#})?;
+
+    uv_snapshot!(context.filters(), context.add().arg("iniconfig==2.0.0").arg("--frozen"), @"exit_code: 0 (success)");
+
+    let pyproject_toml = context.read("pyproject.toml");
+
+    insta::with_settings!({
+        filters => context.filters(),
+    }, {
+        assert_snapshot!(
+            pyproject_toml, @r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = [
+            "anyio==3.7.0", # comment 1
+            "iniconfig==2.0.0",
+            # comment 2
+            # comment 3
+            "sniffio==1.3.1",
+        ]
+        "#
+        );
+    });
+    Ok(())
+}
+
 #[test]
 fn add_preserves_first_line_bracket_comment() -> Result<()> {
     let context = uv_test::test_context!("3.12");
