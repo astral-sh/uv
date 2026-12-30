@@ -2971,6 +2971,16 @@
           "const": "loongarch64-unknown-linux-gnu"
         },
         {
+          "description": "An `ARMv7` Linux target. Equivalent to `armv7l-manylinux_2_28`.",
+          "type": "string",
+          "const": "armv7-unknown-linux-gnueabihf"
+        },
+        {
+          "description": "An `ARMv7` Linux target.",
+          "type": "string",
+          "const": "armv7-unknown-linux-musleabihf"
+        },
+        {
           "description": "A RISCV64 Linux target.",
           "type": "string",
           "const": "riscv64-unknown-linux"
@@ -3259,6 +3269,71 @@
           "description": "A `LoongArch64` target for the `manylinux_2_40` platform.",
           "type": "string",
           "const": "loongarch64-manylinux_2_40"
+        },
+        {
+          "description": "An `ARMv7` target for the `manylinux2014` platform. Equivalent to `armv7l-manylinux_2_17`.",
+          "type": "string",
+          "const": "armv7l-manylinux2014"
+        },
+        {
+          "description": "An `ARMv7` target for the `manylinux_2_17` platform.",
+          "type": "string",
+          "const": "armv7l-manylinux_2_17"
+        },
+        {
+          "description": "An `ARMv7` target for the `manylinux_2_28` platform.",
+          "type": "string",
+          "const": "armv7l-manylinux_2_28"
+        },
+        {
+          "description": "An `ARMv7` target for the `manylinux_2_31` platform.",
+          "type": "string",
+          "const": "armv7l-manylinux_2_31"
+        },
+        {
+          "description": "An `ARMv7` target for the `manylinux_2_32` platform.",
+          "type": "string",
+          "const": "armv7l-manylinux_2_32"
+        },
+        {
+          "description": "An `ARMv7` target for the `manylinux_2_33` platform.",
+          "type": "string",
+          "const": "armv7l-manylinux_2_33"
+        },
+        {
+          "description": "An `ARMv7` target for the `manylinux_2_34` platform.",
+          "type": "string",
+          "const": "armv7l-manylinux_2_34"
+        },
+        {
+          "description": "An `ARMv7` target for the `manylinux_2_35` platform.",
+          "type": "string",
+          "const": "armv7l-manylinux_2_35"
+        },
+        {
+          "description": "An `ARMv7` target for the `manylinux_2_36` platform.",
+          "type": "string",
+          "const": "armv7l-manylinux_2_36"
+        },
+        {
+          "description": "An `ARMv7` target for the `manylinux_2_37` platform.",
+          "type": "string",
+          "const": "armv7l-manylinux_2_37"
+        },
+        {
+          "description": "An `ARMv7` target for the `manylinux_2_38` platform.",
+          "type": "string",
+          "const": "armv7l-manylinux_2_38"
+        },
+        {
+          "description": "An `ARMv7` target for the `manylinux_2_39` platform.",
+          "type": "string",
+          "const": "armv7l-manylinux_2_39"
+        },
+        {
+          "description": "An `ARMv7` target for the `manylinux_2_40` platform.",
+          "type": "string",
+          "const": "armv7l-manylinux_2_40"
         },
         {
           "description": "An ARM64 Android target.\n\nBy default uses Android API level 24, but respects\nthe `ANDROID_API_LEVEL` environment variable if set.",
