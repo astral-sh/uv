@@ -96,6 +96,18 @@ pub enum TargetTriple {
     #[cfg_attr(feature = "clap", value(hide = true))]
     LoongArch64UnknownLinuxGnu,
 
+    /// An `ARMv7` Linux target. Equivalent to `armv7l-manylinux_2_28`.
+    #[cfg_attr(feature = "clap", value(name = "armv7-unknown-linux-gnueabihf"))]
+    #[serde(rename = "armv7-unknown-linux-gnueabihf")]
+    #[cfg_attr(feature = "clap", value(hide = true))]
+    Armv7UnknownLinuxGnueabihf,
+
+    /// An `ARMv7` Linux target.
+    #[cfg_attr(feature = "clap", value(name = "armv7-unknown-linux-musleabihf"))]
+    #[serde(rename = "armv7-unknown-linux-musleabihf")]
+    #[cfg_attr(feature = "clap", value(hide = true))]
+    Armv7UnknownLinuxMusleabihf,
+
     /// A RISCV64 Linux target.
     #[cfg_attr(feature = "clap", value(name = "riscv64-unknown-linux"))]
     #[serde(rename = "riscv64-unknown-linux")]
@@ -685,6 +697,136 @@ pub enum TargetTriple {
     #[cfg_attr(feature = "clap", value(hide = true))]
     LoongArch64Manylinux240,
 
+    /// An `ARMv7` target for the `manylinux2014` platform. Equivalent to `armv7l-manylinux_2_17`.
+    #[cfg_attr(
+        feature = "clap",
+        value(name = "armv7l-manylinux2014", alias = "manylinux2014_armv7l")
+    )]
+    #[serde(rename = "armv7l-manylinux2014")]
+    #[serde(alias = "manylinux2014_armv7l")]
+    #[cfg_attr(feature = "clap", value(hide = true))]
+    Armv7LManylinux2014,
+
+    /// An `ARMv7` target for the `manylinux_2_17` platform.
+    #[cfg_attr(
+        feature = "clap",
+        value(name = "armv7l-manylinux_2_17", alias = "manylinux_2_17_armv7l")
+    )]
+    #[serde(rename = "armv7l-manylinux_2_17")]
+    #[serde(alias = "manylinux_2_17_armv7l")]
+    #[cfg_attr(feature = "clap", value(hide = true))]
+    Armv7LManylinux217,
+
+    /// An `ARMv7` target for the `manylinux_2_28` platform.
+    #[cfg_attr(
+        feature = "clap",
+        value(name = "armv7l-manylinux_2_28", alias = "manylinux_2_28_armv7l")
+    )]
+    #[serde(rename = "armv7l-manylinux_2_28")]
+    #[serde(alias = "manylinux_2_28_armv7l")]
+    #[cfg_attr(feature = "clap", value(hide = true))]
+    Armv7LManylinux228,
+
+    /// An `ARMv7` target for the `manylinux_2_31` platform.
+    #[cfg_attr(
+        feature = "clap",
+        value(name = "armv7l-manylinux_2_31", alias = "manylinux_2_31_armv7l")
+    )]
+    #[serde(rename = "armv7l-manylinux_2_31")]
+    #[serde(alias = "manylinux_2_31_armv7l")]
+    #[cfg_attr(feature = "clap", value(hide = true))]
+    Armv7LManylinux231,
+
+    /// An `ARMv7` target for the `manylinux_2_32` platform.
+    #[cfg_attr(
+        feature = "clap",
+        value(name = "armv7l-manylinux_2_32", alias = "manylinux_2_32_armv7l")
+    )]
+    #[serde(rename = "armv7l-manylinux_2_32")]
+    #[serde(alias = "manylinux_2_32_armv7l")]
+    #[cfg_attr(feature = "clap", value(hide = true))]
+    Armv7LManylinux232,
+
+    /// An `ARMv7` target for the `manylinux_2_33` platform.
+    #[cfg_attr(
+        feature = "clap",
+        value(name = "armv7l-manylinux_2_33", alias = "manylinux_2_33_armv7l")
+    )]
+    #[serde(rename = "armv7l-manylinux_2_33")]
+    #[serde(alias = "manylinux_2_33_armv7l")]
+    #[cfg_attr(feature = "clap", value(hide = true))]
+    Armv7LManylinux233,
+
+    /// An `ARMv7` target for the `manylinux_2_34` platform.
+    #[cfg_attr(
+        feature = "clap",
+        value(name = "armv7l-manylinux_2_34", alias = "manylinux_2_34_armv7l")
+    )]
+    #[serde(rename = "armv7l-manylinux_2_34")]
+    #[serde(alias = "manylinux_2_34_armv7l")]
+    #[cfg_attr(feature = "clap", value(hide = true))]
+    Armv7LManylinux234,
+
+    /// An `ARMv7` target for the `manylinux_2_35` platform.
+    #[cfg_attr(
+        feature = "clap",
+        value(name = "armv7l-manylinux_2_35", alias = "manylinux_2_35_armv7l")
+    )]
+    #[serde(rename = "armv7l-manylinux_2_35")]
+    #[serde(alias = "manylinux_2_35_armv7l")]
+    #[cfg_attr(feature = "clap", value(hide = true))]
+    Armv7LManylinux235,
+
+    /// An `ARMv7` target for the `manylinux_2_36` platform.
+    #[cfg_attr(
+        feature = "clap",
+        value(name = "armv7l-manylinux_2_36", alias = "manylinux_2_36_armv7l")
+    )]
+    #[serde(rename = "armv7l-manylinux_2_36")]
+    #[serde(alias = "manylinux_2_36_armv7l")]
+    #[cfg_attr(feature = "clap", value(hide = true))]
+    Armv7LManylinux236,
+
+    /// An `ARMv7` target for the `manylinux_2_37` platform.
+    #[cfg_attr(
+        feature = "clap",
+        value(name = "armv7l-manylinux_2_37", alias = "manylinux_2_37_armv7l")
+    )]
+    #[serde(rename = "armv7l-manylinux_2_37")]
+    #[serde(alias = "manylinux_2_37_armv7l")]
+    #[cfg_attr(feature = "clap", value(hide = true))]
+    Armv7LManylinux237,
+
+    /// An `ARMv7` target for the `manylinux_2_38` platform.
+    #[cfg_attr(
+        feature = "clap",
+        value(name = "armv7l-manylinux_2_38", alias = "manylinux_2_38_armv7l")
+    )]
+    #[serde(rename = "armv7l-manylinux_2_38")]
+    #[serde(alias = "manylinux_2_38_armv7l")]
+    #[cfg_attr(feature = "clap", value(hide = true))]
+    Armv7LManylinux238,
+
+    /// An `ARMv7` target for the `manylinux_2_39` platform.
+    #[cfg_attr(
+        feature = "clap",
+        value(name = "armv7l-manylinux_2_39", alias = "manylinux_2_39_armv7l")
+    )]
+    #[serde(rename = "armv7l-manylinux_2_39")]
+    #[serde(alias = "manylinux_2_39_armv7l")]
+    #[cfg_attr(feature = "clap", value(hide = true))]
+    Armv7LManylinux239,
+
+    /// An `ARMv7` target for the `manylinux_2_40` platform.
+    #[cfg_attr(
+        feature = "clap",
+        value(name = "armv7l-manylinux_2_40", alias = "manylinux_2_40_armv7l")
+    )]
+    #[serde(rename = "armv7l-manylinux_2_40")]
+    #[serde(alias = "manylinux_2_40_armv7l")]
+    #[cfg_attr(feature = "clap", value(hide = true))]
+    Armv7LManylinux240,
+
     /// An ARM64 Android target.
     ///
     /// By default uses Android API level 24, but respects
@@ -809,6 +951,16 @@ impl TargetTriple {
                 },
                 Arch::LoongArch64,
             ),
+            Self::Armv7UnknownLinuxGnueabihf => Platform::new(
+                Os::Manylinux {
+                    major: 2,
+                    minor: 28,
+                },
+                Arch::Armv7L,
+            ),
+            Self::Armv7UnknownLinuxMusleabihf => {
+                Platform::new(Os::Musllinux { major: 1, minor: 2 }, Arch::Armv7L)
+            }
             Self::Riscv64UnknownLinuxGnu => Platform::new(
                 Os::Manylinux {
                     major: 2,
@@ -1221,6 +1373,97 @@ impl TargetTriple {
                 },
                 Arch::LoongArch64,
             ),
+            Self::Armv7LManylinux2014 => Platform::new(
+                Os::Manylinux {
+                    major: 2,
+                    minor: 17,
+                },
+                Arch::Armv7L,
+            ),
+            Self::Armv7LManylinux217 => Platform::new(
+                Os::Manylinux {
+                    major: 2,
+                    minor: 17,
+                },
+                Arch::Armv7L,
+            ),
+            Self::Armv7LManylinux228 => Platform::new(
+                Os::Manylinux {
+                    major: 2,
+                    minor: 28,
+                },
+                Arch::Armv7L,
+            ),
+            Self::Armv7LManylinux231 => Platform::new(
+                Os::Manylinux {
+                    major: 2,
+                    minor: 31,
+                },
+                Arch::Armv7L,
+            ),
+            Self::Armv7LManylinux232 => Platform::new(
+                Os::Manylinux {
+                    major: 2,
+                    minor: 32,
+                },
+                Arch::Armv7L,
+            ),
+            Self::Armv7LManylinux233 => Platform::new(
+                Os::Manylinux {
+                    major: 2,
+                    minor: 33,
+                },
+                Arch::Armv7L,
+            ),
+            Self::Armv7LManylinux234 => Platform::new(
+                Os::Manylinux {
+                    major: 2,
+                    minor: 34,
+                },
+                Arch::Armv7L,
+            ),
+            Self::Armv7LManylinux235 => Platform::new(
+                Os::Manylinux {
+                    major: 2,
+                    minor: 35,
+                },
+                Arch::Armv7L,
+            ),
+            Self::Armv7LManylinux236 => Platform::new(
+                Os::Manylinux {
+                    major: 2,
+                    minor: 36,
+                },
+                Arch::Armv7L,
+            ),
+            Self::Armv7LManylinux237 => Platform::new(
+                Os::Manylinux {
+                    major: 2,
+                    minor: 37,
+                },
+                Arch::Armv7L,
+            ),
+            Self::Armv7LManylinux238 => Platform::new(
+                Os::Manylinux {
+                    major: 2,
+                    minor: 38,
+                },
+                Arch::Armv7L,
+            ),
+            Self::Armv7LManylinux239 => Platform::new(
+                Os::Manylinux {
+                    major: 2,
+                    minor: 39,
+                },
+                Arch::Armv7L,
+            ),
+            Self::Armv7LManylinux240 => Platform::new(
+                Os::Manylinux {
+                    major: 2,
+                    minor: 40,
+                },
+                Arch::Armv7L,
+            ),
             Self::Wasm32Pyodide2024 => Platform::new(
                 Os::Pyodide {
                     major: 2024,
@@ -1317,6 +1560,8 @@ impl TargetTriple {
             Self::S390XUnknownLinuxGnu => "s390x",
             Self::Powerpc64LeUnknownLinuxGnu => "ppc64le",
             Self::LoongArch64UnknownLinuxGnu => "loongarch64",
+            Self::Armv7UnknownLinuxGnueabihf => "armv7l",
+            Self::Armv7UnknownLinuxMusleabihf => "armv7l",
             Self::X8664Manylinux2014 => "x86_64",
             Self::X8664Manylinux217 => "x86_64",
             Self::X8664Manylinux228 => "x86_64",
@@ -1374,6 +1619,19 @@ impl TargetTriple {
             Self::LoongArch64Manylinux238 => "loongarch64",
             Self::LoongArch64Manylinux239 => "loongarch64",
             Self::LoongArch64Manylinux240 => "loongarch64",
+            Self::Armv7LManylinux2014 => "armv7l",
+            Self::Armv7LManylinux217 => "armv7l",
+            Self::Armv7LManylinux228 => "armv7l",
+            Self::Armv7LManylinux231 => "armv7l",
+            Self::Armv7LManylinux232 => "armv7l",
+            Self::Armv7LManylinux233 => "armv7l",
+            Self::Armv7LManylinux234 => "armv7l",
+            Self::Armv7LManylinux235 => "armv7l",
+            Self::Armv7LManylinux236 => "armv7l",
+            Self::Armv7LManylinux237 => "armv7l",
+            Self::Armv7LManylinux238 => "armv7l",
+            Self::Armv7LManylinux239 => "armv7l",
+            Self::Armv7LManylinux240 => "armv7l",
             Self::Aarch64LinuxAndroid => "aarch64",
             Self::X8664LinuxAndroid => "x86_64",
             Self::Wasm32Pyodide2024 => "wasm32",
@@ -1401,6 +1659,8 @@ impl TargetTriple {
             Self::S390XUnknownLinuxGnu => "Linux",
             Self::Powerpc64LeUnknownLinuxGnu => "Linux",
             Self::LoongArch64UnknownLinuxGnu => "Linux",
+            Self::Armv7UnknownLinuxGnueabihf => "Linux",
+            Self::Armv7UnknownLinuxMusleabihf => "Linux",
             Self::X8664Manylinux2014 => "Linux",
             Self::X8664Manylinux217 => "Linux",
             Self::X8664Manylinux228 => "Linux",
@@ -1458,6 +1718,19 @@ impl TargetTriple {
             Self::LoongArch64Manylinux238 => "Linux",
             Self::LoongArch64Manylinux239 => "Linux",
             Self::LoongArch64Manylinux240 => "Linux",
+            Self::Armv7LManylinux2014 => "Linux",
+            Self::Armv7LManylinux217 => "Linux",
+            Self::Armv7LManylinux228 => "Linux",
+            Self::Armv7LManylinux231 => "Linux",
+            Self::Armv7LManylinux232 => "Linux",
+            Self::Armv7LManylinux233 => "Linux",
+            Self::Armv7LManylinux234 => "Linux",
+            Self::Armv7LManylinux235 => "Linux",
+            Self::Armv7LManylinux236 => "Linux",
+            Self::Armv7LManylinux237 => "Linux",
+            Self::Armv7LManylinux238 => "Linux",
+            Self::Armv7LManylinux239 => "Linux",
+            Self::Armv7LManylinux240 => "Linux",
             Self::Aarch64LinuxAndroid => "Android",
             Self::X8664LinuxAndroid => "Android",
             Self::Wasm32Pyodide2024 => "Emscripten",
@@ -1485,6 +1758,8 @@ impl TargetTriple {
             Self::S390XUnknownLinuxGnu => "",
             Self::Powerpc64LeUnknownLinuxGnu => "",
             Self::LoongArch64UnknownLinuxGnu => "",
+            Self::Armv7UnknownLinuxGnueabihf => "",
+            Self::Armv7UnknownLinuxMusleabihf => "",
             Self::X8664Manylinux2014 => "",
             Self::X8664Manylinux217 => "",
             Self::X8664Manylinux228 => "",
@@ -1542,6 +1817,19 @@ impl TargetTriple {
             Self::LoongArch64Manylinux238 => "",
             Self::LoongArch64Manylinux239 => "",
             Self::LoongArch64Manylinux240 => "",
+            Self::Armv7LManylinux2014 => "",
+            Self::Armv7LManylinux217 => "",
+            Self::Armv7LManylinux228 => "",
+            Self::Armv7LManylinux231 => "",
+            Self::Armv7LManylinux232 => "",
+            Self::Armv7LManylinux233 => "",
+            Self::Armv7LManylinux234 => "",
+            Self::Armv7LManylinux235 => "",
+            Self::Armv7LManylinux236 => "",
+            Self::Armv7LManylinux237 => "",
+            Self::Armv7LManylinux238 => "",
+            Self::Armv7LManylinux239 => "",
+            Self::Armv7LManylinux240 => "",
             Self::Aarch64LinuxAndroid => "",
             Self::X8664LinuxAndroid => "",
             // This is the value Emscripten gives for its version:
@@ -1572,6 +1860,8 @@ impl TargetTriple {
             Self::S390XUnknownLinuxGnu => "",
             Self::Powerpc64LeUnknownLinuxGnu => "",
             Self::LoongArch64UnknownLinuxGnu => "",
+            Self::Armv7UnknownLinuxGnueabihf => "",
+            Self::Armv7UnknownLinuxMusleabihf => "",
             Self::X8664Manylinux2014 => "",
             Self::X8664Manylinux217 => "",
             Self::X8664Manylinux228 => "",
@@ -1629,6 +1919,19 @@ impl TargetTriple {
             Self::LoongArch64Manylinux238 => "",
             Self::LoongArch64Manylinux239 => "",
             Self::LoongArch64Manylinux240 => "",
+            Self::Armv7LManylinux2014 => "",
+            Self::Armv7LManylinux217 => "",
+            Self::Armv7LManylinux228 => "",
+            Self::Armv7LManylinux231 => "",
+            Self::Armv7LManylinux232 => "",
+            Self::Armv7LManylinux233 => "",
+            Self::Armv7LManylinux234 => "",
+            Self::Armv7LManylinux235 => "",
+            Self::Armv7LManylinux236 => "",
+            Self::Armv7LManylinux237 => "",
+            Self::Armv7LManylinux238 => "",
+            Self::Armv7LManylinux239 => "",
+            Self::Armv7LManylinux240 => "",
             Self::Aarch64LinuxAndroid => "",
             Self::X8664LinuxAndroid => "",
             // This is the Emscripten compiler version for Pyodide 2024.
@@ -1660,6 +1963,8 @@ impl TargetTriple {
             Self::S390XUnknownLinuxGnu => "posix",
             Self::Powerpc64LeUnknownLinuxGnu => "posix",
             Self::LoongArch64UnknownLinuxGnu => "posix",
+            Self::Armv7UnknownLinuxGnueabihf => "posix",
+            Self::Armv7UnknownLinuxMusleabihf => "posix",
             Self::X8664Manylinux2014 => "posix",
             Self::X8664Manylinux217 => "posix",
             Self::X8664Manylinux228 => "posix",
@@ -1717,6 +2022,19 @@ impl TargetTriple {
             Self::LoongArch64Manylinux238 => "posix",
             Self::LoongArch64Manylinux239 => "posix",
             Self::LoongArch64Manylinux240 => "posix",
+            Self::Armv7LManylinux2014 => "posix",
+            Self::Armv7LManylinux217 => "posix",
+            Self::Armv7LManylinux228 => "posix",
+            Self::Armv7LManylinux231 => "posix",
+            Self::Armv7LManylinux232 => "posix",
+            Self::Armv7LManylinux233 => "posix",
+            Self::Armv7LManylinux234 => "posix",
+            Self::Armv7LManylinux235 => "posix",
+            Self::Armv7LManylinux236 => "posix",
+            Self::Armv7LManylinux237 => "posix",
+            Self::Armv7LManylinux238 => "posix",
+            Self::Armv7LManylinux239 => "posix",
+            Self::Armv7LManylinux240 => "posix",
             Self::Aarch64LinuxAndroid => "posix",
             Self::X8664LinuxAndroid => "posix",
             Self::Wasm32Pyodide2024 => "posix",
@@ -1744,6 +2062,8 @@ impl TargetTriple {
             Self::S390XUnknownLinuxGnu => "linux",
             Self::Powerpc64LeUnknownLinuxGnu => "linux",
             Self::LoongArch64UnknownLinuxGnu => "linux",
+            Self::Armv7UnknownLinuxGnueabihf => "linux",
+            Self::Armv7UnknownLinuxMusleabihf => "linux",
             Self::X8664Manylinux2014 => "linux",
             Self::X8664Manylinux217 => "linux",
             Self::X8664Manylinux228 => "linux",
@@ -1801,6 +2121,19 @@ impl TargetTriple {
             Self::LoongArch64Manylinux238 => "linux",
             Self::LoongArch64Manylinux239 => "linux",
             Self::LoongArch64Manylinux240 => "linux",
+            Self::Armv7LManylinux2014 => "linux",
+            Self::Armv7LManylinux217 => "linux",
+            Self::Armv7LManylinux228 => "linux",
+            Self::Armv7LManylinux231 => "linux",
+            Self::Armv7LManylinux232 => "linux",
+            Self::Armv7LManylinux233 => "linux",
+            Self::Armv7LManylinux234 => "linux",
+            Self::Armv7LManylinux235 => "linux",
+            Self::Armv7LManylinux236 => "linux",
+            Self::Armv7LManylinux237 => "linux",
+            Self::Armv7LManylinux238 => "linux",
+            Self::Armv7LManylinux239 => "linux",
+            Self::Armv7LManylinux240 => "linux",
             Self::Aarch64LinuxAndroid => "android",
             Self::X8664LinuxAndroid => "android",
             Self::Wasm32Pyodide2024 => "emscripten",
@@ -1828,6 +2161,8 @@ impl TargetTriple {
             Self::S390XUnknownLinuxGnu => true,
             Self::Powerpc64LeUnknownLinuxGnu => true,
             Self::LoongArch64UnknownLinuxGnu => true,
+            Self::Armv7UnknownLinuxGnueabihf => true,
+            Self::Armv7UnknownLinuxMusleabihf => true,
             Self::X8664Manylinux2014 => true,
             Self::X8664Manylinux217 => true,
             Self::X8664Manylinux228 => true,
@@ -1885,6 +2220,19 @@ impl TargetTriple {
             Self::LoongArch64Manylinux238 => true,
             Self::LoongArch64Manylinux239 => true,
             Self::LoongArch64Manylinux240 => true,
+            Self::Armv7LManylinux2014 => true,
+            Self::Armv7LManylinux217 => true,
+            Self::Armv7LManylinux228 => true,
+            Self::Armv7LManylinux231 => true,
+            Self::Armv7LManylinux232 => true,
+            Self::Armv7LManylinux233 => true,
+            Self::Armv7LManylinux234 => true,
+            Self::Armv7LManylinux235 => true,
+            Self::Armv7LManylinux236 => true,
+            Self::Armv7LManylinux237 => true,
+            Self::Armv7LManylinux238 => true,
+            Self::Armv7LManylinux239 => true,
+            Self::Armv7LManylinux240 => true,
             Self::Aarch64LinuxAndroid => false,
             Self::X8664LinuxAndroid => false,
             Self::Wasm32Pyodide2024 => false,
@@ -1947,4 +2295,151 @@ fn android_api_level() -> Option<u16> {
     let api_level = api_level_str.parse::<u16>().ok()?;
 
     Some(api_level)
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::Result;
+    #[cfg(feature = "clap")]
+    use clap::ValueEnum;
+
+    use uv_pep508::MarkerEnvironmentBuilder;
+
+    use super::{Arch, MarkerEnvironment, Os, TargetTriple};
+
+    #[test]
+    fn armv7_targets() -> Result<()> {
+        let base = MarkerEnvironment::try_from(MarkerEnvironmentBuilder {
+            implementation_name: "cpython",
+            implementation_version: "3.12.0",
+            os_name: "nt",
+            platform_machine: "AMD64",
+            platform_python_implementation: "CPython",
+            platform_release: "10",
+            platform_system: "Windows",
+            platform_version: "10.0.0",
+            python_full_version: "3.12.0",
+            python_version: "3.12",
+            sys_platform: "win32",
+        })?;
+        let manylinux = |minor| Os::Manylinux { major: 2, minor };
+        for (target, name, alias, os) in [
+            (
+                TargetTriple::Armv7UnknownLinuxGnueabihf,
+                "armv7-unknown-linux-gnueabihf",
+                None,
+                manylinux(28),
+            ),
+            (
+                TargetTriple::Armv7UnknownLinuxMusleabihf,
+                "armv7-unknown-linux-musleabihf",
+                None,
+                Os::Musllinux { major: 1, minor: 2 },
+            ),
+            (
+                TargetTriple::Armv7LManylinux2014,
+                "armv7l-manylinux2014",
+                Some("manylinux2014_armv7l"),
+                manylinux(17),
+            ),
+            (
+                TargetTriple::Armv7LManylinux217,
+                "armv7l-manylinux_2_17",
+                Some("manylinux_2_17_armv7l"),
+                manylinux(17),
+            ),
+            (
+                TargetTriple::Armv7LManylinux228,
+                "armv7l-manylinux_2_28",
+                Some("manylinux_2_28_armv7l"),
+                manylinux(28),
+            ),
+            (
+                TargetTriple::Armv7LManylinux231,
+                "armv7l-manylinux_2_31",
+                Some("manylinux_2_31_armv7l"),
+                manylinux(31),
+            ),
+            (
+                TargetTriple::Armv7LManylinux232,
+                "armv7l-manylinux_2_32",
+                Some("manylinux_2_32_armv7l"),
+                manylinux(32),
+            ),
+            (
+                TargetTriple::Armv7LManylinux233,
+                "armv7l-manylinux_2_33",
+                Some("manylinux_2_33_armv7l"),
+                manylinux(33),
+            ),
+            (
+                TargetTriple::Armv7LManylinux234,
+                "armv7l-manylinux_2_34",
+                Some("manylinux_2_34_armv7l"),
+                manylinux(34),
+            ),
+            (
+                TargetTriple::Armv7LManylinux235,
+                "armv7l-manylinux_2_35",
+                Some("manylinux_2_35_armv7l"),
+                manylinux(35),
+            ),
+            (
+                TargetTriple::Armv7LManylinux236,
+                "armv7l-manylinux_2_36",
+                Some("manylinux_2_36_armv7l"),
+                manylinux(36),
+            ),
+            (
+                TargetTriple::Armv7LManylinux237,
+                "armv7l-manylinux_2_37",
+                Some("manylinux_2_37_armv7l"),
+                manylinux(37),
+            ),
+            (
+                TargetTriple::Armv7LManylinux238,
+                "armv7l-manylinux_2_38",
+                Some("manylinux_2_38_armv7l"),
+                manylinux(38),
+            ),
+            (
+                TargetTriple::Armv7LManylinux239,
+                "armv7l-manylinux_2_39",
+                Some("manylinux_2_39_armv7l"),
+                manylinux(39),
+            ),
+            (
+                TargetTriple::Armv7LManylinux240,
+                "armv7l-manylinux_2_40",
+                Some("manylinux_2_40_armv7l"),
+                manylinux(40),
+            ),
+        ] {
+            for value in std::iter::once(name).chain(alias) {
+                assert_eq!(
+                    serde_json::from_str::<TargetTriple>(&format!("\"{value}\""))?,
+                    target
+                );
+                #[cfg(feature = "clap")]
+                assert_eq!(
+                    TargetTriple::from_str(value, false).map_err(anyhow::Error::msg)?,
+                    target
+                );
+            }
+
+            let platform = target.platform();
+            assert_eq!(platform.arch(), Arch::Armv7L);
+            assert_eq!(platform.os(), &os);
+            let markers = target.markers(base.clone());
+            assert_eq!(markers.platform_machine(), "armv7l");
+            assert_eq!(markers.sys_platform(), "linux");
+            assert_eq!(markers.os_name(), "posix");
+            assert_eq!(markers.platform_system(), "Linux");
+            assert_eq!(markers.platform_release(), "");
+            assert_eq!(target.platform_version(), "");
+            assert_eq!(markers.python_version(), base.python_version());
+            assert!(target.manylinux_compatible());
+        }
+        Ok(())
+    }
 }
