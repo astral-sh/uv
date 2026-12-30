@@ -170,6 +170,21 @@ pub async fn sync(
         None
     };
 
+    // Validate `--package` against discovered manifests and the lockfile before creating an
+    // environment, while still allowing members whose `pyproject.toml` is missing on disk.
+    if let SyncTarget::Manifest(SyncManifest::Project(project)) = &target
+        && let Some(lock) = &frozen_lock
+    {
+        for name in &package {
+            if !(project.workspace().packages().contains_key(name)
+                || lock.members().contains(name)
+                || lock.members().is_empty() && lock.root().is_some_and(|root| root.name() == name))
+            {
+                return Err(anyhow::anyhow!("Package `{name}` not found in workspace"));
+            }
+        }
+    }
+
     let locked_default_groups = match (&frozen_lock, package.as_slice()) {
         (Some(lock), [name]) => lock.member_default_groups(name),
         _ => None,

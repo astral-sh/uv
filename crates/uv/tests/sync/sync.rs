@@ -8054,7 +8054,7 @@ fn no_install_workspace() -> Result<()> {
     uv_snapshot!(context.filters(), context.sync().arg("--package").arg("fake").arg("--no-install-workspace").arg("--frozen"), @"
     exit_code: 2 (failure)
     ----- stderr -----
-    error: Could not find root package `fake`
+    error: Package `fake` not found in workspace
     ");
 
     // Even if `--all-packages` is used.
@@ -20512,5 +20512,92 @@ fn project_build_hashes_locked_script_run_with_no_sync() -> Result<()> {
     package
         .child("backend-executed")
         .assert(predicate::path::missing());
+    Ok(())
+}
+
+/// Reject non-workspace dependencies passed to `uv sync --frozen --package` before creating a
+/// virtual environment.
+#[test]
+fn sync_frozen_non_workspace_package() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+            [project]
+            name = "foo"
+            version = "0.1.0"
+            requires-python = ">=3.12"
+            dependencies = [
+                "dep>=2 ; sys_platform == 'darwin'",
+                "dep<2 ; sys_platform != 'darwin'",
+                "single==1.0.0",
+            ]
+        "#})?;
+
+    context.temp_dir.child("uv.lock").write_str(indoc! {r#"
+            version = 1
+            revision = 5
+            requires-python = ">=3.12"
+            resolution-markers = [
+                "sys_platform == 'darwin'",
+                "sys_platform != 'darwin'",
+            ]
+
+            [[package]]
+            name = "dep"
+            version = "1.0.0"
+            source = { registry = "https://pypi.org/simple" }
+            resolution-markers = ["sys_platform != 'darwin'"]
+
+            [[package]]
+            name = "dep"
+            version = "2.0.0"
+            source = { registry = "https://pypi.org/simple" }
+            resolution-markers = ["sys_platform == 'darwin'"]
+
+            [[package]]
+            name = "foo"
+            version = "0.1.0"
+            source = { virtual = "." }
+            dependencies = [
+                { name = "dep", version = "1.0.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'darwin'" },
+                { name = "dep", version = "2.0.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform == 'darwin'" },
+                { name = "single" },
+            ]
+
+            [package.metadata]
+            requires-dist = [
+                { name = "dep", specifier = ">=2", marker = "sys_platform == 'darwin'" },
+                { name = "dep", specifier = "<2", marker = "sys_platform != 'darwin'" },
+                { name = "single", specifier = "==1.0.0" },
+            ]
+
+            [[package]]
+            name = "single"
+            version = "1.0.0"
+            source = { registry = "https://pypi.org/simple" }
+        "#})?;
+
+    // Remove the pre-created test environment so we can assert `sync` does not create `.venv`.
+    fs_err::remove_dir_all(&context.venv)?;
+
+    // A forked dependency must not report "Found multiple packages matching".
+    uv_snapshot!(context.filters(), context.sync().args(["--package", "dep", "--frozen"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Package `dep` not found in workspace
+    ");
+
+    // An unforked dependency must not be treated as a workspace root.
+    uv_snapshot!(context.filters(), context.sync().args(["--package", "single", "--frozen"]), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Package `single` not found in workspace
+    ");
+
+    // Validation must run before creating `.venv`.
+    context.venv.assert(predicate::path::missing());
     Ok(())
 }
