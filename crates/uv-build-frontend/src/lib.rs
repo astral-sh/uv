@@ -9,8 +9,10 @@ use std::borrow::Cow;
 use std::ffi::OsString;
 use std::fmt::Formatter;
 use std::fmt::Write;
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::ExitStatus;
 use std::str::FromStr;
 use std::sync::{Arc, LazyLock};
@@ -286,6 +288,15 @@ pub struct SourceBuild {
     runner: PythonRunner,
 }
 
+/// Construct and heap-allocate a future in a non-inlined frame so large child futures do not
+/// inflate the caller's stack frame across `.await` points during nested source builds.
+#[inline(never)]
+fn box_future<'a, F: Future + 'a>(
+    f: impl FnOnce() -> F,
+) -> Pin<Box<dyn Future<Output = F::Output> + 'a>> {
+    Box::pin(f())
+}
+
 impl SourceBuild {
     /// Create a virtual environment in which to build a source distribution, extracting the
     /// contents from an archive if necessary.
@@ -323,17 +334,19 @@ impl SourceBuild {
         };
 
         // Check if we have a PEP 517 build backend.
-        let (pep517_backend, project) = Self::extract_pep517_backend(
-            &source_tree,
-            install_path,
-            fallback_package_name,
-            locations,
-            &no_sources,
-            stop_discovery_at,
-            build_context.cache(),
-            workspace_cache,
-            credentials_cache,
-        )
+        let (pep517_backend, project) = box_future(|| {
+            Self::extract_pep517_backend(
+                &source_tree,
+                install_path,
+                fallback_package_name,
+                locations,
+                &no_sources,
+                stop_discovery_at,
+                build_context.cache(),
+                workspace_cache,
+                credentials_cache,
+            )
+        })
         .await
         .map_err(|err| *err)?;
 
@@ -400,17 +413,18 @@ impl SourceBuild {
                 "`build-system.requires` and `extra-build-dependencies`"
             };
 
-            let resolved_requirements = Self::get_resolved_requirements(
-                build_context,
-                source_build_context.clone(),
-                &pep517_backend,
-                &extra_build_dependencies,
-                build_stack,
-            )
+            let resolved_requirements = box_future(|| {
+                Self::get_resolved_requirements(
+                    build_context,
+                    source_build_context.clone(),
+                    &pep517_backend,
+                    &extra_build_dependencies,
+                    build_stack,
+                )
+            })
             .await?;
 
-            build_context
-                .install(&resolved_requirements, &venv, build_stack)
+            box_future(|| build_context.install(&resolved_requirements, &venv, build_stack))
                 .await
                 .map_err(|err| Error::RequirementsInstall(dependency_sources, err.into()))?;
             Some(resolved_requirements)
@@ -456,31 +470,33 @@ impl SourceBuild {
         if let Some(resolved_requirements) = resolved_requirements {
             debug!("Creating PEP 517 build environment");
 
-            let extra_requires = get_pep517_build_requirements(
-                &runner,
-                &source_tree,
-                install_path,
-                &venv,
-                &pep517_backend,
-                build_context.cache(),
-                build_context
-                    .source_tree_editable_policy()
-                    .workspace_member_editable(None),
-                package_name.as_ref(),
-                package_version.as_ref(),
-                version_id,
-                locations,
-                no_sources,
-                stop_discovery_at,
-                workspace_cache,
-                build_kind,
-                level,
-                &config_settings,
-                &environment_variables,
-                &modified_path,
-                &temp_dir,
-                credentials_cache,
-            )
+            let extra_requires = box_future(|| {
+                get_pep517_build_requirements(
+                    &runner,
+                    &source_tree,
+                    install_path,
+                    &venv,
+                    &pep517_backend,
+                    build_context.cache(),
+                    build_context
+                        .source_tree_editable_policy()
+                        .workspace_member_editable(None),
+                    package_name.as_ref(),
+                    package_version.as_ref(),
+                    version_id,
+                    locations,
+                    no_sources,
+                    stop_discovery_at,
+                    workspace_cache,
+                    build_kind,
+                    level,
+                    &config_settings,
+                    &environment_variables,
+                    &modified_path,
+                    &temp_dir,
+                    credentials_cache,
+                )
+            })
             .await?;
             // Some packages (such as tqdm 4.66.1) list only extra requires that have already been part of
             // the pyproject.toml requires (in this case, `wheel`). We can skip doing the whole resolution
@@ -497,22 +513,19 @@ impl SourceBuild {
                     .cloned()
                     .chain(extra_requires)
                     .collect();
-                let resolution = build_context
-                    .resolve(
+                let resolution = box_future(|| {
+                    build_context.resolve(
                         &requirements,
                         Some(resolved_requirements.hasher()),
                         build_stack,
                     )
-                    .await
-                    .map_err(|err| {
-                        Error::RequirementsResolve(
-                            "`build-system.requires`",
-                            AnyErrorBuild::from(err),
-                        )
-                    })?;
+                })
+                .await
+                .map_err(|err| {
+                    Error::RequirementsResolve("`build-system.requires`", AnyErrorBuild::from(err))
+                })?;
 
-                build_context
-                    .install(&resolution, &venv, build_stack)
+                box_future(|| build_context.install(&resolution, &venv, build_stack))
                     .await
                     .map_err(|err| {
                         Error::RequirementsInstall(
@@ -638,12 +651,11 @@ impl SourceBuild {
                 if let Some(resolved_requirements) = &*resolution {
                     resolved_requirements.clone()
                 } else {
-                    let resolved_requirements = build_context
-                        .resolve(&DEFAULT_BACKEND.requirements, None, build_stack)
-                        .await
-                        .map_err(|err| {
-                            Error::RequirementsResolve("`setup.py` build", err.into())
-                        })?;
+                    let resolved_requirements = box_future(|| {
+                        build_context.resolve(&DEFAULT_BACKEND.requirements, None, build_stack)
+                    })
+                    .await
+                    .map_err(|err| Error::RequirementsResolve("`setup.py` build", err.into()))?;
                     *resolution = Some(resolved_requirements.clone());
                     resolved_requirements
                 }
@@ -663,8 +675,7 @@ impl SourceBuild {
                         "`build-system.requires` and `extra-build-dependencies`",
                     )
                 };
-                build_context
-                    .resolve(&requirements, None, build_stack)
+                box_future(|| build_context.resolve(&requirements, None, build_stack))
                     .await
                     .map_err(|err| Error::RequirementsResolve(dependency_sources, err.into()))?
             },

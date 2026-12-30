@@ -9,10 +9,14 @@
 #![expect(clippy::redundant_closure_for_method_calls)]
 
 use std::borrow::Cow;
+use std::future::Future;
 use std::ops::Bound;
 use std::path::Path;
+use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
+
+use crate::distribution_database::box_future;
 
 use fs_err::tokio as fs;
 use futures::{FutureExt, TryStreamExt};
@@ -277,16 +281,16 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         }
     }
 
-    /// Download and build a [`SourceDist`].
-    pub(crate) async fn download_and_build(
-        &self,
-        source: &BuildableSource<'_>,
-        tags: &Tags,
-        hashes: ExpectedHashes<'_>,
-        client: &ManagedClient<'_>,
-    ) -> Result<BuiltWheelMetadata, Error> {
-        let built_wheel_metadata = match &source {
-            BuildableSource::Dist(SourceDist::Registry(dist)) => {
+        /// Download and build a [`SourceDist`].
+    pub(crate) fn download_and_build<'data>(
+        &'data self,
+        source: &'data BuildableSource<'data>,
+        tags: &'data Tags,
+        hashes: ExpectedHashes<'data>,
+        client: &'data ManagedClient<'data>,
+    ) -> Pin<Box<dyn Future<Output = Result<BuiltWheelMetadata, Error>> + 'data>> {
+        match source {
+            BuildableSource::Dist(SourceDist::Registry(dist)) => box_future(move || async move {
                 let request = RegistryArtifactRequest::new(
                     &dist.index,
                     &dist.file.location,
@@ -308,161 +312,140 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                         .url
                         .to_file_path()
                         .map_err(|()| Error::NonFileUrl(request.url.clone()))?;
-                    return self
-                        .archive(
-                            source,
-                            &PathSourceUrl {
-                                url: &request.url,
-                                path: Cow::Owned(path),
-                                ext: dist.ext,
-                            },
-                            &cache_shard,
-                            tags,
-                            hashes,
-                        )
-                        .boxed_local()
-                        .await;
+                    let path_source = PathSourceUrl {
+                        url: &request.url,
+                        path: Cow::Owned(path),
+                        ext: dist.ext,
+                    };
+                    return box_future(|| {
+                        self.archive(source, &path_source, &cache_shard, tags, hashes)
+                    })
+                    .await;
                 }
 
-                self.url(
-                    source,
-                    &request.url,
-                    Some(request.index),
-                    &cache_shard,
-                    None,
-                    dist.ext,
-                    tags,
-                    ArtifactHashPolicy::for_registry(
-                        hashes,
-                        request.is_proxy,
-                        dist.file.hashes.as_slice(),
-                    ),
-                    client,
-                )
-                .boxed_local()
-                .await?
-            }
-            BuildableSource::Dist(SourceDist::DirectUrl(dist)) => {
+                let hash_policy = ArtifactHashPolicy::for_registry(
+                    hashes,
+                    request.is_proxy,
+                    dist.file.hashes.as_slice(),
+                );
+                box_future(|| {
+                    self.url(
+                        source,
+                        &request.url,
+                        Some(request.index),
+                        &cache_shard,
+                        None,
+                        dist.ext,
+                        tags,
+                        hash_policy,
+                        client,
+                    )
+                })
+                .await
+            }),
+            BuildableSource::Dist(SourceDist::DirectUrl(dist)) => box_future(move || async move {
                 // For direct URLs, cache directly under the hash of the URL itself.
                 let cache_shard = self.build_context.cache().shard(
                     CacheBucket::SourceDistributions,
                     WheelCache::Url(&dist.url).root(),
                 );
 
-                self.url(
-                    source,
-                    &dist.url,
-                    None,
-                    &cache_shard,
-                    dist.subdirectory.as_deref(),
-                    dist.ext,
-                    tags,
-                    ArtifactHashPolicy::required(hashes),
-                    client,
-                )
-                .boxed_local()
-                .await?
-            }
+                let hash_policy = ArtifactHashPolicy::required(hashes);
+                box_future(|| {
+                    self.url(
+                        source,
+                        &dist.url,
+                        None,
+                        &cache_shard,
+                        dist.subdirectory.as_deref(),
+                        dist.ext,
+                        tags,
+                        hash_policy,
+                        client,
+                    )
+                })
+                .await
+            }),
             BuildableSource::Dist(SourceDist::GitDirectory(dist)) => {
-                self.git_source_tree(
-                    source,
-                    &GitDirectorySourceUrl::from(dist),
-                    tags,
-                    hashes,
-                    client,
-                )
-                .boxed_local()
-                .await?
+                box_future(move || async move {
+                    let resource = GitDirectorySourceUrl::from(dist);
+                    box_future(|| self.git_source_tree(source, &resource, tags, hashes, client))
+                        .await
+                })
             }
-            BuildableSource::Dist(SourceDist::GitPath(dist)) => {
-                self.git_archive(source, &GitPathSourceUrl::from(dist), tags, hashes, client)
-                    .boxed_local()
-                    .await?
-            }
-            BuildableSource::Dist(SourceDist::Directory(dist)) => {
-                self.source_tree(
-                    LocalSourceTree::new(source, &DirectorySourceUrl::from(dist), &hashes)?,
-                    tags,
-                )
-                .boxed_local()
-                .await?
-            }
-            BuildableSource::Dist(SourceDist::Path(dist)) => {
+            BuildableSource::Dist(SourceDist::GitPath(dist)) => box_future(move || async move {
+                let resource = GitPathSourceUrl::from(dist);
+                box_future(|| self.git_archive(source, &resource, tags, hashes, client)).await
+            }),
+            BuildableSource::Dist(SourceDist::Directory(dist)) => box_future(move || async move {
+                let resource = DirectorySourceUrl::from(dist);
+                let tree = LocalSourceTree::new(source, &resource, &hashes)?;
+                box_future(|| self.source_tree(tree, tags)).await
+            }),
+            BuildableSource::Dist(SourceDist::Path(dist)) => box_future(move || async move {
                 let cache_shard = self.build_context.cache().shard(
                     CacheBucket::SourceDistributions,
                     WheelCache::Path(&dist.url).root(),
                 );
-                self.archive(
-                    source,
-                    &PathSourceUrl::from(dist),
-                    &cache_shard,
-                    tags,
-                    hashes,
-                )
-                .boxed_local()
-                .await?
-            }
-            BuildableSource::Url(SourceUrl::Direct(resource)) => {
+                let resource = PathSourceUrl::from(dist);
+                box_future(|| self.archive(source, &resource, &cache_shard, tags, hashes)).await
+            }),
+            BuildableSource::Url(SourceUrl::Direct(resource)) => box_future(move || async move {
                 // For direct URLs, cache directly under the hash of the URL itself.
                 let cache_shard = self.build_context.cache().shard(
                     CacheBucket::SourceDistributions,
                     WheelCache::Url(resource.url).root(),
                 );
 
-                self.url(
-                    source,
-                    resource.url,
-                    None,
-                    &cache_shard,
-                    resource.subdirectory,
-                    resource.ext,
-                    tags,
-                    ArtifactHashPolicy::required(hashes),
-                    client,
-                )
-                .boxed_local()
-                .await?
-            }
+                let hash_policy = ArtifactHashPolicy::required(hashes);
+                box_future(|| {
+                    self.url(
+                        source,
+                        resource.url,
+                        None,
+                        &cache_shard,
+                        resource.subdirectory,
+                        resource.ext,
+                        tags,
+                        hash_policy,
+                        client,
+                    )
+                })
+                .await
+            }),
             BuildableSource::Url(SourceUrl::GitDirectory(resource)) => {
-                self.git_source_tree(source, resource, tags, hashes, client)
-                    .boxed_local()
-                    .await?
+                box_future(move || self.git_source_tree(source, resource, tags, hashes, client))
             }
             BuildableSource::Url(SourceUrl::GitPath(resource)) => {
-                self.git_archive(source, resource, tags, hashes, client)
-                    .boxed_local()
-                    .await?
+                box_future(move || self.git_archive(source, resource, tags, hashes, client))
             }
             BuildableSource::Url(SourceUrl::Directory(resource)) => {
-                self.source_tree(LocalSourceTree::new(source, resource, &hashes)?, tags)
-                    .boxed_local()
-                    .await?
+                box_future(move || async move {
+                    let tree = LocalSourceTree::new(source, resource, &hashes)?;
+                    box_future(|| self.source_tree(tree, tags)).await
+                })
             }
-            BuildableSource::Url(SourceUrl::Path(resource)) => {
+            BuildableSource::Url(SourceUrl::Path(resource)) => box_future(move || async move {
                 let cache_shard = self.build_context.cache().shard(
                     CacheBucket::SourceDistributions,
                     WheelCache::Path(resource.url).root(),
                 );
-                self.archive(source, resource, &cache_shard, tags, hashes)
-                    .boxed_local()
-                    .await?
-            }
-        };
-
-        Ok(built_wheel_metadata)
+                box_future(|| self.archive(source, resource, &cache_shard, tags, hashes)).await
+            }),
+        }
     }
 
     /// Download a [`SourceDist`] and determine its metadata. This typically involves building the
     /// source distribution into a wheel; however, some build backends support determining the
     /// metadata without building the source distribution.
-    pub(crate) async fn download_and_build_metadata(
-        &self,
-        source: &BuildableSource<'_>,
-        hashes: ExpectedHashes<'_>,
-        client: &ManagedClient<'_>,
-    ) -> Result<ArchiveMetadata, Error> {
-        let metadata = match &source {
-            BuildableSource::Dist(SourceDist::Registry(dist)) => {
+    pub(crate) fn download_and_build_metadata<'data>(
+        &'data self,
+        source: &'data BuildableSource<'data>,
+        hashes: ExpectedHashes<'data>,
+        client: &'data ManagedClient<'data>,
+    ) -> Pin<Box<dyn Future<Output = Result<ArchiveMetadata, Error>> + 'data>> {
+        match source {
+            BuildableSource::Dist(SourceDist::Registry(dist)) => box_future(move || async move {
                 let request = RegistryArtifactRequest::new(
                     &dist.index,
                     &dist.file.location,
@@ -483,112 +466,116 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                         .url
                         .to_file_path()
                         .map_err(|()| Error::NonFileUrl(request.url.clone()))?;
-                    return self
-                        .archive_metadata(
-                            source,
-                            &PathSourceUrl {
-                                url: &request.url,
-                                path: Cow::Owned(path),
-                                ext: dist.ext,
-                            },
-                            &cache_shard,
-                            hashes,
-                        )
-                        .boxed_local()
-                        .await;
+                    let path_source = PathSourceUrl {
+                        url: &request.url,
+                        path: Cow::Owned(path),
+                        ext: dist.ext,
+                    };
+                    return box_future(|| {
+                        self.archive_metadata(source, &path_source, &cache_shard, hashes)
+                    })
+                    .await;
                 }
 
-                self.url_metadata(
-                    source,
-                    &request.url,
-                    Some(request.index),
-                    &cache_shard,
-                    None,
-                    dist.ext,
-                    ArtifactHashPolicy::for_registry(
-                        hashes,
-                        request.is_proxy,
-                        dist.file.hashes.as_slice(),
-                    ),
-                    client,
-                )
-                .boxed_local()
-                .await?
-            }
-            BuildableSource::Dist(SourceDist::DirectUrl(dist)) => {
+                let hash_policy = ArtifactHashPolicy::for_registry(
+                    hashes,
+                    request.is_proxy,
+                    dist.file.hashes.as_slice(),
+                );
+                box_future(|| {
+                    self.url_metadata(
+                        source,
+                        &request.url,
+                        Some(request.index),
+                        &cache_shard,
+                        None,
+                        dist.ext,
+                        hash_policy,
+                        client,
+                    )
+                })
+                .await
+            }),
+            BuildableSource::Dist(SourceDist::DirectUrl(dist)) => box_future(move || async move {
                 // For direct URLs, cache directly under the hash of the URL itself.
                 let cache_shard = self.build_context.cache().shard(
                     CacheBucket::SourceDistributions,
                     WheelCache::Url(&dist.url).root(),
                 );
 
-                self.url_metadata(
-                    source,
-                    &dist.url,
-                    None,
-                    &cache_shard,
-                    dist.subdirectory.as_deref(),
-                    dist.ext,
-                    ArtifactHashPolicy::required(hashes),
-                    client,
-                )
-                .boxed_local()
-                .await?
-            }
+                let hash_policy = ArtifactHashPolicy::required(hashes);
+                box_future(|| {
+                    self.url_metadata(
+                        source,
+                        &dist.url,
+                        None,
+                        &cache_shard,
+                        dist.subdirectory.as_deref(),
+                        dist.ext,
+                        hash_policy,
+                        client,
+                    )
+                })
+                .await
+            }),
             BuildableSource::Dist(SourceDist::GitDirectory(dist)) => {
-                self.git_source_tree_metadata(
-                    source,
-                    &GitDirectorySourceUrl::from(dist),
-                    hashes,
-                    client,
-                    client.unmanaged.credentials_cache(),
-                )
-                .boxed_local()
-                .await?
+                box_future(move || async move {
+                    let resource = GitDirectorySourceUrl::from(dist);
+                    box_future(|| {
+                        self.git_source_tree_metadata(
+                            source,
+                            &resource,
+                            hashes,
+                            client,
+                            client.unmanaged.credentials_cache(),
+                        )
+                    })
+                    .await
+                })
             }
-            BuildableSource::Dist(SourceDist::GitPath(dist)) => {
-                self.git_archive_metadata(source, &GitPathSourceUrl::from(dist), hashes, client)
-                    .boxed_local()
-                    .await?
-            }
-            BuildableSource::Dist(SourceDist::Directory(dist)) => {
-                self.source_tree_metadata(
-                    LocalSourceTree::new(source, &DirectorySourceUrl::from(dist), &hashes)?,
-                    client.unmanaged.credentials_cache(),
-                )
-                .boxed_local()
-                .await?
-            }
-            BuildableSource::Dist(SourceDist::Path(dist)) => {
+            BuildableSource::Dist(SourceDist::GitPath(dist)) => box_future(move || async move {
+                let resource = GitPathSourceUrl::from(dist);
+                box_future(|| self.git_archive_metadata(source, &resource, hashes, client)).await
+            }),
+            BuildableSource::Dist(SourceDist::Directory(dist)) => box_future(move || async move {
+                let resource = DirectorySourceUrl::from(dist);
+                let tree = LocalSourceTree::new(source, &resource, &hashes)?;
+                box_future(|| {
+                    self.source_tree_metadata(tree, client.unmanaged.credentials_cache())
+                })
+                .await
+            }),
+            BuildableSource::Dist(SourceDist::Path(dist)) => box_future(move || async move {
                 let cache_shard = self.build_context.cache().shard(
                     CacheBucket::SourceDistributions,
                     WheelCache::Path(&dist.url).root(),
                 );
-                self.archive_metadata(source, &PathSourceUrl::from(dist), &cache_shard, hashes)
-                    .boxed_local()
-                    .await?
-            }
-            BuildableSource::Url(SourceUrl::Direct(resource)) => {
+                let resource = PathSourceUrl::from(dist);
+                box_future(|| self.archive_metadata(source, &resource, &cache_shard, hashes)).await
+            }),
+            BuildableSource::Url(SourceUrl::Direct(resource)) => box_future(move || async move {
                 // For direct URLs, cache directly under the hash of the URL itself.
                 let cache_shard = self.build_context.cache().shard(
                     CacheBucket::SourceDistributions,
                     WheelCache::Url(resource.url).root(),
                 );
 
-                self.url_metadata(
-                    source,
-                    resource.url,
-                    None,
-                    &cache_shard,
-                    resource.subdirectory,
-                    resource.ext,
-                    ArtifactHashPolicy::required(hashes),
-                    client,
-                )
-                .boxed_local()
-                .await?
-            }
-            BuildableSource::Url(SourceUrl::GitDirectory(resource)) => {
+                let hash_policy = ArtifactHashPolicy::required(hashes);
+                box_future(|| {
+                    self.url_metadata(
+                        source,
+                        resource.url,
+                        None,
+                        &cache_shard,
+                        resource.subdirectory,
+                        resource.ext,
+                        hash_policy,
+                        client,
+                    )
+                })
+                .await
+            }),
+            BuildableSource::Url(SourceUrl::GitDirectory(resource)) => box_future(move || {
                 self.git_source_tree_metadata(
                     source,
                     resource,
@@ -596,34 +583,27 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                     client,
                     client.unmanaged.credentials_cache(),
                 )
-                .boxed_local()
-                .await?
-            }
+            }),
             BuildableSource::Url(SourceUrl::GitPath(resource)) => {
-                self.git_archive_metadata(source, resource, hashes, client)
-                    .boxed_local()
-                    .await?
+                box_future(move || self.git_archive_metadata(source, resource, hashes, client))
             }
             BuildableSource::Url(SourceUrl::Directory(resource)) => {
-                self.source_tree_metadata(
-                    LocalSourceTree::new(source, resource, &hashes)?,
-                    client.unmanaged.credentials_cache(),
-                )
-                .boxed_local()
-                .await?
+                box_future(move || async move {
+                    let tree = LocalSourceTree::new(source, resource, &hashes)?;
+                    box_future(|| {
+                        self.source_tree_metadata(tree, client.unmanaged.credentials_cache())
+                    })
+                    .await
+                })
             }
-            BuildableSource::Url(SourceUrl::Path(resource)) => {
+            BuildableSource::Url(SourceUrl::Path(resource)) => box_future(move || async move {
                 let cache_shard = self.build_context.cache().shard(
                     CacheBucket::SourceDistributions,
                     WheelCache::Path(resource.url).root(),
                 );
-                self.archive_metadata(source, resource, &cache_shard, hashes)
-                    .boxed_local()
-                    .await?
-            }
-        };
-
-        Ok(metadata)
+                box_future(|| self.archive_metadata(source, resource, &cache_shard, hashes)).await
+            }),
+        }
     }
 
     /// Determine the [`ConfigSettings`] for the given package name.
@@ -749,15 +729,16 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             .map(|reporter| reporter.on_build_start(source));
 
         // Build the source distribution.
-        let (disk_filename, wheel_filename, metadata) = self
-            .build_distribution(
+        let (disk_filename, wheel_filename, metadata) = box_future(|| {
+            self.build_distribution(
                 source,
                 source_dist_entry.path(),
                 subdirectory,
                 &cache_shard,
                 NoSources::None,
             )
-            .await?;
+        })
+        .await?;
 
         if let Some(task) = task {
             if let Some(reporter) = self.reporter.as_ref() {
@@ -1077,15 +1058,16 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             .as_ref()
             .map(|reporter| reporter.on_build_start(source));
 
-        let (disk_filename, filename, metadata) = self
-            .build_distribution(
+        let (disk_filename, filename, metadata) = box_future(|| {
+            self.build_distribution(
                 source,
                 source_entry.path(),
                 None,
                 &cache_shard,
                 NoSources::None,
             )
-            .await?;
+        })
+        .await?;
 
         if let Some(task) = task {
             if let Some(reporter) = self.reporter.as_ref() {
@@ -1306,15 +1288,16 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             .as_ref()
             .map(|reporter| reporter.on_build_start(source));
 
-        let (disk_filename, filename, metadata) = self
-            .build_distribution(
+        let (disk_filename, filename, metadata) = box_future(|| {
+            self.build_distribution(
                 source,
                 tree.path(),
                 None,
                 &cache_shard,
                 self.build_context.sources().clone(),
             )
-            .await?;
+        })
+        .await?;
 
         if let Some(task) = task {
             if let Some(reporter) = self.reporter.as_ref() {
@@ -1447,15 +1430,15 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         }
 
         // If the backend supports `prepare_metadata_for_build_wheel`, use it.
-        if let Some(metadata) = self
-            .build_metadata(
+        if let Some(metadata) = box_future(|| {
+            self.build_metadata(
                 source,
                 tree.path(),
                 None,
                 self.build_context.sources().clone(),
             )
-            .boxed_local()
-            .await?
+        })
+        .await?
         {
             // Store the metadata.
             fs::create_dir_all(metadata_entry.dir())
@@ -1476,17 +1459,19 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             };
 
             return Ok(ArchiveMetadata::from(
-                Metadata::from_workspace(
-                    metadata,
-                    tree.path(),
-                    None,
-                    self.build_context.locations(),
-                    self.build_context.sources().clone(),
-                    editable,
-                    self.build_context.cache(),
-                    self.build_context.workspace_cache(),
-                    credentials_cache,
-                )
+                box_future(|| {
+                    Metadata::from_workspace(
+                        metadata,
+                        tree.path(),
+                        None,
+                        self.build_context.locations(),
+                        self.build_context.sources().clone(),
+                        editable,
+                        self.build_context.cache(),
+                        self.build_context.workspace_cache(),
+                        credentials_cache,
+                    )
+                })
                 .await?,
             ));
         }
@@ -1497,15 +1482,16 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             .as_ref()
             .map(|reporter| reporter.on_build_start(source));
 
-        let (_disk_filename, _filename, metadata) = self
-            .build_distribution(
+        let (_disk_filename, _filename, metadata) = box_future(|| {
+            self.build_distribution(
                 source,
                 tree.path(),
                 None,
                 &cache_shard,
                 self.build_context.sources().clone(),
             )
-            .await?;
+        })
+        .await?;
 
         if let Some(task) = task {
             if let Some(reporter) = self.reporter.as_ref() {
@@ -1751,15 +1737,16 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             .as_ref()
             .map(|reporter| reporter.on_build_start(source));
 
-        let (disk_filename, filename, metadata) = self
-            .build_distribution(
+        let (disk_filename, filename, metadata) = box_future(|| {
+            self.build_distribution(
                 source,
                 source_entry.path(),
                 None,
                 &cache_shard,
                 NoSources::None,
             )
-            .await?;
+        })
+        .await?;
 
         if let Some(task) = task {
             if let Some(reporter) = self.reporter.as_ref() {
@@ -1952,15 +1939,16 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             .as_ref()
             .map(|reporter| reporter.on_build_start(source));
 
-        let (disk_filename, filename, metadata) = self
-            .build_distribution(
+        let (disk_filename, filename, metadata) = box_future(|| {
+            self.build_distribution(
                 source,
                 fetch.path(),
                 resource.subdirectory,
                 &cache_shard,
                 self.build_context.sources().clone(),
             )
-            .await?;
+        })
+        .await?;
 
         if let Some(task) = task {
             if let Some(reporter) = self.reporter.as_ref() {
@@ -2197,15 +2185,15 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         }
 
         // If the backend supports `prepare_metadata_for_build_wheel`, use it.
-        if let Some(metadata) = self
-            .build_metadata(
+        if let Some(metadata) = box_future(|| {
+            self.build_metadata(
                 source,
                 fetch.path(),
                 resource.subdirectory,
                 self.build_context.sources().clone(),
             )
-            .boxed_local()
-            .await?
+        })
+        .await?
         {
             // If necessary, mark the metadata as dynamic.
             let metadata = if dynamic {
@@ -2226,19 +2214,21 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                 .map_err(Error::CacheWrite)?;
 
             return Ok(ArchiveMetadata::from(
-                Metadata::from_workspace(
-                    metadata,
-                    &path,
-                    Some(&git_member),
-                    self.build_context.locations(),
-                    self.build_context.sources().clone(),
-                    self.build_context
-                        .source_tree_editable_policy()
-                        .workspace_member_editable(None),
-                    self.build_context.cache(),
-                    self.build_context.workspace_cache(),
-                    credentials_cache,
-                )
+                box_future(|| {
+                    Metadata::from_workspace(
+                        metadata,
+                        &path,
+                        Some(&git_member),
+                        self.build_context.locations(),
+                        self.build_context.sources().clone(),
+                        self.build_context
+                            .source_tree_editable_policy()
+                            .workspace_member_editable(None),
+                        self.build_context.cache(),
+                        self.build_context.workspace_cache(),
+                        credentials_cache,
+                    )
+                })
                 .await?,
             ));
         }
@@ -2249,15 +2239,16 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             .as_ref()
             .map(|reporter| reporter.on_build_start(source));
 
-        let (_disk_filename, _filename, metadata) = self
-            .build_distribution(
+        let (_disk_filename, _filename, metadata) = box_future(|| {
+            self.build_distribution(
                 source,
                 fetch.path(),
                 resource.subdirectory,
                 &cache_shard,
                 self.build_context.sources().clone(),
             )
-            .await?;
+        })
+        .await?;
 
         if let Some(task) = task {
             if let Some(reporter) = self.reporter.as_ref() {
@@ -2651,10 +2642,10 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         cache_shard: &CacheShard,
         metadata_entry: &CacheEntry,
     ) -> Result<ArchiveMetadata, Error> {
-        let mut metadata = if let Some(metadata) = self
-            .build_metadata(source, source_root, subdirectory, NoSources::None)
-            .boxed_local()
-            .await?
+        let mut metadata = if let Some(metadata) = box_future(|| {
+            self.build_metadata(source, source_root, subdirectory, NoSources::None)
+        })
+        .await?
         {
             fs::create_dir_all(metadata_entry.dir())
                 .await
@@ -2666,15 +2657,16 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                 .reporter
                 .as_ref()
                 .map(|reporter| reporter.on_build_start(source));
-            let (_, _, metadata) = self
-                .build_distribution(
+            let (_, _, metadata) = box_future(|| {
+                self.build_distribution(
                     source,
                     source_root,
                     subdirectory,
                     cache_shard,
                     NoSources::None,
                 )
-                .await?;
+            })
+            .await?;
             if let Some(task) = task
                 && let Some(reporter) = self.reporter.as_ref()
             {
@@ -2734,9 +2726,9 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             .map_err(Error::CacheWrite)?;
 
         // Try a direct build if that isn't disabled and the uv build backend is used.
-        let disk_filename = if let Some(name) = self
-            .build_context
-            .direct_build(
+        let version_id = source.to_string();
+        let disk_filename = if let Some(name) = box_future(|| {
+            self.build_context.direct_build(
                 source_root,
                 subdirectory,
                 temp_dir.path(),
@@ -2746,10 +2738,11 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                 } else {
                     BuildKind::Wheel
                 },
-                Some(&source.to_string()),
+                Some(&version_id),
             )
-            .await
-            .map_err(|err| Error::Build(err.into()))?
+        })
+        .await
+        .map_err(|err| Error::Build(err.into()))?
         {
             // In the uv build backend, the normalized filename and the disk filename are the same.
             name.to_string()
@@ -2794,7 +2787,9 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
 
             if let Some(builder) = self.build_context.build_arena().remove(&build_key) {
                 debug!("Reusing existing build environment for: {source}");
-                let wheel = builder.wheel(temp_dir.path()).await.map_err(Error::Build)?;
+                let wheel = box_future(|| builder.wheel(temp_dir.path()))
+                    .await
+                    .map_err(Error::Build)?;
 
                 // Store the build context.
                 self.build_context.build_arena().insert(build_key, builder);
@@ -2803,14 +2798,13 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             } else {
                 debug!("Creating build environment for: {source}");
 
-                let builder = self
-                    .build_context
-                    .setup_build(
+                let builder = box_future(|| {
+                    self.build_context.setup_build(
                         source_root,
                         subdirectory,
                         &install_path,
                         stop_discovery_at,
-                        Some(&source.to_string()),
+                        Some(&version_id),
                         Some(source),
                         &no_sources,
                         if source.is_editable() {
@@ -2825,11 +2819,14 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                         },
                         self.build_stack.cloned().unwrap_or_default(),
                     )
-                    .await
-                    .map_err(|err| Error::Build(err.into()))?;
+                })
+                .await
+                .map_err(|err| Error::Build(err.into()))?;
 
                 // Build the wheel.
-                let wheel = builder.wheel(temp_dir.path()).await.map_err(Error::Build)?;
+                let wheel = box_future(|| builder.wheel(temp_dir.path()))
+                    .await
+                    .map_err(Error::Build)?;
 
                 // Store the build context.
                 self.build_context.build_arena().insert(build_key, builder);
@@ -2937,14 +2934,14 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         let stop_discovery_at = Self::stop_discovery_at(source, source_root);
 
         // Set up the builder.
-        let mut builder = self
-            .build_context
-            .setup_build(
+        let version_id = source.to_string();
+        let mut builder = box_future(|| {
+            self.build_context.setup_build(
                 source_root,
                 subdirectory,
                 &install_path,
                 stop_discovery_at,
-                Some(&source.to_string()),
+                Some(&version_id),
                 Some(source),
                 &no_sources,
                 build_kind,
@@ -2955,11 +2952,14 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                 },
                 self.build_stack.cloned().unwrap_or_default(),
             )
-            .await
-            .map_err(|err| Error::Build(err.into()))?;
+        })
+        .await
+        .map_err(|err| Error::Build(err.into()))?;
 
         // Build the metadata.
-        let dist_info = builder.metadata().await.map_err(Error::Build)?;
+        let dist_info = box_future(|| builder.metadata())
+            .await
+            .map_err(Error::Build)?;
 
         // Store the build context.
         self.build_context.build_arena().insert(

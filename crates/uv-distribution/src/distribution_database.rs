@@ -70,6 +70,15 @@ use crate::{
 ///
 /// This struct also has the task of acquiring locks around source dist builds in general and git
 /// operation especially, as well as respecting concurrency limits.
+/// Construct and heap-allocate a future in a non-inlined frame so large child futures do not
+/// inflate the caller's stack frame across `.await` points during nested source builds.
+#[inline(never)]
+pub(crate) fn box_future<'a, F: Future + 'a>(
+    f: impl FnOnce() -> F,
+) -> Pin<Box<dyn Future<Output = F::Output> + 'a>> {
+    Box::pin(f())
+}
+
 #[derive(Clone)]
 pub struct DistributionDatabase<'a, Context: BuildContext> {
     build_context: &'a Context,
@@ -225,7 +234,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         match dist {
             Dist::Built(built) => {
                 check_supported_wheel_variant(built)?;
-                let wheel = self.get_wheel(built, hashes, None).await?;
+                let wheel = box_future(|| self.get_wheel(built, hashes, None)).await?;
                 check_wheel_variant_compatibility(
                     &wheel.filename,
                     &wheel.archive,
@@ -236,7 +245,7 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             }
             // TODO(konsti): Support source distributions that build variant wheels.
             // For now, `build_wheel` assumes a non-variant wheel compatible with `tags`.
-            Dist::Source(source) => self.build_wheel(source, tags, hashes).await,
+            Dist::Source(source) => box_future(|| self.build_wheel(source, tags, hashes)).await,
         }
     }
 
@@ -273,10 +282,10 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         hashes: ArchiveHashOptions<'_>,
     ) -> Result<ArchiveMetadata, Error> {
         match dist {
-            Dist::Built(built) => self.get_wheel_metadata(built, hashes).await,
+            Dist::Built(built) => box_future(|| self.get_wheel_metadata(built, hashes)).await,
             Dist::Source(source) => {
-                self.build_wheel_metadata(&BuildableSource::Dist(source), hashes)
-                    .await
+                let source = BuildableSource::Dist(source);
+                box_future(|| self.build_wheel_metadata(&source, hashes)).await
             }
         }
     }
@@ -607,10 +616,10 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         tags: &Tags,
         hashes: ExpectedHashes<'_>,
     ) -> Result<LocalWheel, Error> {
+        let source = BuildableSource::Dist(dist);
         let built_wheel = self
             .builder
-            .download_and_build(&BuildableSource::Dist(dist), tags, hashes, &self.client)
-            .boxed_local()
+            .download_and_build(&source, tags, hashes, &self.client)
             .await?;
 
         // Check that the wheel is compatible with its install target.
@@ -794,11 +803,11 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             }
         }
 
-        let ArchiveMetadata { metadata, hashes } = self
+        let builder = self
             .builder
-            .for_metadata(output_hash, self.first_party_packages)
+            .for_metadata(output_hash, self.first_party_packages);
+        let ArchiveMetadata { metadata, hashes } = builder
             .download_and_build_metadata(source, expected, &self.client)
-            .boxed_local()
             .await?;
 
         // This also handles external dependencies, so force relative paths by default.
