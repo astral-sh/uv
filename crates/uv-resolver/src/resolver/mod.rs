@@ -40,7 +40,8 @@ use uv_pep508::{
 use uv_platform_tags::{IncompatibleTag, TagCompatibility, Tags};
 use uv_preview::PreviewFeature;
 use uv_pypi_types::{
-    ConflictItem, ConflictItemRef, ConflictKindRef, Conflicts, ParsedUrl, VerbatimParsedUrl,
+    ConflictItem, ConflictItemRef, ConflictKind, ConflictKindRef, Conflicts, ParsedUrl,
+    VerbatimParsedUrl,
 };
 use uv_resolver_types::{PackageNodeKind, VariantsJsonMetadataError};
 use uv_static::EnvVars;
@@ -380,6 +381,98 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             debug!("Solving with exclude-newer: {}", self.options.exclude_newer);
         }
 
+        if self.env.marker_environment().is_some() || self.conflicts.is_empty() {
+            let (resolutions, _) = match self.solve_attempt(&self.conflicts, false, requests) {
+                Ok(result) => result,
+                Err(SolveAttemptError::Fatal(err)) => return Err(err),
+                Err(SolveAttemptError::Promote(_)) => unreachable!(),
+            };
+            if resolutions.num_forks() > 1 {
+                info!(
+                    "Solved your requirements for {} environments",
+                    resolutions.num_forks()
+                );
+            }
+            return resolutions.finish(
+                self.requirements.clone(),
+                self.constraints.clone(),
+                self.modifiers.clone(),
+                self.python_requirement.target().clone(),
+                &self.conflicts,
+                self.selector.resolution_strategy(),
+                self.options.clone(),
+            );
+        }
+
+        // Start with only the conflict sets that cannot be deferred: project-level conflicts,
+        // conflict sets already split in initial lockfile forks, and conflict sets referenced as
+        // explicit URL/index fork selectors. All remaining conflict sets are tried unsplit first
+        // and promoted only if resolution fails on them or verification shows they could affect
+        // any selected package's version, source, or fork structure.
+        let mut active = self.initial_active_conflicts()?;
+
+        loop {
+            let active_conflicts = self.active_conflicts_from_mask(&active);
+            let has_skipped = active.iter().any(|&is_active| !is_active);
+            match self.solve_attempt(&active_conflicts, has_skipped, requests) {
+                Ok((resolutions, evidence)) => {
+                    if has_skipped {
+                        let promoted = self.verify_skipped_conflicts(&active, &evidence);
+                        if !promoted.is_empty() {
+                            debug!(
+                                "Promoting {} conflict set(s) after verifying unsplit resolution",
+                                promoted.len()
+                            );
+                            for idx in promoted {
+                                active[idx] = true;
+                            }
+                            close_conflict_components(&self.conflicts, &mut active);
+                            continue;
+                        }
+                        debug!(
+                            "Verified {} skipped conflict set(s) do not affect resolution",
+                            active.iter().filter(|&&is_active| !is_active).count()
+                        );
+                    }
+
+                    if resolutions.num_forks() > 1 {
+                        info!(
+                            "Solved your requirements for {} environments",
+                            resolutions.num_forks()
+                        );
+                    }
+                    return resolutions.finish(
+                        self.requirements.clone(),
+                        self.constraints.clone(),
+                        self.modifiers.clone(),
+                        self.python_requirement.target().clone(),
+                        &active_conflicts,
+                        self.selector.resolution_strategy(),
+                        self.options.clone(),
+                    );
+                }
+                Err(SolveAttemptError::Promote(promoted)) => {
+                    debug!(
+                        "Promoting {} conflict set(s) after unsplit conflict",
+                        promoted.len()
+                    );
+                    for idx in promoted {
+                        active[idx] = true;
+                    }
+                    close_conflict_components(&self.conflicts, &mut active);
+                }
+                Err(SolveAttemptError::Fatal(err)) => return Err(err),
+            }
+        }
+    }
+
+    /// Run one full solver attempt with the given subset of active conflict sets.
+    fn solve_attempt(
+        &self,
+        active_conflicts: &Conflicts,
+        collect_evidence: bool,
+        requests: &MetadataRequests,
+    ) -> Result<(ResolutionGraphBuilder<'_>, Vec<ForkConflictEvidence>), SolveAttemptError> {
         let mut visited = FxHashSet::default();
 
         let root = PubGrubPackage::from(PubGrubPackageInner::Root(self.project.clone()));
@@ -447,6 +540,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             &self.index,
             &self.git,
         );
+        let mut evidence = Vec::new();
 
         let mut expansions = ExpansionCache::default();
         'FORK: while let Some(fork) = forked_states.pop() {
@@ -456,7 +550,24 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             }
 
             let mut directories = SelectedDirectories::default();
-            let mut state = self.materialize_fork(fork, incompatibility_arena, requests)?;
+            let mut state = match self.materialize_fork(
+                fork,
+                incompatibility_arena,
+                requests,
+                collect_evidence,
+            ) {
+                Ok(state) => state,
+                Err(err) => {
+                    if collect_evidence && is_conflict_recoverable_error(&err) {
+                        let promoted =
+                            self.skipped_conflict_sets_for_error(&err, active_conflicts, None);
+                        if !promoted.is_empty() {
+                            return Err(SolveAttemptError::Promote(promoted));
+                        }
+                    }
+                    return Err(SolveAttemptError::Fatal(err));
+                }
+            };
             if let Some(split) = state.env.end_user_fork_display() {
                 let requires_python = state.python_requirement.target();
                 debug!("Solving {split} (requires-python: {requires_python:?})");
@@ -472,8 +583,18 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                         let result = state.pubgrub.unit_propagation(state.next);
                         match result {
                             Err(err) => {
+                                if collect_evidence {
+                                    let promoted = self.skipped_conflict_sets_for_no_solution(
+                                        &err,
+                                        &state,
+                                        active_conflicts,
+                                    );
+                                    if !promoted.is_empty() {
+                                        return Err(SolveAttemptError::Promote(promoted));
+                                    }
+                                }
                                 // If unit propagation failed, there is no solution.
-                                return Err(self.convert_no_solution_err(
+                                return Err(SolveAttemptError::Fatal(self.convert_no_solution_err(
                                     err,
                                     state.fork_urls,
                                     state.fork_indexes,
@@ -481,13 +602,18 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                                     state.env,
                                     self.current_environment.clone(),
                                     &visited,
-                                ));
+                                )));
                             }
                             Ok(conflicts) => {
                                 for (affected, incompatibility) in conflicts {
                                     // Conflict tracking: If there was a conflict, track affected and
                                     // culprit for all root cause incompatibilities
-                                    state.record_conflict(affected, None, &incompatibility);
+                                    state.record_conflict(
+                                        affected,
+                                        None,
+                                        &incompatibility,
+                                        collect_evidence,
+                                    );
                                 }
                             }
                         }
@@ -527,7 +653,11 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                                 start.elapsed().as_secs_f32()
                             );
 
-                            let (resolution, mut arena) = state.into_resolution();
+                            let (resolution, fork_evidence, mut arena) =
+                                state.into_resolution(collect_evidence);
+                            if let Some(fork_evidence) = fork_evidence {
+                                evidence.push(fork_evidence);
+                            }
                             if let Some(next) = forked_states.last() {
                                 arena.rewind_to(&next.state.pubgrub);
                             } else {
@@ -674,6 +804,9 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                         debug!("No compatible version found for: {next_package}");
 
                         if let PubGrubPackageInner::Package { name, .. } = &**next_package {
+                            if collect_evidence {
+                                state.conflicted_packages.insert(name.clone());
+                            }
                             // Check if the decision was due to the package being unavailable
                             if let Some(reason) = self.unavailable_packages.pin().get(name) {
                                 state.pubgrub.add_unavailable(
@@ -685,6 +818,11 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                             }
                         }
 
+                        if collect_evidence {
+                            if let Some(name) = next_package.name_no_root() {
+                                state.conflicted_packages.insert(name.clone());
+                            }
+                        }
                         state.pubgrub.add_no_versions(next_id, range.clone());
                         continue;
                     };
@@ -692,11 +830,24 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     let version = match version {
                         ResolverVersion::Unforked(version) => version,
                         ResolverVersion::Forked(forks) => {
+                            if collect_evidence
+                                && let PubGrubPackageInner::Package { name, kind, .. } =
+                                    &**next_package
+                            {
+                                state
+                                    .forked_packages
+                                    .insert((name.clone(), kind.clone()));
+                            }
                             incompatibility_arena = state.pubgrub.take_incompatibility_arena();
                             forked_states.extend(Self::version_forks_to_fork_states(state, forks));
                             continue 'FORK;
                         }
                         ResolverVersion::Unavailable(version, reason) => {
+                            if collect_evidence {
+                                if let Some(name) = next_package.name_no_root() {
+                                    state.conflicted_packages.insert(name.clone());
+                                }
+                            }
                             state.add_unavailable_version(
                                 version,
                                 reason,
@@ -755,10 +906,16 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     &state.env,
                     &state.python_requirement,
                     &state.pubgrub,
+                    active_conflicts,
                 )?;
 
                 match forked_deps {
                     ForkedDependencies::Unavailable(reason) => {
+                        if collect_evidence {
+                            if let Some(name) = next_package.name_no_root() {
+                                state.conflicted_packages.insert(name.clone());
+                            }
+                        }
                         // Then here, if we get a reason that we consider unrecoverable, we should
                         // show the derivation chain.
                         let versions = state.widen_version_to_gap(
@@ -780,7 +937,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                             .insert(version.clone());
 
                         // Enrich the state with any URLs, etc.
-                        state
+                        if let Err(err) = state
                             .visit_package_version_dependencies(
                                 next_id,
                                 &version,
@@ -790,21 +947,49 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                                 &self.git,
                                 &self.workspace_members,
                                 self.selector.resolution_strategy(),
+                                collect_evidence,
                             )
                             .map_err(|err| {
                                 enrich_dependency_error(err, next_id, &version, &state.pubgrub)
-                            })?;
+                            })
+                        {
+                            if collect_evidence && is_conflict_recoverable_error(&err) {
+                                let promoted = self.skipped_conflict_sets_for_error(
+                                    &err,
+                                    active_conflicts,
+                                    Some((&state, next_id)),
+                                );
+                                if !promoted.is_empty() {
+                                    return Err(SolveAttemptError::Promote(promoted));
+                                }
+                            }
+                            return Err(SolveAttemptError::Fatal(err));
+                        }
 
                         // Emit a request to fetch the metadata for each registry package.
-                        self.visit_dependencies(
-                            &dependencies,
-                            &state.fork_urls,
-                            &state.fork_indexes,
-                            requests,
-                        )
-                        .map_err(|err| {
-                            enrich_dependency_error(err, next_id, &version, &state.pubgrub)
-                        })?;
+                        if let Err(err) = self
+                            .visit_dependencies(
+                                &dependencies,
+                                &state.fork_urls,
+                                &state.fork_indexes,
+                                requests,
+                            )
+                            .map_err(|err| {
+                                enrich_dependency_error(err, next_id, &version, &state.pubgrub)
+                            })
+                        {
+                            if collect_evidence && is_conflict_recoverable_error(&err) {
+                                let promoted = self.skipped_conflict_sets_for_error(
+                                    &err,
+                                    active_conflicts,
+                                    Some((&state, next_id)),
+                                );
+                                if !promoted.is_empty() {
+                                    return Err(SolveAttemptError::Promote(promoted));
+                                }
+                            }
+                            return Err(SolveAttemptError::Fatal(err));
+                        }
 
                         // Add the dependencies to the state.
                         state.add_package_version_dependencies(
@@ -813,12 +998,21 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                             dependencies,
                             &self.index,
                             &self.installed_packages,
+                            collect_evidence,
                         );
                     }
                     ForkedDependencies::Forked {
                         mut forks,
                         diverging_packages,
                     } => {
+                        if collect_evidence
+                            && let PubGrubPackageInner::Package { name, kind, .. } =
+                                &**next_package
+                        {
+                            state
+                                .forked_packages
+                                .insert((name.clone(), kind.clone()));
+                        }
                         state
                             .added_dependencies
                             .entry(next_id)
@@ -853,10 +1047,24 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                             }
                         }
 
-                        self.prefetch_forks(&state, &forks, requests)
+                        if let Err(err) = self
+                            .prefetch_forks(&state, &forks, requests)
                             .map_err(|err| {
                                 enrich_dependency_error(err, next_id, &version, &state.pubgrub)
-                            })?;
+                            })
+                        {
+                            if collect_evidence && is_conflict_recoverable_error(&err) {
+                                let promoted = self.skipped_conflict_sets_for_error(
+                                    &err,
+                                    active_conflicts,
+                                    Some((&state, next_id)),
+                                );
+                                if !promoted.is_empty() {
+                                    return Err(SolveAttemptError::Promote(promoted));
+                                }
+                            }
+                            return Err(SolveAttemptError::Fatal(err));
+                        }
                         incompatibility_arena = state.pubgrub.take_incompatibility_arena();
                         forked_states.extend(Self::forks_to_fork_states(
                             state,
@@ -876,6 +1084,14 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                                 &state.env,
                             );
                             if !forks.is_empty() {
+                                if collect_evidence
+                                    && let PubGrubPackageInner::Package { name, kind, .. } =
+                                        &**next_package
+                                {
+                                    state
+                                        .forked_packages
+                                        .insert((name.clone(), kind.clone()));
+                                }
                                 debug!(
                                     "Forking Python requirement `{}` on `{}` for {}=={} ({})",
                                     state.python_requirement.target(),
@@ -906,6 +1122,11 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                             }
                         }
 
+                        if collect_evidence {
+                            if let Some(name) = next_package.name_no_root() {
+                                state.conflicted_packages.insert(name.clone());
+                            }
+                        }
                         let versions = state.widen_version_to_gap(
                             &version,
                             &self.index,
@@ -924,21 +1145,494 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         }
         drop(incompatibility_arena);
 
-        if resolutions.num_forks() > 1 {
-            info!(
-                "Solved your requirements for {} environments",
-                resolutions.num_forks()
-            );
+        Ok((resolutions, evidence))
+    }
+
+    /// Determine which conflict sets must be active from the outset (cannot be tried unsplit).
+    fn initial_active_conflicts(&self) -> Result<Vec<bool>, ResolveError> {
+        let initial_fork_items = self.env.initial_fork_conflict_items()?;
+        let mut selector_items: crate::FxHashbrownSet<&ConflictItem> =
+            self.urls.conflict_selectors().collect();
+        selector_items.extend(self.indexes.conflict_selectors());
+
+        let mut active: Vec<bool> = self
+            .conflicts
+            .iter()
+            .map(|set| {
+                set.iter().any(|item| {
+                    matches!(item.kind(), ConflictKind::Project)
+                        || initial_fork_items.contains(item)
+                        || selector_items.contains(item)
+                })
+            })
+            .collect();
+        close_conflict_components(&self.conflicts, &mut active);
+        Ok(active)
+    }
+
+    /// Materialize the subset of `self.conflicts` selected by `active`.
+    fn active_conflicts_from_mask(&self, active: &[bool]) -> Conflicts {
+        let mut conflicts = Conflicts::empty();
+        for (set, &is_active) in self.conflicts.iter().zip(active) {
+            if is_active {
+                conflicts.push(set.clone());
+            }
         }
-        resolutions.finish(
-            self.requirements.clone(),
-            self.constraints.clone(),
-            self.modifiers.clone(),
-            self.python_requirement.target().clone(),
-            &self.conflicts,
-            self.selector.resolution_strategy(),
-            self.options.clone(),
-        )
+        conflicts
+    }
+
+    /// Identify skipped conflict sets implicated by a PubGrub `NoSolution` derivation tree.
+    fn skipped_conflict_sets_for_no_solution(
+        &self,
+        err: &pubgrub::NoSolutionError<UvDependencyProvider>,
+        state: &ForkState<'_>,
+        active_conflicts: &Conflicts,
+    ) -> Vec<usize> {
+        let mut implicated_items = crate::FxHashbrownSet::default();
+        let mut implicated_names = FxHashSet::default();
+        for package in derivation_tree_packages(err) {
+            if let Some(item) = package.conflicting_item() {
+                implicated_items.insert(item.to_owned());
+            }
+            if let Some(name) = package.name_no_root() {
+                implicated_names.insert(name.clone());
+            }
+        }
+
+        // Also walk backwards in the current fork's dependency graph from any implicated package
+        // name so skipped conflict items reaching a conflicting package are always caught.
+        for item in self.ancestor_conflict_items(state, &implicated_names, None) {
+            implicated_items.insert(item);
+        }
+
+        self.skipped_sets_matching_items(&implicated_items, active_conflicts)
+    }
+
+    /// Identify skipped conflict sets implicated by a non-`NoSolution` conflict error (e.g.
+    /// conflicting URLs or indexes).
+    fn skipped_conflict_sets_for_error(
+        &self,
+        err: &ResolveError,
+        active_conflicts: &Conflicts,
+        failing_state: Option<(&ForkState<'_>, Id<PubGrubPackage>)>,
+    ) -> Vec<usize> {
+        let Some((state, next_id)) = failing_state else {
+            // Error occurred while materializing a pending fork; promote all remaining skipped sets.
+            return self
+                .conflicts
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, set)| {
+                    (!active_conflicts.iter().any(|active| active == set)).then_some(idx)
+                })
+                .collect();
+        };
+
+        let mut implicated_items = crate::FxHashbrownSet::default();
+        if let Some(pkg_name) = conflict_error_package_name(err) {
+            let mut target_names = FxHashSet::default();
+            target_names.insert(pkg_name.clone());
+            for item in self.ancestor_conflict_items(state, &target_names, Some(next_id)) {
+                implicated_items.insert(item);
+            }
+        }
+        let promoted = self.skipped_sets_matching_items(&implicated_items, active_conflicts);
+        if !promoted.is_empty() {
+            return promoted;
+        }
+
+        // Conservative fallback: promote any skipped conflict set whose items were visited in the
+        // failing fork.
+        let mut visited_items = crate::FxHashbrownSet::default();
+        for &pkg_id in state
+            .added_dependencies
+            .keys()
+            .chain(std::iter::once(&next_id))
+        {
+            if let Some(item) = state.pubgrub.package_store[pkg_id].conflicting_item() {
+                visited_items.insert(item.to_owned());
+            }
+        }
+        self.skipped_sets_matching_items(&visited_items, active_conflicts)
+    }
+
+    /// Walk backwards through the current fork's PubGrub dependencies from `target_names` to find
+    /// all ancestor conflict items.
+    fn ancestor_conflict_items(
+        &self,
+        state: &ForkState<'_>,
+        target_names: &FxHashSet<PackageName>,
+        extra_parent: Option<Id<PubGrubPackage>>,
+    ) -> Vec<ConflictItem> {
+        let mut reverse_edges: FxHashMap<PackageName, Vec<Id<PubGrubPackage>>> =
+            FxHashMap::default();
+        for &parent_id in state.added_dependencies.keys() {
+            for dep in state.pubgrub.dependencies(parent_id) {
+                if dep.dependent != parent_id {
+                    continue;
+                }
+                if let Some(dep_name) = state.pubgrub.package_store[dep.dependency].name_no_root() {
+                    reverse_edges
+                        .entry(dep_name.clone())
+                        .or_default()
+                        .push(parent_id);
+                }
+            }
+        }
+
+        let mut visited_names: FxHashSet<PackageName> = target_names.clone();
+        let mut queue: VecDeque<PackageName> = target_names.iter().cloned().collect();
+        let mut items = Vec::new();
+        if let Some(parent_id) = extra_parent {
+            if let Some(item) = state.pubgrub.package_store[parent_id].conflicting_item() {
+                items.push(item.to_owned());
+            }
+            if let Some(name) = state.pubgrub.package_store[parent_id].name_no_root()
+                && visited_names.insert(name.clone())
+            {
+                queue.push_back(name.clone());
+            }
+        }
+
+        while let Some(name) = queue.pop_front() {
+            let Some(parents) = reverse_edges.get(&name) else {
+                continue;
+            };
+            for &parent_id in parents {
+                let parent_pkg = &state.pubgrub.package_store[parent_id];
+                if let Some(item) = parent_pkg.conflicting_item() {
+                    items.push(item.to_owned());
+                }
+                if let Some(parent_name) = parent_pkg.name_no_root()
+                    && visited_names.insert(parent_name.clone())
+                {
+                    queue.push_back(parent_name.clone());
+                }
+            }
+        }
+        items
+    }
+
+    /// Return indices of skipped conflict sets containing any item in `items`.
+    fn skipped_sets_matching_items(
+        &self,
+        items: &crate::FxHashbrownSet<ConflictItem>,
+        active_conflicts: &Conflicts,
+    ) -> Vec<usize> {
+        self.conflicts
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, set)| {
+                if active_conflicts.iter().any(|active| active == set) {
+                    return None;
+                }
+                set.iter()
+                    .any(|item| items.contains(item))
+                    .then_some(idx)
+            })
+            .collect()
+    }
+
+    /// Verify that every skipped conflict set cannot affect any selected package version, source,
+    /// or fork structure. Returns the indices of any skipped conflict sets that must be promoted.
+    fn verify_skipped_conflicts(
+        &self,
+        active: &[bool],
+        evidence: &[ForkConflictEvidence],
+    ) -> Vec<usize> {
+        // Any package resolved to multiple distinct versions/sources across forks must not be
+        // reachable from a skipped conflict item.
+        let mut versions_by_pkg: FxHashMap<
+            &PackageName,
+            FxHashSet<(&Version, Option<&VerbatimParsedUrl>, Option<&IndexUrl>)>,
+        > = FxHashMap::default();
+        for fork in evidence {
+            for (pkg, ver) in &fork.nodes {
+                versions_by_pkg.entry(&pkg.name).or_default().insert((
+                    ver,
+                    pkg.url.as_deref(),
+                    pkg.index.as_ref(),
+                ));
+            }
+        }
+        let multi_version_packages: FxHashSet<&PackageName> = versions_by_pkg
+            .into_iter()
+            .filter_map(|(name, versions)| (versions.len() > 1).then_some(name))
+            .collect();
+
+        let active_conflict_items: crate::FxHashbrownSet<ConflictItemRef<'_>> = self
+            .conflicts
+            .iter()
+            .zip(active)
+            .filter(|&(_, &is_active)| is_active)
+            .flat_map(|(set, _)| set.iter().map(ConflictItem::as_ref))
+            .collect();
+
+        let mut promoted = Vec::new();
+        let mut promoted_mask = vec![false; active.len()];
+
+        for fork in evidence {
+            let n = fork.nodes.len();
+            let mut outgoing: Vec<Vec<(usize, &Range<Version>)>> = vec![Vec::new(); n];
+            let mut incoming_by_name: FxHashMap<&PackageName, Vec<(Option<usize>, &Range<Version>)>> =
+                FxHashMap::default();
+            let mut has_incoming = vec![false; n];
+            let mut root_targets = Vec::new();
+
+            for (from, to, range) in &fork.edges_with_ranges {
+                let to_idx = to.0;
+                has_incoming[to_idx] = true;
+                let from_idx = from.map(|id| id.0);
+                if let Some(u) = from_idx {
+                    outgoing[u].push((to_idx, range));
+                } else {
+                    root_targets.push(to_idx);
+                }
+                incoming_by_name
+                    .entry(&fork.nodes[to_idx].0.name)
+                    .or_default()
+                    .push((from_idx, range));
+            }
+            for (idx, &has_in) in has_incoming.iter().enumerate() {
+                if !has_in {
+                    root_targets.push(idx);
+                }
+            }
+
+            let is_direct_parent = |u: usize| {
+                let name = &fork.nodes[u].0.name;
+                self.workspace_members.contains(name) || self.project.as_ref() == Some(name)
+            };
+
+            let mut unconstrained_cache: FxHashMap<&PackageName, bool> = FxHashMap::default();
+
+            for (set_idx, (set, &is_active)) in self.conflicts.iter().zip(active).enumerate() {
+                if is_active || promoted_mask[set_idx] {
+                    continue;
+                }
+
+                let mut needs_promotion = false;
+                'ITEM: for item in set.iter() {
+                    let start_nodes: Vec<usize> = fork
+                        .nodes
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, (pkg, _))| {
+                            node_matches_conflict_item(pkg, item).then_some(idx)
+                        })
+                        .collect();
+                    if start_nodes.is_empty() {
+                        continue;
+                    }
+
+                    let mut is_start = vec![false; n];
+                    for &s in &start_nodes {
+                        is_start[s] = true;
+                    }
+
+                    // Forward reachability from `item`.
+                    let mut reach = vec![false; n];
+                    let mut queue = VecDeque::new();
+                    for &s in &start_nodes {
+                        reach[s] = true;
+                        queue.push_back(s);
+                    }
+                    while let Some(u) = queue.pop_front() {
+                        for &(v, _) in &outgoing[u] {
+                            if !reach[v] {
+                                reach[v] = true;
+                                queue.push_back(v);
+                            }
+                        }
+                    }
+
+                    // Reachability from roots when `item` is excluded.
+                    let mut without = vec![false; n];
+                    for &r in &root_targets {
+                        if !is_start[r] && !without[r] {
+                            without[r] = true;
+                            queue.push_back(r);
+                        }
+                    }
+                    while let Some(u) = queue.pop_front() {
+                        for &(v, _) in &outgoing[u] {
+                            if !is_start[v] && !without[v] {
+                                without[v] = true;
+                                queue.push_back(v);
+                            }
+                        }
+                    }
+
+                    // Check 3a: no multi-version package, sibling conflict item, or active conflict
+                    // item is reachable from `item`.
+                    for u in 0..n {
+                        if !reach[u] {
+                            continue;
+                        }
+                        let pkg = &fork.nodes[u].0;
+                        if multi_version_packages.contains(&pkg.name) {
+                            needs_promotion = true;
+                            break 'ITEM;
+                        }
+                        if !is_start[u] {
+                            if set
+                                .iter()
+                                .any(|other| other != item && node_matches_conflict_item(pkg, other))
+                                || node_conflict_item(pkg)
+                                    .is_some_and(|ci| active_conflict_items.contains(&ci))
+                            {
+                                needs_promotion = true;
+                                break 'ITEM;
+                            }
+                        }
+                    }
+
+                    // Check 3b: no node exclusive to `item` triggered a fork or participated in a
+                    // PubGrub conflict/backtrack.
+                    for u in 0..n {
+                        if !(reach[u] && !without[u]) {
+                            continue;
+                        }
+                        let pkg = &fork.nodes[u].0;
+                        if fork.conflicted_packages.contains(&pkg.name)
+                            || fork
+                                .forked_packages
+                                .contains(&(pkg.name.clone(), pkg.kind.clone()))
+                        {
+                            needs_promotion = true;
+                            break 'ITEM;
+                        }
+                    }
+
+                    // Check 3c: every boundary edge `(u -> v)` where `u` is exclusive to `item` and
+                    // `v` survives without `item` cannot alter `v`'s selected version or source.
+                    for u in 0..n {
+                        if !(reach[u] && !without[u]) {
+                            continue;
+                        }
+                        for &(v, drop_range) in &outgoing[u] {
+                            if !without[v] {
+                                continue;
+                            }
+                            let (target_pkg, target_ver) = &fork.nodes[v];
+                            if self.workspace_members.contains(&target_pkg.name) {
+                                continue;
+                            }
+                            let has_ambiguous_source = self.indexes.contains_key(&target_pkg.name)
+                                || (target_pkg.url.is_some()
+                                    && (!self.urls.has_single_regular_url(&target_pkg.name)
+                                        || fork
+                                            .registry_requested_packages
+                                            .contains(&target_pkg.name)));
+                            if fork.conflicted_packages.contains(&target_pkg.name)
+                                || has_ambiguous_source
+                            {
+                                needs_promotion = true;
+                                break 'ITEM;
+                            }
+
+                            let Some(all_incoming) = incoming_by_name.get(&target_pkg.name) else {
+                                needs_promotion = true;
+                                break 'ITEM;
+                            };
+
+                            if matches!(
+                                self.options.resolution_mode,
+                                ResolutionMode::LowestDirect
+                            ) && is_direct_parent(u)
+                            {
+                                let has_surviving_direct = all_incoming.iter().any(|&(w, _)| {
+                                    w.is_none_or(|w_idx| without[w_idx] && is_direct_parent(w_idx))
+                                });
+                                if !has_surviving_direct {
+                                    needs_promotion = true;
+                                    break 'ITEM;
+                                }
+                            }
+
+                            // Condition (2b): every surviving incoming edge into `target_pkg.name`
+                            // has a range subsumed by `drop_range`, so dropping `drop_range` cannot
+                            // widen the version range for any surviving subset of parents.
+                            let mut has_surviving = false;
+                            let mut all_subsumed = true;
+                            for &(w, surv_range) in all_incoming {
+                                if w.is_none_or(|w_idx| without[w_idx]) {
+                                    has_surviving = true;
+                                    if !surv_range.subset_of(drop_range) {
+                                        all_subsumed = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !has_surviving {
+                                needs_promotion = true;
+                                break 'ITEM;
+                            }
+                            if all_subsumed {
+                                continue;
+                            }
+
+                            // Condition (2a): under `ResolutionMode::Highest`, if `target_ver` is
+                            // already the highest compatible candidate for `Range::full()`, no
+                            // wider range can select a different version.
+                            let is_unconstrained_top = *unconstrained_cache
+                                .entry(&target_pkg.name)
+                                .or_insert_with(|| {
+                                    self.is_unconstrained_highest_candidate(
+                                        &target_pkg.name,
+                                        target_ver,
+                                        &fork.env,
+                                    )
+                                });
+                            if !is_unconstrained_top {
+                                needs_promotion = true;
+                                break 'ITEM;
+                            }
+                        }
+                    }
+                }
+
+                if needs_promotion {
+                    promoted_mask[set_idx] = true;
+                    promoted.push(set_idx);
+                }
+            }
+        }
+
+        promoted
+    }
+
+    /// Returns `true` if `selected_version` is already the top candidate for `name` under
+    /// `ResolutionMode::Highest` with an unconstrained `Range::full()`.
+    fn is_unconstrained_highest_candidate(
+        &self,
+        name: &PackageName,
+        selected_version: &Version,
+        env: &ResolverEnvironment,
+    ) -> bool {
+        if !matches!(self.options.resolution_mode, ResolutionMode::Highest) {
+            return false;
+        }
+        let Some(response) = self.index.implicit().get(name) else {
+            return false;
+        };
+        let VersionsResponse::Found(ref version_maps) = *response else {
+            return false;
+        };
+        let Some(candidate) = self.selector.select(
+            name,
+            &Range::full(),
+            version_maps,
+            self.preferences.get(name),
+            &self.installed_packages,
+            &self.exclusions,
+            None,
+            env,
+            self.tags.as_ref(),
+        ) else {
+            return false;
+        };
+        candidate.version() == selected_version
     }
 
     /// Queue dependency forks against one immutable checkpoint.
@@ -989,6 +1683,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         pending: PendingFork<'index>,
         incompatibility_arena: IncompatibilityArena<UvDependencyProvider>,
         requests: &MetadataRequests,
+        collect_evidence: bool,
     ) -> Result<ForkState<'index>, ResolveError> {
         let mut state = Rc::unwrap_or_clone(pending.state);
         state
@@ -1021,6 +1716,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                         &self.git,
                         &self.workspace_members,
                         self.selector.resolution_strategy(),
+                        collect_evidence,
                     )
                     .map_err(|err| {
                         enrich_dependency_error(err, package, &version, &state.pubgrub)
@@ -1041,6 +1737,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     fork.dependencies,
                     &self.index,
                     &self.installed_packages,
+                    collect_evidence,
                 );
                 Ok(state)
             }
@@ -2048,6 +2745,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         env: &ResolverEnvironment,
         python_requirement: &PythonRequirement,
         pubgrub: &State<UvDependencyProvider>,
+        conflicts: &Conflicts,
     ) -> Result<ForkedDependencies, ResolveError> {
         let dependencies = self.get_dependencies(
             expansions,
@@ -2058,6 +2756,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             env,
             python_requirement,
             pubgrub,
+            conflicts,
         )?;
         if env.marker_environment().is_some() {
             Ok(ForkedDependencies::from_dependencies_platform_specific(
@@ -2068,7 +2767,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                 dependencies,
                 env,
                 python_requirement,
-                &self.conflicts,
+                conflicts,
             ))
         }
     }
@@ -2085,6 +2784,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         env: &ResolverEnvironment,
         python_requirement: &PythonRequirement,
         pubgrub: &State<UvDependencyProvider>,
+        conflicts: &Conflicts,
     ) -> Result<Dependencies, ResolveError> {
         let dependencies = match &**package {
             PubGrubPackageInner::Root(_) => {
@@ -2096,12 +2796,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                 );
                 let requirements = expander.expand(&self.requirements, RequirementContext::Root);
 
-                PubGrubDependency::from_requirements(
-                    &self.conflicts,
-                    requirements,
-                    None,
-                    Some(package),
-                )
+                PubGrubDependency::from_requirements(conflicts, requirements, None, Some(package))
             }
 
             PubGrubPackageInner::Package {
@@ -2175,6 +2870,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     index,
                     env,
                     python_requirement,
+                    conflicts,
                 ));
             }
 
@@ -2271,6 +2967,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         index: Option<&IndexUrl>,
         env: &ResolverEnvironment,
         python_requirement: &PythonRequirement,
+        conflicts: &Conflicts,
     ) -> Dependencies {
         // If there was no requires-python on the index page, we may have an incompatible
         // distribution or need to fork.
@@ -2326,7 +3023,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         let dependencies = expansions.expand(package, version, response, expander, |expander| {
             let requirements = expander.expand(requirements, context);
             PubGrubDependency::from_requirements(
-                &self.conflicts,
+                conflicts,
                 requirements,
                 kind.group(),
                 Some(package),
@@ -3140,6 +3837,15 @@ pub(crate) struct ForkState<'index> {
     ///
     /// Tracked on the fork state to avoid counting each identical version between forks as new try.
     prefetcher: BatchPrefetcher,
+    /// Packages involved in any PubGrub conflict or rejection in this fork (populated only when
+    /// verifying skipped declared conflicts).
+    conflicted_packages: FxHashSet<PackageName>,
+    /// Non-root packages that triggered a fork in this branch (populated only when verifying
+    /// skipped declared conflicts).
+    forked_packages: FxHashSet<(PackageName, PackageNodeKind)>,
+    /// Packages requested via a non-URL (registry) dependency edge in this branch (populated only
+    /// when verifying skipped declared conflicts).
+    registry_requested_packages: FxHashSet<PackageName>,
 }
 
 impl<'index> ForkState<'index> {
@@ -3165,6 +3871,9 @@ impl<'index> ForkState<'index> {
             python_requirement,
             conflict_tracker: ConflictTracker::default(),
             prefetcher,
+            conflicted_packages: FxHashSet::default(),
+            forked_packages: FxHashSet::default(),
+            registry_requested_packages: FxHashSet::default(),
         }
     }
 
@@ -3180,6 +3889,7 @@ impl<'index> ForkState<'index> {
         git: &GitResolver,
         workspace_members: &BTreeSet<PackageName>,
         resolution_strategy: &ResolutionStrategy,
+        collect_evidence: bool,
     ) -> Result<(), ResolveError> {
         for dependency in dependencies {
             let PubGrubDependency {
@@ -3198,6 +3908,12 @@ impl<'index> ForkState<'index> {
                 indexes,
                 git,
             )?;
+
+            if collect_evidence && !has_url {
+                if let Some(name) = package.name_no_root() {
+                    self.registry_requested_packages.insert(name.clone());
+                }
+            }
 
             if let Some(name) = self.pubgrub.package_store[for_package]
                 .name_no_root()
@@ -3270,6 +3986,7 @@ impl<'index> ForkState<'index> {
         dependencies: Vec<PubGrubDependency>,
         index: &InMemoryIndex,
         installed_packages: &InstalledPackages,
+        collect_evidence: bool,
     ) {
         for dependency in &dependencies {
             let PubGrubDependency {
@@ -3315,7 +4032,7 @@ impl<'index> ForkState<'index> {
         // Conflict tracking: If the version was rejected due to its dependencies, record culprit
         // and affected.
         if let Some(incompatibility) = conflict {
-            self.record_conflict(for_package, Some(for_version), &incompatibility);
+            self.record_conflict(for_package, Some(for_version), &incompatibility, collect_evidence);
         }
     }
 
@@ -3346,6 +4063,7 @@ impl<'index> ForkState<'index> {
         affected: Id<PubGrubPackage>,
         version: Option<&Version>,
         conflict: &ConflictId<UvDependencyProvider>,
+        collect_evidence: bool,
     ) {
         let mut culprit_is_real = false;
         for incompatible in self.pubgrub.conflict_packages(conflict) {
@@ -3360,6 +4078,11 @@ impl<'index> ForkState<'index> {
                 continue;
             }
             culprit_is_real = true;
+            if collect_evidence {
+                if let Some(name) = self.pubgrub.package_store[incompatible].name_no_root() {
+                    self.conflicted_packages.insert(name.clone());
+                }
+            }
             let culprit_count = self
                 .conflict_tracker
                 .culprit
@@ -3373,6 +4096,11 @@ impl<'index> ForkState<'index> {
         // Don't track conflicts between a marker package and the main package, when the
         // marker is "copying" the obligations from the main package through conflicts.
         if culprit_is_real {
+            if collect_evidence {
+                if let Some(name) = self.pubgrub.package_store[affected].name_no_root() {
+                    self.conflicted_packages.insert(name.clone());
+                }
+            }
             if tracing::enabled!(Level::DEBUG) {
                 let incompatibility = self
                     .pubgrub
@@ -3538,8 +4266,10 @@ impl<'index> ForkState<'index> {
 
     fn into_resolution(
         mut self,
+        collect_evidence: bool,
     ) -> (
         Resolution<'index>,
+        Option<ForkConflictEvidence>,
         IncompatibilityArena<UvDependencyProvider>,
     ) {
         let solution: FxHashMap<_, _> = self.pubgrub.partial_solution.extract_solution().collect();
@@ -3592,6 +4322,12 @@ impl<'index> ForkState<'index> {
             .filter_map(|package| self.pubgrub.dependencies(*package).size_hint().1)
             .sum();
         let mut edges: Vec<ResolutionDependencyEdge> = Vec::with_capacity(edge_count);
+        let mut edges_with_ranges: Vec<(Option<ResolutionNodeId>, ResolutionNodeId, Range<Version>)> =
+            if collect_evidence {
+                Vec::with_capacity(edge_count)
+            } else {
+                Vec::new()
+            };
         for (package, self_version) in &solution {
             let (self_name, self_kind) = match &*self.pubgrub.package_store[*package] {
                 PubGrubPackageInner::Package { name, kind, .. } => (Some(name), kind),
@@ -3665,24 +4401,37 @@ impl<'index> ForkState<'index> {
                     | PubGrubPackageInner::System(_) => continue,
                 };
                 let (url, index) = self.source(name, dependency_version);
-                edges.push(ResolutionDependencyEdge {
-                    from,
-                    to: node_indices[&(name, &kind, url, index, dependency_version)],
-                    marker,
-                });
+                let to = node_indices[&(name, &kind, url, index, dependency_version)];
+                edges.push(ResolutionDependencyEdge { from, to, marker });
+                if collect_evidence {
+                    edges_with_ranges.push((from, to, dependency_range.clone()));
+                }
 
                 // An extra proxy requires both the extra and its base package. A group proxy
                 // only requires the group itself.
                 if let PubGrubPackageInner::Extra { .. } = &**dependency_package {
+                    let base_to = node_indices
+                        [&(name, &PackageNodeKind::Base, url, index, dependency_version)];
                     edges.push(ResolutionDependencyEdge {
                         from,
-                        to: node_indices
-                            [&(name, &PackageNodeKind::Base, url, index, dependency_version)],
+                        to: base_to,
                         marker,
                     });
+                    if collect_evidence {
+                        edges_with_ranges.push((from, base_to, dependency_range.clone()));
+                    }
                 }
             }
         }
+
+        let evidence = collect_evidence.then(|| ForkConflictEvidence {
+            nodes: nodes.clone(),
+            edges_with_ranges,
+            conflicted_packages: self.conflicted_packages,
+            forked_packages: self.forked_packages,
+            registry_requested_packages: self.registry_requested_packages,
+            env: self.env.clone(),
+        });
 
         // The owned result contains no solver IDs or borrowed incompatibility records.
         let arena = self.pubgrub.take_incompatibility_arena();
@@ -3693,8 +4442,109 @@ impl<'index> ForkState<'index> {
                 pins: self.pins,
                 env: self.env,
             },
+            evidence,
             arena,
         )
+    }
+}
+
+/// Outcome of a single `solve_attempt` when selective conflict forking is enabled.
+enum SolveAttemptError {
+    /// One or more skipped conflict sets were implicated and should be promoted for a retry.
+    Promote(Vec<usize>),
+    /// Unrecoverable error to return to the caller.
+    Fatal(ResolveError),
+}
+
+impl From<ResolveError> for SolveAttemptError {
+    fn from(err: ResolveError) -> Self {
+        Self::Fatal(err)
+    }
+}
+
+/// Lightweight per-fork resolution summary used to verify that skipped declared conflict sets
+/// cannot alter any selected package version, source, or fork structure.
+struct ForkConflictEvidence {
+    nodes: Vec<(ResolutionPackage, Version)>,
+    edges_with_ranges: Vec<(Option<ResolutionNodeId>, ResolutionNodeId, Range<Version>)>,
+    conflicted_packages: FxHashSet<PackageName>,
+    forked_packages: FxHashSet<(PackageName, PackageNodeKind)>,
+    registry_requested_packages: FxHashSet<PackageName>,
+    env: ResolverEnvironment,
+}
+
+/// Close `active` under connected components of shared [`ConflictItem`]s so conflict sets that
+/// share an item are always split together.
+fn close_conflict_components(conflicts: &Conflicts, active: &mut [bool]) {
+    let mut active_items: crate::FxHashbrownSet<&ConflictItem> = conflicts
+        .iter()
+        .zip(active.iter())
+        .filter(|(_, is_active)| **is_active)
+        .flat_map(|(set, _)| set.iter())
+        .collect();
+    loop {
+        let mut changed = false;
+        for (set, is_active) in conflicts.iter().zip(active.iter_mut()) {
+            if *is_active {
+                continue;
+            }
+            if set.iter().any(|item| active_items.contains(item)) {
+                *is_active = true;
+                active_items.extend(set.iter());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+fn node_matches_conflict_item(package: &ResolutionPackage, item: &ConflictItem) -> bool {
+    if &package.name != item.package() {
+        return false;
+    }
+    match (item.kind(), &package.kind) {
+        (ConflictKind::Extra(extra), PackageNodeKind::Extra(pkg_extra)) => extra == pkg_extra,
+        (ConflictKind::Group(group), PackageNodeKind::Group(pkg_group)) => group == pkg_group,
+        (ConflictKind::Project, PackageNodeKind::Base) => true,
+        _ => false,
+    }
+}
+
+fn node_conflict_item(package: &ResolutionPackage) -> Option<ConflictItemRef<'_>> {
+    match &package.kind {
+        PackageNodeKind::Base => Some(ConflictItemRef::from(&package.name)),
+        PackageNodeKind::Extra(extra) => Some(ConflictItemRef::from((&package.name, extra))),
+        PackageNodeKind::Group(group) => Some(ConflictItemRef::from((&package.name, group))),
+    }
+}
+
+fn is_conflict_recoverable_error(err: &ResolveError) -> bool {
+    match err {
+        ResolveError::Dependencies(inner, ..) => is_conflict_recoverable_error(inner),
+        ResolveError::ConflictingUrls { .. }
+        | ResolveError::ConflictingIndexesForEnvironment { .. }
+        | ResolveError::ConflictingIndexes(..)
+        | ResolveError::DisallowedUrl { .. }
+        | ResolveError::UnhashedPackage(_)
+        | ResolveError::PackageUnavailable(_) => true,
+        _ => false,
+    }
+}
+
+fn conflict_error_package_name(err: &ResolveError) -> Option<&PackageName> {
+    match err {
+        ResolveError::Dependencies(inner, ..) => conflict_error_package_name(inner),
+        ResolveError::ConflictingUrls { package_name, .. }
+        | ResolveError::ConflictingIndexesForEnvironment { package_name, .. }
+        | ResolveError::ConflictingIndexes(package_name, ..)
+        | ResolveError::DisallowedUrl {
+            name: package_name, ..
+        }
+        | ResolveError::UnhashedPackage(package_name)
+        | ResolveError::PackageUnavailable(package_name) => Some(package_name),
+        _ => None,
     }
 }
 

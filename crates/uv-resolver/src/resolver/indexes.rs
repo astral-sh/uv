@@ -5,6 +5,7 @@ use crate::{DependencyMode, Manifest, PythonRequirement, ResolverEnvironment};
 use uv_distribution_types::{IndexMetadata, RequirementSource, ResolutionRecorder};
 use uv_normalize::PackageName;
 use uv_pep508::MarkerTree;
+use uv_pypi_types::ConflictItem;
 
 /// A map of package names to their explicit index.
 ///
@@ -99,5 +100,10 @@ impl Indexes {
             recorder.source_policy(name);
         }
         self.pins.get(name, env)
+    }
+
+    /// Returns all conflict items referenced as explicit fork selectors on pinned indexes.
+    pub(crate) fn conflict_selectors(&self) -> impl Iterator<Item = &ConflictItem> {
+        self.pins.conflict_selectors()
     }
 }

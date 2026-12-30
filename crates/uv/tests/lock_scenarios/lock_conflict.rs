@@ -12145,3 +12145,358 @@ fn conflicting_extras_reuse_pin_from_same_index() -> Result<()> {
 
     Ok(())
 }
+
+/// Many workspace members declaring identical non-interacting conflicts must not cause
+/// exponential `3^(N+1)` resolver fork explosion or quadratic conflict marker bloat.
+///
+/// See: <https://github.com/astral-sh/uv/issues/18317>
+#[test]
+fn many_non_interacting_workspace_conflicts() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let server = PackseServer::from_inline_toml(
+        r#"
+        [packages.driver-prod.versions."1.0.0"]
+        sdist = false
+
+        [packages.driver-prod.versions."2.0.0"]
+        sdist = false
+
+        [packages.driver-dev.versions."1.0.0"]
+        sdist = false
+
+        [packages.driver-dev.versions."2.0.0"]
+        sdist = false
+        "#,
+    )?;
+
+    // 12 members + root = 3^13 = 1,594,323 forks without selective conflict forking.
+    let n = 12;
+    let members: Vec<String> = (0..n).map(|i| format!("pkg-{i:02}")).collect();
+    let deps_list = members
+        .iter()
+        .map(|m| format!(r#""{m}""#))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let prod_list = members
+        .iter()
+        .map(|m| format!(r#""{m}[prod]""#))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let non_prod_list = members
+        .iter()
+        .map(|m| format!(r#""{m}[non-prod]""#))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sources = members
+        .iter()
+        .map(|m| format!("{m} = {{ workspace = true }}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    context.temp_dir.child("pyproject.toml").write_str(&format!(
+        r#"
+        [project]
+        name = "root"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = [{deps_list}]
+
+        [project.optional-dependencies]
+        prod = [{prod_list}]
+        non-prod = [{non_prod_list}]
+
+        [tool.uv.workspace]
+        members = [{deps_list}]
+
+        [tool.uv.sources]
+        {sources}
+
+        [tool.uv]
+        conflicts = [[{{ extra = "prod" }}, {{ extra = "non-prod" }}]]
+        "#
+    ))?;
+
+    for m in &members {
+        context
+            .temp_dir
+            .child(m)
+            .child("pyproject.toml")
+            .write_str(&format!(
+                r#"
+                [project]
+                name = "{m}"
+                version = "0.1.0"
+                requires-python = ">=3.12"
+
+                [project.optional-dependencies]
+                prod = ["driver-prod>=1.0"]
+                non-prod = ["driver-dev>=1.0"]
+
+                [tool.uv]
+                conflicts = [[{{ extra = "prod" }}, {{ extra = "non-prod" }}]]
+                "#
+            ))?;
+    }
+
+    assert_cmd::Command::from_std({
+        let mut cmd = context.lock();
+        cmd.arg("--index-url").arg(server.index_url());
+        cmd
+    })
+    .timeout(Duration::from_secs(30))
+    .assert()
+    .success();
+
+    // Lockfile must remain fresh under `--locked` and free of cross-member conflict marker bloat.
+    let lock = context.read("uv.lock");
+    assert!(
+        !lock.contains("extra-6-pkg-"),
+        "expected clean lock edges without cross-member conflict marker bloat:\n{lock}"
+    );
+    assert!(lock.contains(r#"name = "driver-prod""#));
+    assert!(lock.contains(r#"name = "driver-dev""#));
+
+    assert_cmd::Command::from_std({
+        let mut cmd = context.lock();
+        cmd.arg("--index-url")
+            .arg(server.index_url())
+            .arg("--locked");
+        cmd
+    })
+    .assert()
+    .success();
+
+    // Installing either conflicting extra succeeds; installing both fails.
+    assert_cmd::Command::from_std({
+        let mut cmd = context.sync();
+        cmd.arg("--frozen")
+            .arg("--index-url")
+            .arg(server.index_url())
+            .arg("--extra=prod");
+        cmd
+    })
+    .assert()
+    .success();
+
+    assert_cmd::Command::from_std({
+        let mut cmd = context.sync();
+        cmd.arg("--frozen")
+            .arg("--index-url")
+            .arg(server.index_url())
+            .arg("--extra=non-prod");
+        cmd
+    })
+    .assert()
+    .success();
+
+    assert_cmd::Command::from_std({
+        let mut cmd = context.sync();
+        cmd.arg("--frozen")
+            .arg("--index-url")
+            .arg(server.index_url())
+            .arg("--extra=prod")
+            .arg("--extra=non-prod");
+        cmd
+    })
+    .assert()
+    .code(2);
+
+    assert_cmd::Command::from_std({
+        let mut cmd = context.sync();
+        cmd.arg("--frozen")
+            .arg("--index-url")
+            .arg(server.index_url())
+            .arg("--extra=prod")
+            .arg("--package=pkg-00")
+            .arg("--extra=non-prod");
+        cmd
+    })
+    .assert()
+    .code(2);
+
+    Ok(())
+}
+
+/// Even when an unsplit resolution succeeds, a conflicting extra that tightens a shared
+/// dependency's version (e.g. `shared<2` vs unconstrained `shared`) must still be forked so
+/// environments excluding that extra resolve to the newer version.
+#[test]
+fn selective_conflict_forking_promotes_soft_version_tightening() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let server = PackseServer::from_inline_toml(
+        r#"
+        [packages.shared.versions."1.0.0"]
+        sdist = false
+
+        [packages.shared.versions."2.0.0"]
+        sdist = false
+        "#,
+    )?;
+
+    // Name `z_other` after `a_pinned` so `uv`'s LIFO fork stack solves `z_other` first (picking
+    // `shared==2.0.0`) before `a_pinned` (picking `shared==1.0.0`). Without promoting this
+    // conflict set, an unsplit solve would only select `shared==1.0.0`.
+    context.temp_dir.child("pyproject.toml").write_str(
+        r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["shared"]
+
+        [project.optional-dependencies]
+        a_pinned = ["shared<2"]
+        z_other = []
+
+        [tool.uv]
+        conflicts = [[{ extra = "a_pinned" }, { extra = "z_other" }]]
+        "#,
+    )?;
+
+    assert_cmd::Command::from_std({
+        let mut cmd = context.lock();
+        cmd.arg("--index-url").arg(server.index_url());
+        cmd
+    })
+    .assert()
+    .success();
+
+    let lock = context.read("uv.lock");
+    assert!(
+        lock.contains(r#"version = "1.0.0""#) && lock.contains(r#"version = "2.0.0""#),
+        "expected both 1.0.0 (for pinned) and 2.0.0 (for base/other) in lockfile:\n{lock}"
+    );
+
+    Ok(())
+}
+
+/// In a workspace mixing many non-interacting conflicts with one real version conflict, only the
+/// conflicting member's conflict set is forked while the rest stay unsplit.
+#[test]
+fn selective_conflict_forking_promotes_only_conflicting_member() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+
+    let server = PackseServer::from_inline_toml(
+        r#"
+        [packages.driver-prod.versions."1.0.0"]
+        sdist = false
+
+        [packages.driver-dev.versions."1.0.0"]
+        sdist = false
+
+        [packages.shared.versions."1.0.0"]
+        sdist = false
+
+        [packages.shared.versions."2.0.0"]
+        sdist = false
+        "#,
+    )?;
+
+    // 10 non-conflicting members + 1 conflicting member + root = 3^12 = 531,441 forks naively.
+    let n = 10;
+    let mut members: Vec<String> = (0..n).map(|i| format!("pkg-{i:02}")).collect();
+    members.push("pkg-conflict".to_string());
+    let members_list = members
+        .iter()
+        .map(|m| format!(r#""{m}""#))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let prod_list = (0..n)
+        .map(|i| format!(r#""pkg-{i:02}[prod]""#))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let non_prod_list = (0..n)
+        .map(|i| format!(r#""pkg-{i:02}[non-prod]""#))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sources = members
+        .iter()
+        .map(|m| format!("{m} = {{ workspace = true }}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    context.temp_dir.child("pyproject.toml").write_str(&format!(
+        r#"
+        [project]
+        name = "root"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = [{members_list}]
+
+        [project.optional-dependencies]
+        prod = [{prod_list}]
+        non-prod = [{non_prod_list}]
+
+        [tool.uv.workspace]
+        members = [{members_list}]
+
+        [tool.uv.sources]
+        {sources}
+
+        [tool.uv]
+        conflicts = [[{{ extra = "prod" }}, {{ extra = "non-prod" }}]]
+        "#
+    ))?;
+
+    for i in 0..n {
+        let m = format!("pkg-{i:02}");
+        context
+            .temp_dir
+            .child(&m)
+            .child("pyproject.toml")
+            .write_str(&format!(
+                r#"
+                [project]
+                name = "{m}"
+                version = "0.1.0"
+                requires-python = ">=3.12"
+
+                [project.optional-dependencies]
+                prod = ["driver-prod>=1.0"]
+                non-prod = ["driver-dev>=1.0"]
+
+                [tool.uv]
+                conflicts = [[{{ extra = "prod" }}, {{ extra = "non-prod" }}]]
+                "#
+            ))?;
+    }
+
+    context
+        .temp_dir
+        .child("pkg-conflict")
+        .child("pyproject.toml")
+        .write_str(
+            r#"
+            [project]
+            name = "pkg-conflict"
+            version = "0.1.0"
+            requires-python = ">=3.12"
+
+            [project.optional-dependencies]
+            old = ["shared==1.0.0"]
+            new = ["shared==2.0.0"]
+
+            [tool.uv]
+            conflicts = [[{ extra = "old" }, { extra = "new" }]]
+            "#,
+        )?;
+
+    assert_cmd::Command::from_std({
+        let mut cmd = context.lock();
+        cmd.arg("--index-url").arg(server.index_url());
+        cmd
+    })
+    .timeout(Duration::from_secs(30))
+    .assert()
+    .success();
+
+    let lock = context.read("uv.lock");
+    assert!(
+        lock.contains(r#"version = "1.0.0""#) && lock.contains(r#"version = "2.0.0""#),
+        "expected both versions of `shared` in lockfile:\n{lock}"
+    );
+
+    Ok(())
+}
