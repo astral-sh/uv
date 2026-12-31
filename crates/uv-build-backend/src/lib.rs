@@ -392,12 +392,17 @@ fn find_module_path_from_package_name(
         Ok(module_relative)
     } else {
         // This name is always lowercase.
-        let module_relative = PathBuf::from(package_name.as_dist_info_name().to_string());
+        let module_name = package_name.as_dist_info_name().to_string();
+        let module_relative = PathBuf::from(&module_name);
         let init_py = src_root.join(&module_relative).join("__init__.py");
-        if !init_py.is_file() {
-            return Err(Error::MissingInitPy(init_py));
+        if init_py.is_file() {
+            return Ok(module_relative);
         }
-        Ok(module_relative)
+        let single_file = PathBuf::from(format!("{module_name}.py"));
+        if src_root.join(&single_file).is_file() {
+            return Ok(single_file);
+        }
+        Err(Error::MissingInitPy(init_py))
     }
 }
 
@@ -436,14 +441,26 @@ fn module_path_from_module_name(src_root: &Path, module_name: &str) -> Result<Pa
             .map_err(|err| Error::InvalidModuleName(module_name.to_string(), err))?;
     }
 
-    // Check that an `__init__.py[i]` exists for the module.
+    // Check that an `__init__.py[i]` exists for the module, or a single-file `.py` module for
+    // regular (non-stubs) modules.
     let init_py =
         src_root
             .join(&module_relative)
             .join(if stubs { "__init__.pyi" } else { "__init__.py" });
-    if !init_py.is_file() {
+    let resolved_relative = if init_py.is_file() {
+        module_relative.clone()
+    } else if !stubs {
+        let mut single_file = module_relative.as_os_str().to_os_string();
+        single_file.push(".py");
+        let single_file = PathBuf::from(single_file);
+        if src_root.join(&single_file).is_file() {
+            single_file
+        } else {
+            return Err(Error::MissingInitPy(init_py));
+        }
+    } else {
         return Err(Error::MissingInitPy(init_py));
-    }
+    };
 
     // For a namespace, check that the directories above the lowest are namespace directories.
     for namespace_dir in module_relative.ancestors().skip(1) {
@@ -454,7 +471,7 @@ fn module_path_from_module_name(src_root: &Path, module_name: &str) -> Result<Pa
         }
     }
 
-    Ok(module_relative)
+    Ok(resolved_relative)
 }
 
 /// Visit virtual environment markers before archiving their contents, then sort by file name.
@@ -2093,5 +2110,156 @@ mod tests {
         requires = ["uv_build>=0.5.15,<0.6.0"]
         build-backend = "uv_build"
         "#);
+    }
+
+    /// Regression test for #16766: single-file Python module in a flat layout (`module-root = ""`).
+    #[test]
+    fn single_file_module_flat_layout() {
+        let _guard = uv_preview::test::with_features(&[]);
+        let src = TempDir::new().unwrap();
+        let pyproject_toml = indoc! {r#"
+            [project]
+            name = "pysolr"
+            version = "1.0.0"
+
+            [tool.uv.build-backend]
+            module-name = "pysolr"
+            module-root = ""
+
+            [build-system]
+            requires = ["uv_build>=0.5.15,<0.6.0"]
+            build-backend = "uv_build"
+        "#};
+        fs_err::write(src.path().join("pyproject.toml"), pyproject_toml).unwrap();
+        fs_err::write(src.path().join("pysolr.py"), "VALUE = 42\n").unwrap();
+        fs_err::write(src.path().join("unrelated.py"), "# not included\n").unwrap();
+
+        let dist = TempDir::new().unwrap();
+        let build = build(src.path(), dist.path()).unwrap();
+
+        assert!(
+            build
+                .source_dist_contents
+                .iter()
+                .any(|p| p == "pysolr-1.0.0/pysolr.py")
+        );
+        assert!(
+            !build
+                .source_dist_contents
+                .iter()
+                .any(|p| p.contains("unrelated.py"))
+        );
+        assert!(build.wheel_contents.iter().any(|p| p == "pysolr.py"));
+        assert!(
+            !build
+                .wheel_contents
+                .iter()
+                .any(|p| p.contains("unrelated.py"))
+        );
+
+        // Editable wheel also succeeds.
+        let editable_dist = TempDir::new().unwrap();
+        let editable =
+            build_editable(src.path(), editable_dist.path(), None, "0.5.15", false).unwrap();
+        assert_eq!(editable.to_string(), "pysolr-1.0.0-py3-none-any.whl");
+    }
+
+    /// Regression test for #16766: single-file module inferred from package name under `src/`,
+    /// plus mixed multi-module and dotted namespace single-file modules.
+    #[test]
+    fn single_file_module_inferred_and_namespace() {
+        let _guard = uv_preview::test::with_features(&[]);
+        // 1. Inferred from package name under default `src/` module-root.
+        let src = TempDir::new().unwrap();
+        fs_err::write(
+            src.path().join("pyproject.toml"),
+            indoc! {r#"
+                [project]
+                name = "my-helper"
+                version = "0.1.0"
+
+                [build-system]
+                requires = ["uv_build>=0.5.15,<0.6.0"]
+                build-backend = "uv_build"
+            "#},
+        )
+        .unwrap();
+        fs_err::create_dir_all(src.path().join("src")).unwrap();
+        fs_err::write(src.path().join("src").join("my_helper.py"), "X = 1\n").unwrap();
+
+        let dist = TempDir::new().unwrap();
+        let built = build(src.path(), dist.path()).unwrap();
+        assert!(
+            built
+                .source_dist_contents
+                .iter()
+                .any(|p| p == "my_helper-0.1.0/src/my_helper.py")
+        );
+        assert!(built.wheel_contents.iter().any(|p| p == "my_helper.py"));
+
+        // 2. Dotted namespace single-file module + regular package directory together.
+        let src2 = TempDir::new().unwrap();
+        fs_err::write(
+            src2.path().join("pyproject.toml"),
+            indoc! {r#"
+                [project]
+                name = "mixed-pkg"
+                version = "0.2.0"
+
+                [tool.uv.build-backend]
+                module-name = ["my_ns.leaf", "regular_pkg"]
+
+                [build-system]
+                requires = ["uv_build>=0.5.15,<0.6.0"]
+                build-backend = "uv_build"
+            "#},
+        )
+        .unwrap();
+        fs_err::create_dir_all(src2.path().join("src").join("my_ns")).unwrap();
+        fs_err::write(
+            src2.path().join("src").join("my_ns").join("leaf.py"),
+            "Y = 2\n",
+        )
+        .unwrap();
+        fs_err::create_dir_all(src2.path().join("src").join("regular_pkg")).unwrap();
+        fs_err::write(
+            src2.path()
+                .join("src")
+                .join("regular_pkg")
+                .join("__init__.py"),
+            "Z = 3\n",
+        )
+        .unwrap();
+
+        let dist2 = TempDir::new().unwrap();
+        let built2 = build(src2.path(), dist2.path()).unwrap();
+        assert!(
+            built2
+                .source_dist_contents
+                .iter()
+                .any(|p| p == "mixed_pkg-0.2.0/src/my_ns/leaf.py")
+        );
+        assert!(
+            built2
+                .source_dist_contents
+                .iter()
+                .any(|p| p == "mixed_pkg-0.2.0/src/regular_pkg/__init__.py")
+        );
+        assert!(built2.wheel_contents.iter().any(|p| p == "my_ns/leaf.py"));
+        assert!(
+            built2
+                .wheel_contents
+                .iter()
+                .any(|p| p == "regular_pkg/__init__.py")
+        );
+
+        // Namespace parent directory still forbids `__init__.py`.
+        fs_err::write(
+            src2.path().join("src").join("my_ns").join("__init__.py"),
+            "",
+        )
+        .unwrap();
+        let err = build(src2.path(), dist2.path()).unwrap_err();
+        assert!(matches!(err, Error::NotANamespace(_)));
     }
 }
