@@ -209,10 +209,12 @@ impl<'a, Context: BuildContext> LookaheadResolver<'a, Context> {
             } else {
                 // Run the PEP 517 build process to extract metadata from the source distribution.
                 let hash_options = hasher.hash_options_for_metadata(&dist);
-                let archive =
-                    box_future(|| self.database.get_or_build_wheel_metadata(&dist, hash_options))
-                        .await
-                        .map_err(|err| Error::from_dist(dist, err))?;
+                let archive = box_future(|| {
+                    self.database
+                        .get_or_build_wheel_metadata(&dist, hash_options)
+                })
+                .await
+                .map_err(|err| Error::from_dist(dist, err))?;
 
                 let metadata = archive.metadata.clone();
 

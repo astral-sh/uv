@@ -281,7 +281,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         }
     }
 
-        /// Download and build a [`SourceDist`].
+    /// Download and build a [`SourceDist`].
     pub(crate) fn download_and_build<'data>(
         &'data self,
         source: &'data BuildableSource<'data>,
@@ -540,10 +540,8 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             BuildableSource::Dist(SourceDist::Directory(dist)) => box_future(move || async move {
                 let resource = DirectorySourceUrl::from(dist);
                 let tree = LocalSourceTree::new(source, &resource, &hashes)?;
-                box_future(|| {
-                    self.source_tree_metadata(tree, client.unmanaged.credentials_cache())
-                })
-                .await
+                box_future(|| self.source_tree_metadata(tree, client.unmanaged.credentials_cache()))
+                    .await
             }),
             BuildableSource::Dist(SourceDist::Path(dist)) => box_future(move || async move {
                 let cache_shard = self.build_context.cache().shard(
@@ -2642,10 +2640,9 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         cache_shard: &CacheShard,
         metadata_entry: &CacheEntry,
     ) -> Result<ArchiveMetadata, Error> {
-        let mut metadata = if let Some(metadata) = box_future(|| {
-            self.build_metadata(source, source_root, subdirectory, NoSources::None)
-        })
-        .await?
+        let mut metadata = if let Some(metadata) =
+            box_future(|| self.build_metadata(source, source_root, subdirectory, NoSources::None))
+                .await?
         {
             fs::create_dir_all(metadata_entry.dir())
                 .await

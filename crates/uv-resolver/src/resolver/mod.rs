@@ -2375,7 +2375,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         unavailable_version
     }
 
-        /// Fetch the metadata for a stream of packages and versions.
+    /// Fetch the metadata for a stream of packages and versions.
     async fn fetch<Provider: ResolverProvider>(
         self: Arc<Self>,
         provider: Arc<Provider>,
@@ -2585,8 +2585,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     }
                 }
 
-                let metadata =
-                    box_future(|| provider.get_or_build_wheel_metadata(&dist)).await?;
+                let metadata = box_future(|| provider.get_or_build_wheel_metadata(&dist)).await?;
 
                 Ok(Some(Response::Dist { dist, metadata }))
             }

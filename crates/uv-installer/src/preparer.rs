@@ -82,8 +82,8 @@ impl<'a, Context: BuildContext> Preparer<'a, Context> {
         distributions
             .into_iter()
             .map(async |dist| {
-                let wheel = box_future(|| self.get_wheel((*dist).clone(), in_flight, resolution))
-                    .await?;
+                let wheel =
+                    box_future(|| self.get_wheel((*dist).clone(), in_flight, resolution)).await?;
                 if let Some(reporter) = self.reporter.as_ref() {
                     reporter.on_progress(&wheel);
                 }
@@ -188,18 +188,18 @@ impl<'a, Context: BuildContext> Preparer<'a, Context> {
             })
             .map_err(|err| Error::from_dist(dist.clone(), err, resolution))
             .await
-                .and_then(|wheel: LocalWheel| {
-                    if let Some(digests) = expected.first_mismatch(wheel.hashes()) {
-                        let err = uv_distribution::Error::hash_mismatch(
-                            dist.to_string(),
-                            digests,
-                            wheel.hashes(),
-                        );
-                        return Err(Error::from_dist(dist, err, resolution));
-                    }
-                    Ok(wheel)
-                })
-                .map(CachedDist::from);
+            .and_then(|wheel: LocalWheel| {
+                if let Some(digests) = expected.first_mismatch(wheel.hashes()) {
+                    let err = uv_distribution::Error::hash_mismatch(
+                        dist.to_string(),
+                        digests,
+                        wheel.hashes(),
+                    );
+                    return Err(Error::from_dist(dist, err, resolution));
+                }
+                Ok(wheel)
+            })
+            .map(CachedDist::from);
             match result {
                 Ok(cached) => {
                     in_flight.downloads.done(id, Ok(cached.clone()));

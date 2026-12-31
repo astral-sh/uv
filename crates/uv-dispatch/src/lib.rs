@@ -455,12 +455,13 @@ impl BuildContext for BuildDispatch<'_> {
             )
             .with_build_stack(build_stack),
         )?;
-        let resolution = Resolution::from(box_future(|| resolver.resolve()).await.map_err(|source| {
-            BuildDispatchError::ResolveRequirements {
-                requirements: requirements.to_vec(),
-                source,
-            }
-        })?);
+        let resolution =
+            Resolution::from(box_future(|| resolver.resolve()).await.map_err(|source| {
+                BuildDispatchError::ResolveRequirements {
+                    requirements: requirements.to_vec(),
+                    source,
+                }
+            })?);
         Ok(ResolvedRequirements::new(resolution, hasher))
     }
 
