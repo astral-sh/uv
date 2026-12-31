@@ -17,6 +17,7 @@ use std::sync::Arc;
 use fs_err::tokio as fs;
 use futures::{FutureExt, TryStreamExt};
 use reqwest::{Response, StatusCode};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tracing::{Instrument, debug, info_span, instrument, warn};
 
@@ -34,7 +35,7 @@ use uv_distribution_types::{
     ExtraBuildRequirement, GitDirectorySourceUrl, GitPathSourceUrl, Hashed, IndexUrl,
     PathSourceUrl, RemoteSource, RequirementSource, RequiresPython, SourceDist, SourceUrl,
 };
-use uv_fs::{Simplified, rename_with_retry, write_atomic};
+use uv_fs::{LockedFile, Simplified, rename_with_retry, write_atomic};
 use uv_git::{Fetch, GitHttpSettings, GitResolver};
 use uv_git_types::{GitHubRepository, GitOid, GitUrl};
 use uv_metadata::read_archive_metadata;
@@ -275,6 +276,36 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             reporter: Some(reporter),
             ..self
         }
+    }
+
+    /// Acquire the advisory lock for a source distribution cache shard.
+    ///
+    /// Top-level source builds (empty `build_stack`) acquire a permit before opening the `.lock`
+    /// file so queued builds do not each hold an open file descriptor while waiting for a build
+    /// slot. Nested PEP 517 build dependencies (`!build_stack.is_empty()`) bypass this gate so a
+    /// parent holding a permit cannot deadlock waiting on its own build dependencies.
+    ///
+    /// Returns `(lock, permit)` so the `.lock` file descriptor is closed before the permit is
+    /// released on drop.
+    async fn acquire_shard_lock(
+        &self,
+        cache_shard: &CacheShard,
+    ) -> Result<(LockedFile, Option<OwnedSemaphorePermit>), Error> {
+        let permit = if self.build_stack.is_none_or(BuildStack::is_empty) {
+            Some(
+                self.build_context
+                    .concurrency()
+                    .source_locks_semaphore
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .expect("source lock semaphore is never closed"),
+            )
+        } else {
+            None
+        };
+        let lock = cache_shard.lock().await.map_err(Error::CacheLock)?;
+        Ok((lock, permit))
     }
 
     /// Download and build a [`SourceDist`].
@@ -672,7 +703,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         hashes: ArtifactHashPolicy<'_>,
         client: &ManagedClient<'_>,
     ) -> Result<BuiltWheelMetadata, Error> {
-        let _lock = cache_shard.lock().await.map_err(Error::CacheLock)?;
+        let _lock = self.acquire_shard_lock(cache_shard).await?;
 
         // Fetch the revision for the source distribution.
         let revision = self
@@ -796,7 +827,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         hashes: ArtifactHashPolicy<'_>,
         client: &ManagedClient<'_>,
     ) -> Result<ArchiveMetadata, Error> {
-        let _lock = cache_shard.lock().await.map_err(Error::CacheLock)?;
+        let _lock = self.acquire_shard_lock(cache_shard).await?;
 
         // Fetch the revision for the source distribution.
         let revision = self
@@ -1017,7 +1048,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         tags: &Tags,
         hashes: ExpectedHashes<'_>,
     ) -> Result<BuiltWheelMetadata, Error> {
-        let _lock = cache_shard.lock().await.map_err(Error::CacheLock)?;
+        let _lock = self.acquire_shard_lock(cache_shard).await?;
         let archive = LocalSourceArchive::new(&resource.path, resource.url, resource.ext)?;
 
         // Fetch the revision for the source distribution.
@@ -1120,7 +1151,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         cache_shard: &CacheShard,
         hashes: ExpectedHashes<'_>,
     ) -> Result<ArchiveMetadata, Error> {
-        let _lock = cache_shard.lock().await.map_err(Error::CacheLock)?;
+        let _lock = self.acquire_shard_lock(cache_shard).await?;
         let archive = LocalSourceArchive::new(&resource.path, resource.url, resource.ext)?;
 
         // Fetch the revision for the source distribution.
@@ -1260,7 +1291,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         let cache_shard = tree.cache_shard(self.build_context.cache());
 
         // Acquire the advisory lock.
-        let _lock = cache_shard.lock().await.map_err(Error::CacheLock)?;
+        let _lock = self.acquire_shard_lock(&cache_shard).await?;
 
         // Fetch the revision for the source distribution.
         let LocalRevisionPointer {
@@ -1383,7 +1414,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         let cache_shard = tree.cache_shard(self.build_context.cache());
 
         // Acquire the advisory lock.
-        let _lock = cache_shard.lock().await.map_err(Error::CacheLock)?;
+        let _lock = self.acquire_shard_lock(&cache_shard).await?;
 
         // Fetch the revision for the source distribution.
         let LocalRevisionPointer { revision, .. } =
@@ -1912,7 +1943,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         );
 
         // Acquire the advisory lock.
-        let _lock = cache_shard.lock().await.map_err(Error::CacheLock)?;
+        let _lock = self.acquire_shard_lock(&cache_shard).await?;
 
         // We don't track any cache information for Git-based source distributions; they're assumed
         // to be immutable.
@@ -2098,7 +2129,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         );
 
         // Acquire the advisory lock.
-        let _lock = cache_shard.lock().await.map_err(Error::CacheLock)?;
+        let _lock = self.acquire_shard_lock(&cache_shard).await?;
 
         let path = if let Some(subdirectory) = resource.subdirectory {
             Cow::Owned(fetch.path().join(subdirectory))

@@ -28,6 +28,10 @@ pub struct Concurrency {
     pub downloads_semaphore: Arc<Semaphore>,
     /// A global semaphore to limit the number of concurrent builds.
     pub builds_semaphore: Arc<Semaphore>,
+    /// A global semaphore to bound top-level source cache-shard locks to active build slots so
+    /// queued source builds do not hold open `.lock` file descriptors before a build slot is
+    /// available.
+    pub source_locks_semaphore: Arc<Semaphore>,
 }
 
 /// Custom `Debug` to hide semaphore fields from `--show-settings` output.
@@ -70,6 +74,7 @@ impl Concurrency {
             cache_reads,
             downloads_semaphore: Arc::new(Semaphore::new(downloads)),
             builds_semaphore: Arc::new(Semaphore::new(builds)),
+            source_locks_semaphore: Arc::new(Semaphore::new(builds)),
         }
     }
 

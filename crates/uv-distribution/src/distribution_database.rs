@@ -871,7 +871,9 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
     ) -> Result<Archive, Error> {
         let expected_size = dist.required_size();
 
-        // Acquire an advisory lock, to guard against concurrent writes.
+        // Acquire a download slot before opening the advisory lock file so queued downloads do
+        // not each hold an open `.lock` file descriptor while waiting on the download semaphore.
+        let _permit = self.client.acquire().await;
         let _lock = Self::lock_wheel(wheel_entry, filename).await?;
 
         // Create an entry for the HTTP cache.
@@ -972,14 +974,9 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
 
         let archive = self
             .client
-            .managed(|client| {
-                client.cached_client().get_serde_with_retry(
-                    req,
-                    &http_entry,
-                    cache_control.clone(),
-                    download,
-                )
-            })
+            .unmanaged
+            .cached_client()
+            .get_serde_with_retry(req, &http_entry, cache_control.clone(), download)
             .await
             .map_err(|err| match err {
                 CachedClientError::Callback { err, .. } => err,
@@ -992,22 +989,14 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             archive
         } else {
             self.client
-                .managed(async |client| {
-                    client
-                        .cached_client()
-                        .skip_cache_with_retry(
-                            self.request(url)?,
-                            &http_entry,
-                            cache_control,
-                            download,
-                        )
-                        .await
-                        .map_err(|err| match err {
-                            CachedClientError::Callback { err, .. } => err,
-                            CachedClientError::Client(err) => Error::Client(err),
-                        })
-                })
-                .await?
+                .unmanaged
+                .cached_client()
+                .skip_cache_with_retry(self.request(url)?, &http_entry, cache_control, download)
+                .await
+                .map_err(|err| match err {
+                    CachedClientError::Callback { err, .. } => err,
+                    CachedClientError::Client(err) => Error::Client(err),
+                })?
         };
 
         Ok(archive)
@@ -1027,7 +1016,9 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
     ) -> Result<Archive, Error> {
         let expected_size = dist.required_size();
 
-        // Acquire an advisory lock, to guard against concurrent writes.
+        // Acquire a download slot before opening the advisory lock file so queued downloads do
+        // not each hold an open `.lock` file descriptor while waiting on the download semaphore.
+        let _permit = self.client.acquire().await;
         let _lock = Self::lock_wheel(wheel_entry, filename).await?;
 
         // Create an entry for the HTTP cache.
@@ -1077,14 +1068,9 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
 
         let archive = self
             .client
-            .managed(|client| {
-                client.cached_client().get_serde_with_retry(
-                    req,
-                    &http_entry,
-                    cache_control.clone(),
-                    download,
-                )
-            })
+            .unmanaged
+            .cached_client()
+            .get_serde_with_retry(req, &http_entry, cache_control.clone(), download)
             .await
             .map_err(|err| match err {
                 CachedClientError::Callback { err, .. } => err,
@@ -1097,22 +1083,14 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
             archive
         } else {
             self.client
-                .managed(async |client| {
-                    client
-                        .cached_client()
-                        .skip_cache_with_retry(
-                            self.request(url)?,
-                            &http_entry,
-                            cache_control,
-                            download,
-                        )
-                        .await
-                        .map_err(|err| match err {
-                            CachedClientError::Callback { err, .. } => err,
-                            CachedClientError::Client(err) => Error::Client(err),
-                        })
-                })
-                .await?
+                .unmanaged
+                .cached_client()
+                .skip_cache_with_retry(self.request(url)?, &http_entry, cache_control, download)
+                .await
+                .map_err(|err| match err {
+                    CachedClientError::Callback { err, .. } => err,
+                    CachedClientError::Client(err) => Error::Client(err),
+                })?
         };
 
         Ok(archive)
@@ -1444,7 +1422,9 @@ impl<'a, Context: BuildContext> DistributionDatabase<'a, Context> {
         hashes: ExpectedHashes<'_>,
         output_hash: Option<HashAlgorithm>,
     ) -> Result<LocalWheel, Error> {
-        // Acquire an advisory lock, to guard against concurrent writes.
+        // Bound concurrent wheel cache locks to the download semaphore so bulk local installs
+        // do not open one `.lock` file descriptor per wheel simultaneously.
+        let _permit = self.client.acquire().await;
         let _lock = Self::lock_wheel(&wheel_entry, filename).await?;
 
         // Determine the last-modified time of the wheel.
@@ -1867,6 +1847,11 @@ impl<'a> ManagedClient<'a> {
     /// Return the indexes configured for the underlying registry client.
     pub fn index_locations(&self) -> &IndexLocations {
         self.unmanaged.index_locations()
+    }
+
+    /// Acquire a concurrency permit from the download semaphore.
+    pub async fn acquire(&self) -> tokio::sync::SemaphorePermit<'_> {
+        self.control.acquire().await.unwrap()
     }
 
     /// Perform a request using the client, respecting the concurrency limit.

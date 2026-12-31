@@ -7,7 +7,7 @@ use anyhow::Result;
 use rustc_hash::FxHashSet;
 
 use uv_cache::Cache;
-use uv_configuration::{BuildKind, BuildOptions, BuildOutput, NoSources};
+use uv_configuration::{BuildKind, BuildOptions, BuildOutput, Concurrency, NoSources};
 use uv_distribution_filename::DistFilename;
 use uv_distribution_types::{
     BuildableSource, CachedDist, ConfigSettings, DependencyMetadata, DistributionId,
@@ -98,6 +98,9 @@ pub trait BuildContext {
 
     /// The explicit wheel variant target, if the user supplied one.
     fn variants_target(&self) -> Option<&SupportedVariantProperties>;
+
+    /// Return the configured concurrency limits and semaphores.
+    fn concurrency(&self) -> &Concurrency;
 
     /// Return a reference to the cache.
     fn cache(&self) -> &Cache;
@@ -339,6 +342,11 @@ pub struct BuildStack(FxHashSet<DistributionId>);
 impl BuildStack {
     pub fn contains(&self, id: &DistributionId) -> bool {
         self.0.contains(id)
+    }
+
+    /// Return `true` if no distributions are currently being built on the stack.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 
     /// Push a package onto the stack.
