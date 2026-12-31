@@ -270,7 +270,7 @@ fn wrong_backtracking_indirect() -> Result<()> {
     uv_snapshot!(filters, cmd, @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolved 5 packages in [TIME]
+    Resolved 4 packages in [TIME]
     "
     );
 
@@ -286,11 +286,11 @@ fn wrong_backtracking_indirect() -> Result<()> {
 
         [[package]]
         name = "a"
-        version = "2.0.0"
+        version = "1.0.0"
         source = { registry = "http://[LOCALHOST]/simple/" }
-        sdist = { url = "http://[LOCALHOST]/files/a-2.0.0.tar.gz", hash = "sha256:9610291c2bd57390019f58ca72d0dd4584bb9e7073fa347633ed8bc7267fccfe", upload-time = "2024-03-24T00:00:00Z" }
+        sdist = { url = "http://[LOCALHOST]/files/a-1.0.0.tar.gz", hash = "sha256:957f99ff1d65ce0d7883d50f4e67ed8d4b42e76d2c2b5e62384ff0ba538647b5", upload-time = "2024-03-24T00:00:00Z" }
         wheels = [
-            { url = "http://[LOCALHOST]/files/a-2.0.0-py3-none-any.whl", hash = "sha256:833374310e0a15880f3be9e6d082f527c9ac70129b2054d733da9b754315361f", upload-time = "2024-03-24T00:00:00Z" },
+            { url = "http://[LOCALHOST]/files/a-1.0.0-py3-none-any.whl", hash = "sha256:f936eedc194aa91ca01a4c6c9981136ca6c75ce6df47e3951b12522881dce809", upload-time = "2024-03-24T00:00:00Z" },
         ]
 
         [[package]]
@@ -307,14 +307,14 @@ fn wrong_backtracking_indirect() -> Result<()> {
 
         [[package]]
         name = "b-inner"
-        version = "1.0.0"
+        version = "2.0.9"
         source = { registry = "http://[LOCALHOST]/simple/" }
         dependencies = [
-            { name = "too-old" },
+            { name = "a" },
         ]
-        sdist = { url = "http://[LOCALHOST]/files/b_inner-1.0.0.tar.gz", hash = "sha256:9593374b380761095c60460348d2134a778370ccb51d1bb8a9893c7d51934c8c", upload-time = "2024-03-24T00:00:00Z" }
+        sdist = { url = "http://[LOCALHOST]/files/b_inner-2.0.9.tar.gz", hash = "sha256:3ebf5027bc0079a70dd7176c8655fbc25359032a99c9c5a4f9171e5360969f51", upload-time = "2024-03-24T00:00:00Z" }
         wheels = [
-            { url = "http://[LOCALHOST]/files/b_inner-1.0.0-py3-none-any.whl", hash = "sha256:dc550a3821df74da8f99f92aeff395eae8f050034fe8403a13043d42dca06a95", upload-time = "2024-03-24T00:00:00Z" },
+            { url = "http://[LOCALHOST]/files/b_inner-2.0.9-py3-none-any.whl", hash = "sha256:f9ebb01edb529713f895a46f31791a944f514c2371069596dd6607b26ca706a0", upload-time = "2024-03-24T00:00:00Z" },
         ]
 
         [[package]]
@@ -330,15 +330,6 @@ fn wrong_backtracking_indirect() -> Result<()> {
         requires-dist = [
             { name = "a" },
             { name = "b" },
-        ]
-
-        [[package]]
-        name = "too-old"
-        version = "1.0.0"
-        source = { registry = "http://[LOCALHOST]/simple/" }
-        sdist = { url = "http://[LOCALHOST]/files/too_old-1.0.0.tar.gz", hash = "sha256:91e0cdc85c04e313e2a5cf8b4ad6459e61594f62d91b04ad658ae44d48b1644a", upload-time = "2024-03-24T00:00:00Z" }
-        wheels = [
-            { url = "http://[LOCALHOST]/files/too_old-1.0.0-py3-none-any.whl", hash = "sha256:7efb79d455d0a679335ce5abee7d3bf298cac8c6e0aa19654b7c033d603c93ef", upload-time = "2024-03-24T00:00:00Z" },
         ]
         "#
         );
@@ -1187,7 +1178,7 @@ fn fork_incomplete_markers() -> Result<()> {
     uv_snapshot!(filters, cmd, @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolved 5 packages in [TIME]
+    Resolved 4 packages in [TIME]
     "
     );
 
@@ -1714,7 +1705,7 @@ fn fork_marker_inherit_combined_disallowed() -> Result<()> {
     uv_snapshot!(filters, cmd, @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolved 5 packages in [TIME]
+    Resolved 4 packages in [TIME]
     "
     );
 
@@ -1881,7 +1872,7 @@ fn fork_marker_inherit_combined() -> Result<()> {
     uv_snapshot!(filters, cmd, @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolved 5 packages in [TIME]
+    Resolved 4 packages in [TIME]
     "
     );
 
@@ -2187,7 +2178,7 @@ fn fork_marker_inherit_transitive() -> Result<()> {
     uv_snapshot!(filters, cmd, @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolved 5 packages in [TIME]
+    Resolved 4 packages in [TIME]
     "
     );
 
@@ -2477,7 +2468,7 @@ fn fork_marker_limited_inherit() -> Result<()> {
     uv_snapshot!(filters, cmd, @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolved 5 packages in [TIME]
+    Resolved 4 packages in [TIME]
     "
     );
 
@@ -2782,7 +2773,7 @@ fn fork_marker_track() -> Result<()> {
     uv_snapshot!(filters, cmd, @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolved 5 packages in [TIME]
+    Resolved 4 packages in [TIME]
     "
     );
 
@@ -4038,7 +4029,7 @@ fn preferences_dependent_forking() -> Result<()> {
     uv_snapshot!(filters, cmd, @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolved 5 packages in [TIME]
+    Resolved 4 packages in [TIME]
     "
     );
 
@@ -4210,7 +4201,7 @@ fn fork_remaining_universe_partitioning() -> Result<()> {
     uv_snapshot!(filters, cmd, @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolved 5 packages in [TIME]
+    Resolved 4 packages in [TIME]
     "
     );
 
@@ -5928,7 +5919,7 @@ fn specific_architecture() -> Result<()> {
     uv_snapshot!(filters, cmd, @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolved 5 packages in [TIME]
+    Resolved 4 packages in [TIME]
     "
     );
 
