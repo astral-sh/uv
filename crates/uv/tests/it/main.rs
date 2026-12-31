@@ -4,6 +4,8 @@ use uv_test::pypi_proxy;
 
 mod auth;
 
+mod disjoint_markers;
+
 #[cfg(all(feature = "test-pypi", feature = "test-universal"))]
 mod branching_urls;
 

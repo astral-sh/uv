@@ -449,9 +449,31 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         );
 
         let mut expansions = ExpansionCache::default();
-        'FORK: while let Some(fork) = forked_states.pop() {
+        let mut deferred_restarts: Vec<ResolverEnvironment> = Vec::new();
+        let mut restarted_envs: Vec<ResolverEnvironment> = Vec::new();
+        'FORK: loop {
+            let fork = if let Some(fork) = forked_states.pop() {
+                fork
+            } else if let Some(restart_env) = deferred_restarts.pop() {
+                let pubgrub = State::init(root.clone(), MIN_VERSION.clone());
+                let prefetcher = BatchPrefetcher::new(self.capabilities.clone(), requests.clone());
+                let mut fresh = ForkState::new(
+                    pubgrub,
+                    self.env.clone(),
+                    self.python_requirement.clone(),
+                    prefetcher,
+                )
+                .with_env(restart_env);
+                incompatibility_arena = fresh.pubgrub.take_incompatibility_arena();
+                PendingFork {
+                    state: Rc::new(fresh),
+                    action: ForkAction::Initial,
+                }
+            } else {
+                break;
+            };
             requests.fork()?;
-            if !forked_states.is_empty() {
+            if !forked_states.is_empty() || !deferred_restarts.is_empty() {
                 expansions.enable();
             }
 
@@ -472,6 +494,51 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                         let result = state.pubgrub.unit_propagation(state.next);
                         match result {
                             Err(err) => {
+                                // Check whether this conflict arose in universal resolution from
+                                // mutually disjoint PEP 508 markers (either a stale pre-fork
+                                // dependency excluded by `state.env`, or two dependencies whose
+                                // markers cannot both apply in any single environment).
+                                if let Some(recovery) = find_disjoint_marker_fork(
+                                    &err,
+                                    &state.env,
+                                    &state.python_requirement,
+                                ) {
+                                    let should_recover = match &recovery {
+                                        DisjointMarkerFork::Restart(env) => {
+                                            !restarted_envs.contains(env)
+                                        }
+                                        DisjointMarkerFork::Split(..) => true,
+                                    };
+                                    if should_recover {
+                                        match recovery {
+                                            DisjointMarkerFork::Restart(env) => {
+                                                debug!(
+                                                    "Re-solving {env} from a fresh state after disjoint pre-fork marker conflict"
+                                                );
+                                                restarted_envs.push(env.clone());
+                                                deferred_restarts.push(env);
+                                            }
+                                            DisjointMarkerFork::Split(with, without) => {
+                                                debug!(
+                                                    "Splitting {} after disjoint marker conflict into `{}` and `{}`",
+                                                    state.env, with, without
+                                                );
+                                                deferred_restarts.push(without);
+                                                deferred_restarts.push(with);
+                                            }
+                                        }
+
+                                        let mut arena = state.pubgrub.take_incompatibility_arena();
+                                        if let Some(next) = forked_states.last() {
+                                            arena.rewind_to(&next.state.pubgrub);
+                                        } else {
+                                            arena = IncompatibilityArena::default();
+                                        }
+                                        incompatibility_arena = arena;
+                                        continue 'FORK;
+                                    }
+                                }
+
                                 // If unit propagation failed, there is no solution.
                                 return Err(self.convert_no_solution_err(
                                     err,
@@ -541,7 +608,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                             //
                             // With `lowest-direct`, a transitive dependency in this fork could be a
                             // direct dependency in the next, where we'd prefer the lowest version.
-                            if !forked_states.is_empty()
+                            if (!forked_states.is_empty() || !deferred_restarts.is_empty())
                                 && matches!(
                                     self.options.resolution_mode,
                                     ResolutionMode::Lowest | ResolutionMode::Highest
@@ -4365,6 +4432,69 @@ fn enrich_dependency_error(
     ResolveError::Dependencies(Box::new(error), name.clone(), version.clone(), chain)
 }
 
+/// Recovery action when a universal resolution conflict involves mutually disjoint PEP 508 markers.
+enum DisjointMarkerFork {
+    /// A package in the conflict derivation tree carries a marker already excluded by `env`
+    /// (for example, added to PubGrub before an earlier fork narrowed `env`). Re-solving `env`
+    /// from a fresh solver state drops the stale dependency.
+    Restart(ResolverEnvironment),
+    /// Two packages in the conflict derivation tree carry markers that are mutually disjoint
+    /// within `env`, so no single environment can require both at once.
+    Split(ResolverEnvironment, ResolverEnvironment),
+}
+
+/// Inspect a PubGrub `NoSolutionError` in universal mode to detect whether the conflict is
+/// caused by disjoint PEP 508 markers that can never be satisfied simultaneously.
+fn find_disjoint_marker_fork(
+    err: &pubgrub::NoSolutionError<UvDependencyProvider>,
+    env: &ResolverEnvironment,
+    python_requirement: &PythonRequirement,
+) -> Option<DisjointMarkerFork> {
+    if env.marker_environment().is_some() {
+        return None;
+    }
+
+    let python_marker = python_requirement.to_marker_tree();
+
+    // Collect distinct non-trivial markers in deterministic order.
+    let markers: BTreeSet<MarkerTree> = derivation_tree_packages(err)
+        .map(|package| package.marker().resolve_variants_off())
+        .filter(|marker| !marker.is_true() && !marker.is_false())
+        .collect();
+
+    if markers.is_empty() {
+        return None;
+    }
+
+    // If any marker in the conflict is already impossible in the current fork environment,
+    // it leaked in from before a fork narrowed `env` or `python_requirement`.
+    if markers
+        .iter()
+        .any(|&marker| !env.included_by_marker(marker) || python_marker.is_disjoint(marker))
+    {
+        return Some(DisjointMarkerFork::Restart(env.clone()));
+    }
+
+    // Otherwise, look for a marker that splits `env` into two non-empty environments where
+    // the matching side excludes at least one other marker in the conflict.
+    for &marker in &markers {
+        let Some((with, without)) = fork_by_marker(env, marker) else {
+            continue;
+        };
+        if !with.included_by_marker(python_marker) || !without.included_by_marker(python_marker) {
+            continue;
+        }
+        if markers
+            .iter()
+            .any(|&other| other != marker && !with.included_by_marker(other))
+        {
+            return Some(DisjointMarkerFork::Split(with, without));
+        }
+    }
+
+    None
+}
+
 /// Compute the set of markers for which a package is known to be relevant.
 fn find_environments(id: Id<PubGrubPackage>, state: &State<UvDependencyProvider>) -> MarkerTree {
     let package = &state.package_store[id];
@@ -4494,5 +4624,101 @@ mod tests {
 
         // An empty list would otherwise widen to the full range.
         assert_eq!(widen_to_gap(&version, Some(&[])), Range::singleton(version));
+    }
+
+    fn marker(expr: &str) -> MarkerTree {
+        expr.parse().expect("valid marker")
+    }
+
+    fn python_req(spec: &str) -> PythonRequirement {
+        use uv_distribution_types::RequiresPython;
+        use uv_pep508::{MarkerEnvironment, MarkerEnvironmentBuilder};
+        let marker_env = MarkerEnvironment::try_from(MarkerEnvironmentBuilder {
+            implementation_name: "cpython",
+            implementation_version: "3.12.0",
+            os_name: "posix",
+            platform_machine: "x86_64",
+            platform_python_implementation: "CPython",
+            platform_release: "6.0.0",
+            platform_system: "Linux",
+            platform_version: "Linux",
+            python_full_version: "3.12.0",
+            python_version: "3.12",
+            sys_platform: "linux",
+        })
+        .unwrap();
+        let requires_python = RequiresPython::from_specifiers(spec.parse().unwrap());
+        PythonRequirement::from_marker_environment(&marker_env, requires_python)
+    }
+
+    fn conflict_between_markers(m1: &str, m2: &str) -> pubgrub::NoSolutionError<UvDependencyProvider> {
+        use std::str::FromStr;
+        use pubgrub::{DerivationTree, Derived, External, Map, Term};
+
+        let p1 = PubGrubPackage::from(PubGrubPackageInner::Marker {
+            name: PackageName::from_str("pkg-a").unwrap(),
+            marker: marker(m1),
+        });
+        let p2 = PubGrubPackage::from(PubGrubPackageInner::Marker {
+            name: PackageName::from_str("pkg-b").unwrap(),
+            marker: marker(m2),
+        });
+        let mut terms = Map::default();
+        terms.insert(p1.clone(), Term::Positive(Range::full()));
+        terms.insert(p2.clone(), Term::Positive(Range::full()));
+        DerivationTree::Derived(Derived {
+            terms,
+            shared_id: None,
+            cause1: Arc::new(DerivationTree::External(External::NoVersions(
+                p1,
+                Range::full(),
+            ))),
+            cause2: Arc::new(DerivationTree::External(External::NoVersions(
+                p2,
+                Range::full(),
+            ))),
+        })
+    }
+
+    #[test]
+    fn disjoint_marker_fork_splits_disjoint_siblings() {
+        let err = conflict_between_markers("sys_platform == 'linux'", "sys_platform == 'win32'");
+        let env = ResolverEnvironment::universal(vec![]);
+        let py = python_req(">=3.11");
+
+        match find_disjoint_marker_fork(&err, &env, &py) {
+            Some(DisjointMarkerFork::Split(with, without)) => {
+                assert!(with.included_by_marker(marker("sys_platform == 'linux'")));
+                assert!(!with.included_by_marker(marker("sys_platform == 'win32'")));
+                assert!(!without.included_by_marker(marker("sys_platform == 'linux'")));
+                assert!(without.included_by_marker(marker("sys_platform == 'win32'")));
+            }
+            other => panic!("expected Split, got {:?}", other.is_some()),
+        }
+    }
+
+    #[test]
+    fn disjoint_marker_fork_restarts_when_stale_marker_is_excluded_by_env() {
+        let err = conflict_between_markers("sys_platform == 'linux'", "sys_platform == 'win32'");
+        let (env, _) = fork_by_marker(
+            &ResolverEnvironment::universal(vec![]),
+            marker("sys_platform == 'darwin'"),
+        )
+        .unwrap();
+        let py = python_req(">=3.11");
+
+        assert!(matches!(
+            find_disjoint_marker_fork(&err, &env, &py),
+            Some(DisjointMarkerFork::Restart(restart)) if restart == env
+        ));
+    }
+
+    #[test]
+    fn disjoint_marker_fork_ignores_overlapping_markers() {
+        let err = conflict_between_markers("sys_platform == 'linux'", "python_version >= '3.11'");
+        let env = ResolverEnvironment::universal(vec![]);
+        let py = python_req(">=3.11");
+
+        assert!(find_disjoint_marker_fork(&err, &env, &py).is_none());
     }
 }
