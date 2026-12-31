@@ -12194,8 +12194,11 @@ fn many_non_interacting_workspace_conflicts() -> Result<()> {
         .collect::<Vec<_>>()
         .join("\n");
 
-    context.temp_dir.child("pyproject.toml").write_str(&format!(
-        r#"
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&format!(
+            r#"
         [project]
         name = "root"
         version = "0.1.0"
@@ -12215,7 +12218,7 @@ fn many_non_interacting_workspace_conflicts() -> Result<()> {
         [tool.uv]
         conflicts = [[{{ extra = "prod" }}, {{ extra = "non-prod" }}]]
         "#
-    ))?;
+        ))?;
 
     for m in &members {
         context
@@ -12417,8 +12420,11 @@ fn selective_conflict_forking_promotes_only_conflicting_member() -> Result<()> {
         .collect::<Vec<_>>()
         .join("\n");
 
-    context.temp_dir.child("pyproject.toml").write_str(&format!(
-        r#"
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&format!(
+            r#"
         [project]
         name = "root"
         version = "0.1.0"
@@ -12438,7 +12444,7 @@ fn selective_conflict_forking_promotes_only_conflicting_member() -> Result<()> {
         [tool.uv]
         conflicts = [[{{ extra = "prod" }}, {{ extra = "non-prod" }}]]
         "#
-    ))?;
+        ))?;
 
     for i in 0..n {
         let m = format!("pkg-{i:02}");
