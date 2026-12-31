@@ -40,7 +40,6 @@ uv-version = { workspace = true }
 uv-workspace = { workspace = true }
 
 anyhow = { workspace = true }
-futures = { workspace = true }
 itertools = { workspace = true }
 rustc-hash = { workspace = true }
 thiserror = { workspace = true }

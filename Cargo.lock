@@ -6377,7 +6377,6 @@ name = "uv-dispatch"
 version = "0.0.110"
 dependencies = [
  "anyhow",
- "futures",
  "itertools 0.14.0",
  "rustc-hash",
  "thiserror",
