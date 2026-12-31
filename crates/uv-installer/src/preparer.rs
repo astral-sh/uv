@@ -1,7 +1,9 @@
 use std::cmp::Reverse;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
-use futures::{FutureExt, Stream, TryFutureExt, TryStreamExt, stream::FuturesUnordered};
+use futures::{Stream, TryFutureExt, TryStreamExt, stream::FuturesUnordered};
 use tracing::{debug, instrument};
 
 use uv_cache::Cache;
@@ -15,6 +17,15 @@ use uv_normalize::PackageName;
 use uv_platform_tags::Tags;
 use uv_redacted::SafeUrl;
 use uv_types::{BuildContext, HashStrategy, InFlight};
+
+/// Construct and heap-allocate a future in a non-inlined frame so large child futures do not
+/// inflate the caller's stack frame across `.await` points during nested source builds.
+#[inline(never)]
+fn box_future<'a, F: Future + 'a>(
+    f: impl FnOnce() -> F,
+) -> Pin<Box<dyn Future<Output = F::Output> + 'a>> {
+    Box::pin(f())
+}
 
 /// Prepare distributions for installation.
 ///
@@ -71,10 +82,8 @@ impl<'a, Context: BuildContext> Preparer<'a, Context> {
         distributions
             .into_iter()
             .map(async |dist| {
-                let wheel = self
-                    .get_wheel((*dist).clone(), in_flight, resolution)
-                    .boxed_local()
-                    .await?;
+                let wheel =
+                    box_future(|| self.get_wheel((*dist).clone(), in_flight, resolution)).await?;
                 if let Some(reporter) = self.reporter.as_ref() {
                     reporter.on_progress(&wheel);
                 }
@@ -173,24 +182,24 @@ impl<'a, Context: BuildContext> Preparer<'a, Context> {
         } else {
             let expected = self.hashes.expected_for(&dist);
 
-            let result = self
-                .database
-                .get_or_build_wheel(&dist, self.tags, expected.clone())
-                .boxed_local()
-                .map_err(|err| Error::from_dist(dist.clone(), err, resolution))
-                .await
-                .and_then(|wheel: LocalWheel| {
-                    if let Some(digests) = expected.first_mismatch(wheel.hashes()) {
-                        let err = uv_distribution::Error::hash_mismatch(
-                            dist.to_string(),
-                            digests,
-                            wheel.hashes(),
-                        );
-                        return Err(Error::from_dist(dist, err, resolution));
-                    }
-                    Ok(wheel)
-                })
-                .map(CachedDist::from);
+            let result = box_future(|| {
+                self.database
+                    .get_or_build_wheel(&dist, self.tags, expected.clone())
+            })
+            .map_err(|err| Error::from_dist(dist.clone(), err, resolution))
+            .await
+            .and_then(|wheel: LocalWheel| {
+                if let Some(digests) = expected.first_mismatch(wheel.hashes()) {
+                    let err = uv_distribution::Error::hash_mismatch(
+                        dist.to_string(),
+                        digests,
+                        wheel.hashes(),
+                    );
+                    return Err(Error::from_dist(dist, err, resolution));
+                }
+                Ok(wheel)
+            })
+            .map(CachedDist::from);
             match result {
                 Ok(cached) => {
                     in_flight.downloads.done(id, Ok(cached.clone()));

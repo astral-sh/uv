@@ -4,7 +4,9 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::{Display, Formatter};
+use std::future::Future;
 use std::ops::Bound;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -124,6 +126,15 @@ mod urls;
 
 /// The number of conflicts a package may accumulate before we re-prioritize and backtrack.
 const CONFLICT_THRESHOLD: usize = 5;
+
+/// Construct and heap-allocate a future in a non-inlined frame so large child futures do not
+/// inflate the caller's stack frame across `.await` points during nested source builds.
+#[inline(never)]
+fn box_future<'a, F: Future + 'a>(
+    f: impl FnOnce() -> F,
+) -> Pin<Box<dyn Future<Output = F::Output> + 'a>> {
+    Box::pin(f())
+}
 
 pub struct Resolver<Provider: ResolverProvider, InstalledPackages: InstalledPackagesProvider> {
     state: ResolverState<InstalledPackages>,
@@ -2387,8 +2398,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     | Request::VariantsJson(_)
                     | Request::WheelVariant { .. } => None,
                 };
-                self.process_request(request, &*provider, prefetch)
-                    .boxed_local()
+                box_future(|| self.process_request(request, &*provider, prefetch))
             })
             // Allow as many futures as possible to start in the background.
             // Backpressure is provided by at a more granular level by `DistributionDatabase`
@@ -2461,10 +2471,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             // TODO(konsti): This read stands in for a request to evaluate arbitrary providers
             // off the resolver thread.
             Request::WheelVariant { wheel, response } => {
-                let result = match provider
-                    .get_wheel_variant_metadata(&wheel)
-                    .boxed_local()
-                    .await
+                let result = match box_future(|| provider.get_wheel_variant_metadata(&wheel)).await
                 {
                     Ok(metadata) => Ok(metadata.map(Ok)),
                     Err(uv_distribution::Error::WheelMetadata(_, err)) => {
@@ -2488,15 +2495,15 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                 Ok(None)
             }
             Request::VariantsJson(variants_json) => {
-                let response = provider
-                    .fetch_variants_json(
+                let response = box_future(|| {
+                    provider.fetch_variants_json(
                         &variants_json.filename.name,
                         &variants_json.file,
                         &variants_json.index,
                     )
-                    .boxed_local()
-                    .await
-                    .map_err(ResolveError::Client)?;
+                })
+                .await
+                .map_err(ResolveError::Client)?;
                 let response = match response {
                     VariantsJsonResponse::Found(contents) => {
                         VariantsJsonContent::from_slice(&contents).map_err(|source| {
@@ -2517,11 +2524,10 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
             }
             // Fetch package metadata from the registry.
             Request::Package(package_name, index) => {
-                let package_versions = provider
-                    .get_package_versions(&package_name, index.as_ref())
-                    .boxed_local()
-                    .await
-                    .map_err(ResolveError::Client)?;
+                let package_versions =
+                    box_future(|| provider.get_package_versions(&package_name, index.as_ref()))
+                        .await
+                        .map_err(ResolveError::Client)?;
 
                 Ok(Some(Response::Package(
                     package_name,
@@ -2579,16 +2585,13 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     }
                 }
 
-                let metadata = provider
-                    .get_or_build_wheel_metadata(&dist)
-                    .boxed_local()
-                    .await?;
+                let metadata = box_future(|| provider.get_or_build_wheel_metadata(&dist)).await?;
 
                 Ok(Some(Response::Dist { dist, metadata }))
             }
 
             Request::Installed(dist) => {
-                let metadata = provider.get_installed_metadata(&dist).boxed_local().await?;
+                let metadata = box_future(|| provider.get_installed_metadata(&dist)).await?;
 
                 Ok(Some(Response::Installed { dist, metadata }))
             }

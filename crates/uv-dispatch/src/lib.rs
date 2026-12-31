@@ -5,9 +5,9 @@
 use std::ffi::{OsStr, OsString};
 use std::future::{self, Future};
 use std::path::Path;
+use std::pin::Pin;
 
 use anyhow::Result;
-use futures::FutureExt;
 use itertools::Itertools;
 use rustc_hash::FxHashMap;
 use thiserror::Error;
@@ -295,6 +295,15 @@ impl<'a> BuildDispatch<'a> {
     }
 }
 
+/// Construct and heap-allocate a future in a non-inlined frame so large child futures do not
+/// inflate the caller's stack frame across `.await` points during nested source builds.
+#[inline(never)]
+fn box_future<'a, F: Future + 'a>(
+    f: impl FnOnce() -> F,
+) -> Pin<Box<dyn Future<Output = F::Output> + 'a>> {
+    Box::pin(f())
+}
+
 #[allow(refining_impl_trait)]
 impl BuildContext for BuildDispatch<'_> {
     type SourceDistBuilder = SourceBuild;
@@ -401,7 +410,7 @@ impl BuildContext for BuildDispatch<'_> {
         // `uv_requirements::LookaheadResolver` and prevents a `DisallowedUrl` error when one
         // `build-system.requires` entry pulls in another URL dependency.
         let modifiers = DependencyModifiers::default();
-        let (lookaheads, hasher) = LookaheadResolver::new(
+        let lookahead = LookaheadResolver::new(
             requirements,
             self.constraints,
             &modifiers,
@@ -413,9 +422,8 @@ impl BuildContext for BuildDispatch<'_> {
                 self.concurrency.downloads_semaphore.clone(),
             )
             .with_build_stack(build_stack),
-        )
-        .resolve(&resolver_env)
-        .await?;
+        );
+        let (lookaheads, hasher) = box_future(|| lookahead.resolve(&resolver_env)).await?;
 
         let manifest = Manifest::simple(requirements.to_vec())
             .with_constraints(self.constraints.clone())
@@ -447,12 +455,13 @@ impl BuildContext for BuildDispatch<'_> {
             )
             .with_build_stack(build_stack),
         )?;
-        let resolution = Resolution::from(resolver.resolve().await.map_err(|source| {
-            BuildDispatchError::ResolveRequirements {
-                requirements: requirements.to_vec(),
-                source,
-            }
-        })?);
+        let resolution =
+            Resolution::from(box_future(|| resolver.resolve()).await.map_err(|source| {
+                BuildDispatchError::ResolveRequirements {
+                    requirements: requirements.to_vec(),
+                    source,
+                }
+            })?);
         Ok(ResolvedRequirements::new(resolution, hasher))
     }
 
@@ -555,8 +564,7 @@ impl BuildContext for BuildDispatch<'_> {
                 remote.iter().map(ToString::to_string).join(", ")
             );
 
-            preparer
-                .prepare(remote, &self.shared_state.in_flight, resolution)
+            box_future(|| preparer.prepare(remote, &self.shared_state.in_flight, resolution))
                 .await?
         };
 
@@ -586,10 +594,11 @@ impl BuildContext for BuildDispatch<'_> {
                 if wheels.len() == 1 { "" } else { "s" },
                 wheels.iter().map(ToString::to_string).join(", ")
             );
-            wheels = Installer::new(venv, self.preview)
+            let installer = Installer::new(venv, self.preview)
                 .with_link_mode(self.link_mode)
-                .with_cache(self.cache)
-                .install(wheels, RequestedPackages::from_resolution(resolution, true))
+                .with_cache(self.cache);
+            let requested = RequestedPackages::from_resolution(resolution, true);
+            wheels = box_future(|| installer.install(wheels, requested))
                 .await
                 .map_err(BuildDispatchError::InstallBuildDependencies)?;
         }
@@ -648,30 +657,31 @@ impl BuildContext for BuildDispatch<'_> {
             }
         }
 
-        let builder = SourceBuild::setup(
-            source,
-            subdirectory,
-            install_path,
-            stop_discovery_at,
-            dist_name,
-            dist_version,
-            self.interpreter,
-            self,
-            self.source_build_context.clone(),
-            version_id,
-            self.index_locations,
-            sources.clone(),
-            self.workspace_cache(),
-            config_settings,
-            self.build_isolation,
-            self.extra_build_requires,
-            &build_stack,
-            build_kind,
-            environment_variables,
-            build_output,
-            self.client.credentials_cache(),
-        )
-        .boxed_local()
+        let builder = box_future(|| {
+            SourceBuild::setup(
+                source,
+                subdirectory,
+                install_path,
+                stop_discovery_at,
+                dist_name,
+                dist_version,
+                self.interpreter,
+                self,
+                self.source_build_context.clone(),
+                version_id,
+                self.index_locations,
+                sources.clone(),
+                self.workspace_cache(),
+                config_settings,
+                self.build_isolation,
+                self.extra_build_requires,
+                &build_stack,
+                build_kind,
+                environment_variables,
+                build_output,
+                self.client.credentials_cache(),
+            )
+        })
         .await?;
         Ok(builder)
     }

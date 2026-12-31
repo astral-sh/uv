@@ -1,4 +1,4 @@
-use std::{borrow::Cow, collections::VecDeque, sync::Arc};
+use std::{borrow::Cow, collections::VecDeque, future::Future, pin::Pin, sync::Arc};
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
@@ -12,6 +12,15 @@ use uv_resolver::{InMemoryIndex, MetadataResponse, ResolverEnvironment};
 use uv_types::{BuildContext, HashStrategy, HashVerification, RequestedRequirements};
 
 use crate::{Error, required_dist};
+
+/// Construct and heap-allocate a future in a non-inlined frame so large child futures do not
+/// inflate the caller's stack frame across `.await` points during nested source builds.
+#[inline(never)]
+fn box_future<'a, F: Future + 'a>(
+    f: impl FnOnce() -> F,
+) -> Pin<Box<dyn Future<Output = F::Output> + 'a>> {
+    Box::pin(f())
+}
 
 /// A resolver for resolving lookahead requirements from direct URLs.
 ///
@@ -105,7 +114,7 @@ impl<'a, Context: BuildContext> LookaheadResolver<'a, Context> {
         while !queue.is_empty() || !futures.is_empty() {
             while let Some(requirement) = queue.pop_front() {
                 if seen.insert(requirement.clone()) {
-                    futures.push(self.lookahead(requirement, hasher.clone()));
+                    futures.push(box_future(|| self.lookahead(requirement, hasher.clone())));
                 }
             }
 
@@ -199,11 +208,13 @@ impl<'a, Context: BuildContext> LookaheadResolver<'a, Context> {
                 archive.metadata.clone()
             } else {
                 // Run the PEP 517 build process to extract metadata from the source distribution.
-                let archive = self
-                    .database
-                    .get_or_build_wheel_metadata(&dist, hasher.hash_options_for_metadata(&dist))
-                    .await
-                    .map_err(|err| Error::from_dist(dist, err))?;
+                let hash_options = hasher.hash_options_for_metadata(&dist);
+                let archive = box_future(|| {
+                    self.database
+                        .get_or_build_wheel_metadata(&dist, hash_options)
+                })
+                .await
+                .map_err(|err| Error::from_dist(dist, err))?;
 
                 let metadata = archive.metadata.clone();
 
