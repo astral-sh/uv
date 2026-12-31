@@ -512,7 +512,8 @@ impl ScriptTag {
         // The opening pragma must be the first line, or immediately preceded by a newline.
         // A UTF-8 byte order mark may precede the opening pragma.
         let has_bom = contents.starts_with(&[0xEF, 0xBB, 0xBF]);
-        if !(index == 0 || (has_bom && index == 3) || matches!(contents[index - 1], b'\r' | b'\n')) {
+        if !(index == 0 || (has_bom && index == 3) || matches!(contents[index - 1], b'\r' | b'\n'))
+        {
             return Ok(None);
         }
 
@@ -745,11 +746,11 @@ mod tests {
     #[test]
     fn utf8_bom_before_script_tag() {
         // A UTF-8 byte order mark may precede the opening pragma.
-        let contents = format!("{}# /// script
+        let contents = b"\xEF\xBB\xBF# /// script
 # requires-python = '>=3.11'
 # ///
-", '\u{FEFF}');
-        assert!(ScriptTag::parse(contents.as_bytes()).is_ok_and(|tag| tag.is_some()));
+";
+        assert!(ScriptTag::parse(contents).is_ok_and(|tag| tag.is_some()));
     }
 
     #[test]
