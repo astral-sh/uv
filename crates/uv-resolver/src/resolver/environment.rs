@@ -357,6 +357,26 @@ impl ResolverEnvironment {
         }
     }
 
+    /// Return all conflict items referenced in the initial lockfile fork markers, if any.
+    pub(crate) fn initial_fork_conflict_items(
+        &self,
+    ) -> Result<crate::FxHashbrownSet<ConflictItem>, ResolveError> {
+        let mut items = crate::FxHashbrownSet::default();
+        let Kind::Universal {
+            ref initial_forks, ..
+        } = self.kind
+        else {
+            return Ok(items);
+        };
+        for &initial_fork in initial_forks.iter() {
+            let combined = UniversalMarker::from_combined(initial_fork);
+            let (include, exclude) = combined.conflict().filter_rules()?;
+            items.extend(include);
+            items.extend(exclude);
+        }
+        Ok(items)
+    }
+
     /// Create an initial set of forked states based on this resolver
     /// environment configuration.
     ///

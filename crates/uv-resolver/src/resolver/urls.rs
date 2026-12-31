@@ -8,7 +8,7 @@ use uv_distribution_types::{RequirementSource, ResolutionRecorder};
 use uv_git::GitResolver;
 use uv_normalize::PackageName;
 use uv_pep508::VerbatimUrl;
-use uv_pypi_types::{ParsedDirectoryUrl, ParsedUrl, VerbatimParsedUrl};
+use uv_pypi_types::{ConflictItem, ParsedDirectoryUrl, ParsedUrl, VerbatimParsedUrl};
 
 use crate::resolver::ForkMap;
 use crate::{DependencyMode, Manifest, ResolveError, ResolverEnvironment};
@@ -254,6 +254,17 @@ impl Urls {
             });
         };
         Ok(*allowed_url)
+    }
+
+    /// Returns all conflict items referenced as explicit fork selectors on URL overrides.
+    pub(crate) fn conflict_selectors(&self) -> impl Iterator<Item = &ConflictItem> {
+        self.overrides.conflict_selectors()
+    }
+
+    /// Returns `true` if `name` has exactly one regular URL source and no URL overrides.
+    pub(crate) fn has_single_regular_url(&self, name: &PackageName) -> bool {
+        !self.overrides.contains_key(name)
+            && self.regular.get(name).is_some_and(|urls| urls.len() == 1)
     }
 }
 

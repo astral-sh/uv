@@ -115,6 +115,14 @@ impl<T> ForkMap<T> {
             .map(|(_, value)| value)
             .collect()
     }
+
+    /// Returns all conflict items referenced as explicit fork selectors in this map.
+    pub(crate) fn conflict_selectors(&self) -> impl Iterator<Item = &ConflictItem> {
+        self.0
+            .values()
+            .flatten()
+            .filter_map(|entry| entry.scope.selector.as_ref())
+    }
 }
 
 #[cfg(test)]
