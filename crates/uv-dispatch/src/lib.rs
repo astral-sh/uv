@@ -307,6 +307,10 @@ impl BuildContext for BuildDispatch<'_> {
         self.variants_target
     }
 
+    fn concurrency(&self) -> &Concurrency {
+        &self.concurrency
+    }
+
     fn cache(&self) -> &Cache {
         self.cache
     }
