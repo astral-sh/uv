@@ -510,7 +510,9 @@ impl ScriptTag {
         };
 
         // The opening pragma must be the first line, or immediately preceded by a newline.
-        if !(index == 0 || matches!(contents[index - 1], b'\r' | b'\n')) {
+        // A UTF-8 byte order mark may precede the opening pragma.
+        let has_bom = contents.starts_with(&[0xEF, 0xBB, 0xBF]);
+        if !(index == 0 || (has_bom && index == 3) || matches!(contents[index - 1], b'\r' | b'\n')) {
             return Ok(None);
         }
 
@@ -739,6 +741,16 @@ mod tests {
     use indoc::indoc;
 
     use crate::{Pep723Error, Pep723Script, ScriptTag, serialize_metadata};
+
+    #[test]
+    fn utf8_bom_before_script_tag() {
+        // A UTF-8 byte order mark may precede the opening pragma.
+        let contents = format!("{}# /// script
+# requires-python = '>=3.11'
+# ///
+", '\u{FEFF}');
+        assert!(ScriptTag::parse(contents.as_bytes()).is_ok_and(|tag| tag.is_some()));
+    }
 
     #[test]
     fn missing_space() {
