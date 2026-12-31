@@ -280,9 +280,7 @@ fn nested_source_builds_with_single_build_slot() {
     let root_pkg = context.temp_dir.child("pkg-00");
     let root_url = uv_redacted::SafeUrl::from_file_path(root_pkg.path()).unwrap();
     let req_in = context.temp_dir.child("requirements.in");
-    req_in
-        .write_str(&format!("pkg-00 @ {root_url}\n"))
-        .unwrap();
+    req_in.write_str(&format!("pkg-00 @ {root_url}\n")).unwrap();
 
     context
         .pip_compile()
