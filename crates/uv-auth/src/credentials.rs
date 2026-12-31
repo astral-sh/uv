@@ -796,9 +796,10 @@ mod tests {
 
     #[tokio::test]
     async fn authenticated_request_with_azure_signer() {
-        let signer = reqsign::azure::default_signer().with_credential_provider(
-            reqsign::azure::StaticCredentialProvider::new_bearer_token("token"),
-        );
+        let signer = reqsign::azure::default_signer(reqsign::default_context())
+            .with_credential_provider(reqsign::azure::StaticCredentialProvider::new_bearer_token(
+                "token",
+            ));
         let authentication = Authentication::from(signer);
 
         let request = Request::new(
@@ -819,7 +820,7 @@ mod tests {
 
     #[tokio::test]
     async fn authenticated_request_with_aws_signer_missing_credentials() {
-        let signer = reqsign::aws::default_signer("s3", "us-east-1")
+        let signer = reqsign::aws::default_signer(reqsign::default_context(), "s3", "us-east-1")
             .with_credential_provider(EmptyAwsCredentialProvider);
         let authentication = Authentication::from(signer);
 
@@ -839,8 +840,8 @@ mod tests {
 
     #[tokio::test]
     async fn authenticated_request_with_azure_signer_missing_credentials() {
-        let signer =
-            reqsign::azure::default_signer().with_credential_provider(EmptyAzureCredentialProvider);
+        let signer = reqsign::azure::default_signer(reqsign::default_context())
+            .with_credential_provider(EmptyAzureCredentialProvider);
         let authentication = Authentication::from(signer);
 
         let request = Request::new(

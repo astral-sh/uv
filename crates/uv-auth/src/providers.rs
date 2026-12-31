@@ -105,7 +105,7 @@ impl S3EndpointProvider {
                     .map(Cow::Owned)
                     .unwrap_or_else(|_| Cow::Borrowed("us-east-1"))
             });
-        reqsign::aws::default_signer("s3", &region)
+        reqsign::aws::default_signer(reqsign::default_context(), "s3", &region)
     }
 }
 
@@ -146,7 +146,7 @@ impl GcsEndpointProvider {
     /// This is potentially expensive as it may invoke credential helpers, so the result
     /// should be cached.
     pub(crate) fn create_signer() -> GcsDefaultSigner {
-        reqsign::google::default_signer("storage.googleapis.com")
+        reqsign::google::default_signer(reqsign::default_context(), "storage.googleapis.com")
     }
 }
 
@@ -187,7 +187,7 @@ impl AzureEndpointProvider {
     /// This is potentially expensive as it may invoke credential helpers, so the result
     /// should be cached.
     pub(crate) fn create_signer() -> AzureDefaultSigner {
-        reqsign::azure::default_signer()
+        reqsign::azure::default_signer(reqsign::default_context())
     }
 }
 
