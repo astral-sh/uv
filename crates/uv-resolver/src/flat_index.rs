@@ -129,7 +129,7 @@ impl FlatDistributions {
     }
 
     /// Add the given [`VerbatimFile`] to the [`FlatDistributions`] for the given package.
-    fn add_file(
+    pub(crate) fn add_file(
         &mut self,
         file: VerbatimFile,
         filename: DistFilename,
