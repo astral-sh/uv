@@ -106,10 +106,15 @@ fn source_dist_matcher(
     for module_relative in modules_relative {
         // The wheel must not include any files included by the source distribution (at least until we
         // have files generated in the source dist -> wheel build step).
-        let path = &uv_fs::relative_to(src_root.join(module_relative), source_tree)
+        let full_path = src_root.join(&module_relative);
+        let path = &uv_fs::relative_to(&full_path, source_tree)
             .expect("module root is inside source tree");
         let import_path = normalize_path(path).portable_display().to_string();
-        includes.push(format!("{}/**", globset::escape(&import_path)));
+        if full_path.is_file() {
+            includes.push(globset::escape(&import_path));
+        } else {
+            includes.push(format!("{}/**", globset::escape(&import_path)));
+        }
     }
     for include in settings.source_include.iter().chain(&includes) {
         let glob = PortableGlobParser::Uv
