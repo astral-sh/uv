@@ -1196,7 +1196,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
 
         // Also walk backwards in the current fork's dependency graph from any implicated package
         // name so skipped conflict items reaching a conflicting package are always caught.
-        for item in self.ancestor_conflict_items(state, &implicated_names, None) {
+        for item in Self::ancestor_conflict_items(state, &implicated_names, None) {
             implicated_items.insert(item);
         }
 
@@ -1227,7 +1227,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         if let Some(pkg_name) = conflict_error_package_name(err) {
             let mut target_names = FxHashSet::default();
             target_names.insert(pkg_name.clone());
-            for item in self.ancestor_conflict_items(state, &target_names, Some(next_id)) {
+            for item in Self::ancestor_conflict_items(state, &target_names, Some(next_id)) {
                 implicated_items.insert(item);
             }
         }
@@ -1254,7 +1254,6 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
     /// Walk backwards through the current fork's PubGrub dependencies from `target_names` to find
     /// all ancestor conflict items.
     fn ancestor_conflict_items(
-        &self,
         state: &ForkState<'_>,
         target_names: &FxHashSet<PackageName>,
         extra_parent: Option<Id<PubGrubPackage>>,
@@ -1333,12 +1332,17 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         active: &[bool],
         evidence: &[ForkConflictEvidence],
     ) -> Vec<usize> {
+        type VersionSource<'a> = (
+            &'a Version,
+            Option<&'a VerbatimParsedUrl>,
+            Option<&'a IndexUrl>,
+        );
+        type IncomingEdge<'a> = (Option<usize>, &'a Range<Version>);
+
         // Any package resolved to multiple distinct versions/sources across forks must not be
         // reachable from a skipped conflict item.
-        let mut versions_by_pkg: FxHashMap<
-            &PackageName,
-            FxHashSet<(&Version, Option<&VerbatimParsedUrl>, Option<&IndexUrl>)>,
-        > = FxHashMap::default();
+        let mut versions_by_pkg: FxHashMap<&PackageName, FxHashSet<VersionSource<'_>>> =
+            FxHashMap::default();
         for fork in evidence {
             for (pkg, ver) in &fork.nodes {
                 versions_by_pkg.entry(&pkg.name).or_default().insert((
@@ -1367,10 +1371,8 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
         for fork in evidence {
             let n = fork.nodes.len();
             let mut outgoing: Vec<Vec<(usize, &Range<Version>)>> = vec![Vec::new(); n];
-            let mut incoming_by_name: FxHashMap<
-                &PackageName,
-                Vec<(Option<usize>, &Range<Version>)>,
-            > = FxHashMap::default();
+            let mut incoming_by_name: FxHashMap<&PackageName, Vec<IncomingEdge<'_>>> =
+                FxHashMap::default();
             let mut has_incoming = vec![false; n];
             let mut root_targets = Vec::new();
 
@@ -1472,8 +1474,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                         if !is_start[u] {
                             if set.iter().any(|other| {
                                 other != item && node_matches_conflict_item(pkg, other)
-                            }) || node_conflict_item(pkg)
-                                .is_some_and(|ci| active_conflict_items.contains(&ci))
+                            }) || active_conflict_items.contains(&node_conflict_item(pkg))
                             {
                                 needs_promotion = true;
                                 break 'ITEM;
@@ -1484,7 +1485,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     // Check 3b: no node exclusive to `item` triggered a fork or participated in a
                     // PubGrub conflict/backtrack.
                     for u in 0..n {
-                        if !(reach[u] && !without[u]) {
+                        if !reach[u] || without[u] {
                             continue;
                         }
                         let pkg = &fork.nodes[u].0;
@@ -1501,7 +1502,7 @@ impl<InstalledPackages: InstalledPackagesProvider> ResolverState<InstalledPackag
                     // Check 3c: every boundary edge `(u -> v)` where `u` is exclusive to `item` and
                     // `v` survives without `item` cannot alter `v`'s selected version or source.
                     for u in 0..n {
-                        if !(reach[u] && !without[u]) {
+                        if !reach[u] || without[u] {
                             continue;
                         }
                         for &(v, drop_range) in &outgoing[u] {
@@ -4512,11 +4513,11 @@ fn node_matches_conflict_item(package: &ResolutionPackage, item: &ConflictItem) 
     }
 }
 
-fn node_conflict_item(package: &ResolutionPackage) -> Option<ConflictItemRef<'_>> {
+fn node_conflict_item(package: &ResolutionPackage) -> ConflictItemRef<'_> {
     match &package.kind {
-        PackageNodeKind::Base => Some(ConflictItemRef::from(&package.name)),
-        PackageNodeKind::Extra(extra) => Some(ConflictItemRef::from((&package.name, extra))),
-        PackageNodeKind::Group(group) => Some(ConflictItemRef::from((&package.name, group))),
+        PackageNodeKind::Base => ConflictItemRef::from(&package.name),
+        PackageNodeKind::Extra(extra) => ConflictItemRef::from((&package.name, extra)),
+        PackageNodeKind::Group(group) => ConflictItemRef::from((&package.name, group)),
     }
 }
 
