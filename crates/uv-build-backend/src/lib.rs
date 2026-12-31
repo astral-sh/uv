@@ -2137,15 +2137,30 @@ mod tests {
         let dist = TempDir::new().unwrap();
         let build = build(src.path(), dist.path()).unwrap();
 
-        assert!(build.source_dist_contents.iter().any(|p| p == "pysolr-1.0.0/pysolr.py"));
-        assert!(!build.source_dist_contents.iter().any(|p| p.contains("unrelated.py")));
+        assert!(
+            build
+                .source_dist_contents
+                .iter()
+                .any(|p| p == "pysolr-1.0.0/pysolr.py")
+        );
+        assert!(
+            !build
+                .source_dist_contents
+                .iter()
+                .any(|p| p.contains("unrelated.py"))
+        );
         assert!(build.wheel_contents.iter().any(|p| p == "pysolr.py"));
-        assert!(!build.wheel_contents.iter().any(|p| p.contains("unrelated.py")));
+        assert!(
+            !build
+                .wheel_contents
+                .iter()
+                .any(|p| p.contains("unrelated.py"))
+        );
 
         // Editable wheel also succeeds.
         let editable_dist = TempDir::new().unwrap();
-        let editable = build_editable(src.path(), editable_dist.path(), None, "0.5.15", false)
-            .unwrap();
+        let editable =
+            build_editable(src.path(), editable_dist.path(), None, "0.5.15", false).unwrap();
         assert_eq!(editable.to_string(), "pysolr-1.0.0-py3-none-any.whl");
     }
 
@@ -2174,7 +2189,12 @@ mod tests {
 
         let dist = TempDir::new().unwrap();
         let built = build(src.path(), dist.path()).unwrap();
-        assert!(built.source_dist_contents.iter().any(|p| p == "my_helper-0.1.0/src/my_helper.py"));
+        assert!(
+            built
+                .source_dist_contents
+                .iter()
+                .any(|p| p == "my_helper-0.1.0/src/my_helper.py")
+        );
         assert!(built.wheel_contents.iter().any(|p| p == "my_helper.py"));
 
         // 2. Dotted namespace single-file module + regular package directory together.
@@ -2203,17 +2223,35 @@ mod tests {
         .unwrap();
         fs_err::create_dir_all(src2.path().join("src").join("regular_pkg")).unwrap();
         fs_err::write(
-            src2.path().join("src").join("regular_pkg").join("__init__.py"),
+            src2.path()
+                .join("src")
+                .join("regular_pkg")
+                .join("__init__.py"),
             "Z = 3\n",
         )
         .unwrap();
 
         let dist2 = TempDir::new().unwrap();
         let built2 = build(src2.path(), dist2.path()).unwrap();
-        assert!(built2.source_dist_contents.iter().any(|p| p == "mixed_pkg-0.2.0/src/my_ns/leaf.py"));
-        assert!(built2.source_dist_contents.iter().any(|p| p == "mixed_pkg-0.2.0/src/regular_pkg/__init__.py"));
+        assert!(
+            built2
+                .source_dist_contents
+                .iter()
+                .any(|p| p == "mixed_pkg-0.2.0/src/my_ns/leaf.py")
+        );
+        assert!(
+            built2
+                .source_dist_contents
+                .iter()
+                .any(|p| p == "mixed_pkg-0.2.0/src/regular_pkg/__init__.py")
+        );
         assert!(built2.wheel_contents.iter().any(|p| p == "my_ns/leaf.py"));
-        assert!(built2.wheel_contents.iter().any(|p| p == "regular_pkg/__init__.py"));
+        assert!(
+            built2
+                .wheel_contents
+                .iter()
+                .any(|p| p == "regular_pkg/__init__.py")
+        );
 
         // Namespace parent directory still forbids `__init__.py`.
         fs_err::write(
