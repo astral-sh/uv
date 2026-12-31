@@ -4651,9 +4651,12 @@ mod tests {
         PythonRequirement::from_marker_environment(&marker_env, requires_python)
     }
 
-    fn conflict_between_markers(m1: &str, m2: &str) -> pubgrub::NoSolutionError<UvDependencyProvider> {
-        use std::str::FromStr;
+    fn conflict_between_markers(
+        m1: &str,
+        m2: &str,
+    ) -> pubgrub::NoSolutionError<UvDependencyProvider> {
         use pubgrub::{DerivationTree, Derived, External, Map, Term};
+        use std::str::FromStr;
 
         let p1 = PubGrubPackage::from(PubGrubPackageInner::Marker {
             name: PackageName::from_str("pkg-a").unwrap(),

@@ -30,7 +30,10 @@ fn write_test_wheel(dir: &Path, name: &str, version: &str, requires_dist: &[&str
     let files = [
         (format!("{dist}/__init__.py"), String::new()),
         (format!("{dist}-{version}.dist-info/METADATA"), metadata),
-        (format!("{dist}-{version}.dist-info/WHEEL"), wheel.to_string()),
+        (
+            format!("{dist}-{version}.dist-info/WHEEL"),
+            wheel.to_string(),
+        ),
         (format!("{dist}-{version}.dist-info/RECORD"), String::new()),
     ];
     for (name, contents) in files {
