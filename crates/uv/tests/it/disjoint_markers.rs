@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::path::Path;
 
 use assert_cmd::assert::OutputAssertExt;
@@ -17,7 +18,7 @@ fn write_test_wheel(dir: &Path, name: &str, version: &str, requires_dist: &[&str
         Requires-Python: >=3.10
     "};
     for req in requires_dist {
-        metadata.push_str(&format!("Requires-Dist: {req}\n"));
+        writeln!(metadata, "Requires-Dist: {req}").unwrap();
     }
     let wheel = indoc! {"
         Wheel-Version: 1.0
