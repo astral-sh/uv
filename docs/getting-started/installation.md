@@ -150,6 +150,27 @@ $ cargo install --locked uv
 
     This method builds uv from source, which requires a compatible Rust toolchain.
 
+## Verifying release binaries
+
+Windows executables in uv's release archives and wheels have timestamped Authenticode signatures.
+The signer certificate used for uv release binaries has the subject:
+
+```text
+CN="OpenAI OpCo, LLC", O="OpenAI OpCo, LLC", L=San Francisco, S=California, C=US
+```
+
+You can verify the signature status and signer subject on Windows with PowerShell:
+
+```powershell
+$signature = Get-AuthenticodeSignature .\uv.exe
+$signature.Status # Valid
+$signature.SignerCertificate.Subject
+```
+
+This subject has been used for signed uv release binaries since code signing was introduced in
+0.12.12. Pin the subject rather than the full certificate or intermediate issuer, which are rotated
+periodically.
+
 ## Upgrading uv
 
 When uv is installed via the standalone installer, it can update itself on-demand:
