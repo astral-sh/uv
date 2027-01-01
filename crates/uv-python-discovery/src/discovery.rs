@@ -1221,6 +1221,7 @@ pub(crate) fn find_python_installation(
         preference,
         arch,
         None,
+        true,
         cache,
     )
 }
@@ -1228,12 +1229,16 @@ pub(crate) fn find_python_installation(
 /// Like [`find_python_installation`], but lets `uv python find` pass in a workspace it has
 /// already discovered. The workspace's centralized environment takes the place of a local
 /// `.venv` in discovery order and is subject to the same interpreter filters.
+///
+/// If `allow_debug_fallback` is false, a debug build that the request did not opt in to is
+/// not returned as a last resort, so the caller can download a release build instead.
 pub(crate) fn find_python_installation_with_project_environment(
     request: &PythonRequest,
     environments: EnvironmentPreference,
     preference: PythonPreference,
     arch: Option<PythonArchitecture>,
     project_environment: Option<ProjectEnvironmentDiscovery<'_>>,
+    allow_debug_fallback: bool,
     cache: &Cache,
 ) -> Result<FindPythonResult, Error> {
     let installations = find_python_installations(
@@ -1291,7 +1296,8 @@ pub(crate) fn find_python_installation_with_project_environment(
         }
 
         // If it's a debug build and debug builds aren't allowed, skip it — but store it for later
-        // since we'll use a debug build if no other versions are available.
+        // since we'll use a debug build if no other versions are available and the caller allows
+        // the fallback, e.g., when downloads are disabled.
         if installation.key().variant().is_debug()
             && !request.allows_debug()
             && !installation.source.allows_debug()
@@ -1344,9 +1350,9 @@ pub(crate) fn find_python_installation_with_project_environment(
         return Ok(Ok(installation));
     }
 
-    // If we only found debug installations, they're implicitly allowed and we should return the
-    // first one.
-    if let Some(installation) = first_debug {
+    // If we only found debug installations and the caller allows the fallback, they're
+    // implicitly allowed and we should return the first one.
+    if allow_debug_fallback && let Some(installation) = first_debug {
         debug!(
             "Allowing debug installation {}: no non-debug installations",
             installation.key()
@@ -1437,7 +1443,16 @@ pub(crate) async fn find_best_python_installation(
                 String::new()
             }
         );
-        let result = find_python_installation(request, environments, preference, arch, cache);
+        // Don't fall back to a debug build if we can download a release build instead.
+        let result = find_python_installation_with_project_environment(
+            request,
+            environments,
+            preference,
+            arch,
+            None,
+            !downloads_enabled,
+            cache,
+        );
         let error = match result {
             Ok(Ok(installation)) => {
                 warn_on_unsupported_python(installation.interpreter());

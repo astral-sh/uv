@@ -1627,6 +1627,45 @@ fn python_install_debug() {
     ");
 }
 
+/// A bare version request should download the release build instead of implicitly using an
+/// installed debug build.
+// We only support debug builds on Unix
+#[cfg(unix)]
+#[test]
+fn python_venv_downloads_release_instead_of_using_debug() {
+    let context = uv_test::test_context_with_versions!(&[])
+        .with_filtered_python_keys()
+        .with_filtered_latest_python_versions()
+        .with_managed_python_dirs()
+        .with_filtered_python_install_bin()
+        .with_filtered_python_names()
+        .with_filtered_exe_suffix();
+
+    // Install only the debug build
+    uv_snapshot!(context.filters(), context.python_install().arg("--preview").arg("3.13+debug"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Installed Python 3.13.[LATEST] in [TIME]
+     + cpython-3.13.[LATEST]+debug-[PLATFORM] (python3.13d)
+    ");
+
+    // A bare version request should download and use the release build
+    uv_snapshot!(context.filters(), context.venv().arg("--python").arg("3.13"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Using CPython 3.13.[LATEST]
+    Creating virtual environment at: .venv
+    Activate with: source .venv/[BIN]/activate
+    ");
+
+    // The release build should now be installed alongside the debug build
+    uv_snapshot!(context.filters(), context.python_find().arg("--system").arg("3.13"), @"
+    exit_code: 0 (success)
+    ----- stdout -----
+    [TEMP_DIR]/managed/cpython-3.13-[PLATFORM]/[INSTALL-BIN]/[PYTHON]
+    ");
+}
+
 // We only support debug builds on Unix
 #[cfg(unix)]
 #[test]

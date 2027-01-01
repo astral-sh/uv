@@ -120,12 +120,33 @@ impl PythonInstallation {
         project_environment: Option<ProjectEnvironmentDiscovery<'_>>,
         cache: &Cache,
     ) -> Result<Self, Error> {
+        Self::find_existing_inner(
+            request,
+            environments,
+            preference,
+            arch,
+            project_environment,
+            true,
+            cache,
+        )
+    }
+
+    fn find_existing_inner(
+        request: &PythonRequest,
+        environments: EnvironmentPreference,
+        preference: PythonPreference,
+        arch: Option<PythonArchitecture>,
+        project_environment: Option<ProjectEnvironmentDiscovery<'_>>,
+        allow_debug_fallback: bool,
+        cache: &Cache,
+    ) -> Result<Self, Error> {
         Ok(find_python_installation_with_project_environment(
             request,
             environments,
             preference,
             arch,
             project_environment,
+            allow_debug_fallback,
             cache,
         )??)
     }
@@ -188,7 +209,20 @@ impl PythonInstallation {
     ) -> Result<Self, Error> {
         let request = request.unwrap_or(&PythonRequest::Default);
 
-        let err = match Self::find_existing(request, environments, preference, arch, None, cache) {
+        let downloads_enabled = preference.allows_managed()
+            && python_downloads.is_automatic()
+            && !client_builder.is_offline();
+
+        // Don't fall back to a debug build if we can download a release build instead.
+        let err = match Self::find_existing_inner(
+            request,
+            environments,
+            preference,
+            arch,
+            None,
+            !downloads_enabled,
+            cache,
+        ) {
             Ok(installation) => {
                 installation
                     .download_and_warn_if_outdated_prerelease(
@@ -220,10 +254,6 @@ impl PythonInstallation {
         let download_list =
             ManagedPythonDownloadList::new(client_builder, cache, python_downloads_json_url)
                 .await?;
-
-        let downloads_enabled = preference.allows_managed()
-            && python_downloads.is_automatic()
-            && !client_builder.is_offline();
 
         let download = download_request
             .clone()
