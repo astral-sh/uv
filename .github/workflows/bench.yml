@@ -61,7 +61,7 @@ jobs:
           # Run `cargo metadata --locked` first to catch a stale lockfile before
           # `cargo-codspeed` can update it.
           cargo metadata --locked --format-version 1 > /dev/null
-          uv run --only-dev cargo codspeed build --locked -m walltime --profile profiling -p uv-bench --bench uv --bench workspace_discovery --bench git_fetch --bench uv_pep508 --bench uv_settings
+          uv run --only-dev cargo codspeed build --locked -m walltime --profile profiling -p uv-bench --bench uv --bench incremental_lock --bench workspace_discovery --bench git_fetch --bench uv_pep508 --bench uv_settings
 
       - name: "Create artifact archive"
         shell: bash
