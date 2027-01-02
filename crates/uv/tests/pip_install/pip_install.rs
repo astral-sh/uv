@@ -2367,6 +2367,39 @@ fn install_editable() {
     );
 }
 
+/// `-e [extra]` is missing the leading `.` of `-e .[extra]`.
+#[test]
+fn install_editable_extras_without_path() {
+    let context = uv_test::test_context!("3.12");
+
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("-e")
+        .arg("[foo]"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse: `[foo]`
+      cause: Expected package name starting with an alphanumeric character, found `[`
+             [foo]
+             ^
+
+    hint: Did you mean `.[foo]`?
+    "
+    );
+
+    // An unclosed bracket gets no suggestion.
+    uv_snapshot!(context.filters(), context.pip_install()
+        .arg("-e")
+        .arg("[foo"), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to parse: `[foo`
+      cause: Expected package name starting with an alphanumeric character, found `[`
+             [foo
+             ^
+    "
+    );
+}
+
 #[test]
 fn install_no_editable() {
     let context = uv_test::test_context!("3.12");

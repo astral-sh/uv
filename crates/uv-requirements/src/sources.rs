@@ -5,8 +5,30 @@ use anyhow::{Context, Result};
 use console::Term;
 
 use uv_configuration::RequirementsInput;
+use uv_errors::{Hinted, Hints};
 use uv_fs::{CWD, Simplified};
+use uv_pep508::Pep508Error;
+use uv_pypi_types::VerbatimParsedUrl;
 use uv_requirements_txt::RequirementsTxtRequirement;
+
+/// An editable argument on the command line that could not be parsed.
+#[derive(Debug, thiserror::Error)]
+#[error("Failed to parse: `{input}`")]
+pub struct EditableParseError {
+    input: String,
+    source: Box<Pep508Error<VerbatimParsedUrl>>,
+}
+
+impl Hinted for EditableParseError {
+    fn hints(&self) -> Hints<'_> {
+        // A fully bracketed argument is a list of extras without a path.
+        if self.input.starts_with('[') && self.input.ends_with(']') {
+            Hints::from(format!("Did you mean `.{}`?", self.input))
+        } else {
+            Hints::none()
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum RequirementsSource {
@@ -270,8 +292,13 @@ impl RequirementsSource {
 
     /// Parse an editable [`RequirementsSource`] (e.g., `uv pip install -e .`).
     pub fn from_editable(name: &str) -> Result<Self> {
-        let requirement = RequirementsTxtRequirement::parse(name, &*CWD, true)
-            .with_context(|| format!("Failed to parse: `{name}`"))?;
+        let requirement =
+            RequirementsTxtRequirement::parse(name, &*CWD, true).map_err(|source| {
+                EditableParseError {
+                    input: name.to_string(),
+                    source,
+                }
+            })?;
 
         Ok(Self::Editable(requirement))
     }
