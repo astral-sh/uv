@@ -1443,14 +1443,16 @@ pub(crate) async fn find_best_python_installation(
                 String::new()
             }
         );
-        // Don't fall back to a debug build if we can download a release build instead.
+        // Don't fall back to a debug build while a release build can still be
+        // downloaded instead. Once a download has failed, later attempts may
+        // use the debug build rather than reporting no interpreter.
         let result = find_python_installation_with_project_environment(
             request,
             environments,
             preference,
             arch,
             None,
-            !downloads_enabled,
+            !downloads_enabled || previous_fetch_failed,
             cache,
         );
         let error = match result {
