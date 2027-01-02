@@ -1178,7 +1178,7 @@ fn fork_incomplete_markers() -> Result<()> {
     uv_snapshot!(filters, cmd, @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolved 4 packages in [TIME]
+    Resolved 5 packages in [TIME]
     "
     );
 
@@ -1705,7 +1705,7 @@ fn fork_marker_inherit_combined_disallowed() -> Result<()> {
     uv_snapshot!(filters, cmd, @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolved 4 packages in [TIME]
+    Resolved 5 packages in [TIME]
     "
     );
 
@@ -1872,7 +1872,7 @@ fn fork_marker_inherit_combined() -> Result<()> {
     uv_snapshot!(filters, cmd, @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolved 4 packages in [TIME]
+    Resolved 5 packages in [TIME]
     "
     );
 
@@ -2178,7 +2178,7 @@ fn fork_marker_inherit_transitive() -> Result<()> {
     uv_snapshot!(filters, cmd, @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolved 4 packages in [TIME]
+    Resolved 5 packages in [TIME]
     "
     );
 
@@ -2468,7 +2468,7 @@ fn fork_marker_limited_inherit() -> Result<()> {
     uv_snapshot!(filters, cmd, @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolved 4 packages in [TIME]
+    Resolved 5 packages in [TIME]
     "
     );
 
@@ -2773,7 +2773,7 @@ fn fork_marker_track() -> Result<()> {
     uv_snapshot!(filters, cmd, @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolved 4 packages in [TIME]
+    Resolved 5 packages in [TIME]
     "
     );
 
@@ -4029,7 +4029,7 @@ fn preferences_dependent_forking() -> Result<()> {
     uv_snapshot!(filters, cmd, @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolved 4 packages in [TIME]
+    Resolved 5 packages in [TIME]
     "
     );
 
@@ -4201,7 +4201,7 @@ fn fork_remaining_universe_partitioning() -> Result<()> {
     uv_snapshot!(filters, cmd, @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolved 4 packages in [TIME]
+    Resolved 5 packages in [TIME]
     "
     );
 
@@ -5919,7 +5919,7 @@ fn specific_architecture() -> Result<()> {
     uv_snapshot!(filters, cmd, @"
     exit_code: 0 (success)
     ----- stderr -----
-    Resolved 4 packages in [TIME]
+    Resolved 5 packages in [TIME]
     "
     );
 
