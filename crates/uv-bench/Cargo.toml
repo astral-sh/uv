@@ -24,6 +24,11 @@ path = "benches/uv.rs"
 harness = false
 
 [[bench]]
+name = "incremental_lock"
+path = "benches/incremental_lock.rs"
+harness = false
+
+[[bench]]
 name = "workspace_discovery"
 path = "benches/workspace_discovery.rs"
 harness = false
