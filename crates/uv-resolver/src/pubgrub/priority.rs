@@ -222,6 +222,11 @@ impl PubGrubPriorities {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum PubGrubPriority {
+    /// Selected version of this package were often the culprit of rejecting another package, so
+    /// it's deprioritized behind `Unspecified` and `ConflictEarly` so other packages (and their
+    /// transitive `ConflictEarly` dependencies) can constrain it first.
+    ConflictLate(Reverse<usize>),
+
     /// The package has no specific priority.
     ///
     /// As such, its priority is based on the order in which the packages were added (FIFO), such
@@ -231,13 +236,8 @@ pub(crate) enum PubGrubPriority {
     /// in the dependency graph.
     Unspecified(Reverse<usize>),
 
-    /// Selected version of this package were often the culprit of rejecting another package, so
-    /// it's deprioritized behind `ConflictEarly`. It's still the higher than `Unspecified` to
-    /// conflict before selecting unrelated packages.
-    ConflictLate(Reverse<usize>),
-
     /// Selected version of this package were often rejected, so it's prioritized over
-    /// `ConflictLate`.
+    /// `ConflictLate` and `Unspecified`.
     ConflictEarly(Reverse<usize>),
 
     /// The version range is constrained to a single version (e.g., with the `==` operator).

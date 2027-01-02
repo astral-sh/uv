@@ -4495,4 +4495,256 @@ mod tests {
         // An empty list would otherwise widen to the full range.
         assert_eq!(widen_to_gap(&version, Some(&[])), Range::singleton(version));
     }
+
+    type MockPackageMap = FxHashMap<
+        PackageName,
+        Vec<(
+            Version,
+            Vec<uv_pep508::Requirement<uv_pypi_types::VerbatimParsedUrl>>,
+        )>,
+    >;
+
+    struct MockPackageProvider {
+        packages: MockPackageMap,
+        index_url: uv_distribution_types::IndexUrl,
+    }
+
+    impl ResolverProvider for MockPackageProvider {
+        fn get_package_versions(
+            &self,
+            package_name: &PackageName,
+            _index: Option<&uv_distribution_types::IndexMetadata>,
+        ) -> impl Future<Output = PackageVersionsResult> {
+            use std::str::FromStr;
+            let Some(versions) = self.packages.get(package_name) else {
+                return std::future::ready(Ok(VersionsResponse::NotFound));
+            };
+            let base = "https://pypi.org/simple/".into();
+            let hasher = HashStrategy::default();
+            let build_options = uv_configuration::BuildOptions::default();
+            let mut dists = crate::flat_index::FlatDistributions::default();
+            for (version, _) in versions {
+                let filename_str = format!("{package_name}-{version}-py3-none-any.whl");
+                let filename =
+                    uv_distribution_filename::WheelFilename::from_str(&filename_str).unwrap();
+                let pypi_file = uv_pypi_types::PypiFile {
+                    core_metadata: None,
+                    filename: filename_str.clone().into(),
+                    hashes: uv_pypi_types::Hashes::default(),
+                    requires_python: None,
+                    size: None,
+                    upload_time: None,
+                    url: format!("https://pypi.org/simple/{filename_str}").into(),
+                    yanked: None,
+                };
+                let file = uv_distribution_types::File::try_from_pypi(pypi_file, &base).unwrap();
+                dists.add_file(
+                    file,
+                    uv_distribution_filename::DistFilename::WheelFilename(filename),
+                    None,
+                    &hasher,
+                    &build_options,
+                    self.index_url.clone(),
+                    None,
+                );
+            }
+            std::future::ready(Ok(VersionsResponse::Found(vec![VersionMap::from(dists)])))
+        }
+
+        fn get_or_build_wheel_metadata(
+            &self,
+            dist: &Dist,
+        ) -> impl Future<Output = WheelMetadataResult> {
+            let name = dist.name().clone();
+            let version = dist.version().expect("wheel version").clone();
+            let requires_dist = self
+                .packages
+                .get(&name)
+                .and_then(|list| list.iter().find(|(v, _)| v == &version))
+                .map(|(_, deps)| deps.clone())
+                .unwrap_or_default();
+            let metadata = uv_pypi_types::ResolutionMetadata {
+                name,
+                version,
+                requires_dist: requires_dist.into_boxed_slice(),
+                requires_python: None,
+                provides_extra: Box::default(),
+                dynamic: false,
+            };
+            std::future::ready(Ok(MetadataResponse::Found(
+                uv_distribution::ArchiveMetadata::from_metadata23(metadata),
+            )))
+        }
+
+        fn get_wheel_variant_metadata(
+            &self,
+            _wheel: &uv_distribution_types::BuiltDist,
+        ) -> impl Future<
+            Output = Result<
+                Option<uv_distribution_types::VariantsJsonContent>,
+                uv_distribution::Error,
+            >,
+        > {
+            std::future::ready(Ok(None))
+        }
+
+        fn get_installed_metadata(
+            &self,
+            _dist: &InstalledDist,
+        ) -> impl Future<Output = WheelMetadataResult> {
+            std::future::ready(Ok(MetadataResponse::Unavailable(
+                MetadataUnavailable::Offline,
+            )))
+        }
+
+        fn fetch_variants_json(
+            &self,
+            _package_name: &PackageName,
+            _file: &uv_distribution_types::VerbatimFile,
+            _index: &uv_distribution_types::IndexUrl,
+        ) -> impl Future<Output = Result<VariantsJsonResponse, uv_client::Error>> {
+            std::future::ready(Ok(VariantsJsonResponse::Unavailable(
+                MetadataUnavailable::Offline,
+            )))
+        }
+
+        fn with_reporter(self, _reporter: Arc<dyn uv_distribution::Reporter>) -> Self {
+            self
+        }
+    }
+
+    async fn resolve_mock(
+        requirements: Vec<&str>,
+        constraints: Vec<&str>,
+        packages: MockPackageMap,
+    ) -> BTreeMap<PackageName, Version> {
+        use std::str::FromStr;
+        let _ = uv_preview::set(uv_preview::Preview::default());
+        let index_url =
+            uv_distribution_types::IndexUrl::from_str("https://pypi.org/simple/").unwrap();
+        let provider = MockPackageProvider {
+            packages,
+            index_url,
+        };
+        let reqs = requirements
+            .into_iter()
+            .map(|s| {
+                Requirement::from(
+                    s.parse::<uv_pep508::Requirement<uv_pypi_types::VerbatimParsedUrl>>()
+                        .unwrap(),
+                )
+            })
+            .collect();
+        let cons =
+            uv_configuration::Constraints::from_requirements(constraints.into_iter().map(|s| {
+                Requirement::from(
+                    s.parse::<uv_pep508::Requirement<uv_pypi_types::VerbatimParsedUrl>>()
+                        .unwrap(),
+                )
+            }));
+        let manifest = Manifest::simple(reqs).with_constraints(cons);
+        let options = Options::default();
+        let current_env =
+            uv_pep508::MarkerEnvironment::try_from(uv_pep508::MarkerEnvironmentBuilder {
+                implementation_name: "cpython",
+                implementation_version: "3.14.0",
+                os_name: "posix",
+                platform_machine: "arm64",
+                platform_python_implementation: "CPython",
+                platform_release: "27.3.0",
+                platform_system: "Darwin",
+                platform_version: "Darwin Kernel Version 27.3.0",
+                python_full_version: "3.14.0",
+                python_version: "3.14",
+                sys_platform: "darwin",
+            })
+            .unwrap();
+        let python = PythonRequirement::from_marker_environment(
+            &current_env,
+            uv_distribution_types::RequiresPython::greater_than_equal_version(&Version::new([
+                3, 14,
+            ])),
+        );
+        let env = ResolverEnvironment::specific(current_env.clone().into());
+        let index = InMemoryIndex::default();
+        let git = GitResolver::default();
+        let capabilities = IndexCapabilities::default();
+        let locations = IndexLocations::default();
+        let hasher = HashStrategy::default();
+        let resolver = Resolver::new_custom_io(
+            manifest,
+            options,
+            &hasher,
+            env,
+            &current_env,
+            None,
+            None,
+            &python,
+            Conflicts::empty(),
+            &index,
+            &git,
+            &capabilities,
+            &locations,
+            provider,
+            uv_types::EmptyInstalledPackages,
+        );
+        let output = resolver.resolve().await.expect("resolution succeeds");
+        output
+            .graph
+            .node_weights()
+            .filter_map(|node| match node {
+                uv_resolver_types::ResolutionGraphNode::Root => None,
+                uv_resolver_types::ResolutionGraphNode::Dist(dist) => {
+                    Some((dist.name().clone(), dist.dist.version()?.clone()))
+                }
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn culprit_backtracking_prefers_newer_compatible_versions() {
+        let req = |s: &str| {
+            s.parse::<uv_pep508::Requirement<uv_pypi_types::VerbatimParsedUrl>>()
+                .unwrap()
+        };
+        let ver = |s: &str| s.parse::<Version>().unwrap();
+
+        let mut packages = FxHashMap::default();
+        packages.insert(
+            "numpy".parse().unwrap(),
+            vec![(ver("2.5.5"), vec![]), (ver("2.6.0"), vec![])],
+        );
+        packages.insert(
+            "sparse".parse().unwrap(),
+            vec![(ver("1.0.0"), vec![req("numba")])],
+        );
+        packages.insert(
+            "numba".parse().unwrap(),
+            vec![
+                (ver("0.53.1"), vec![]),
+                (ver("0.63.0b1"), vec![]),
+                (ver("0.64.0"), vec![req("numpy<2.6")]),
+                (ver("0.65.0"), vec![req("numpy<2.6")]),
+                (ver("0.66.0"), vec![req("numpy<2.6")]),
+                (ver("0.67.0"), vec![req("numpy<2.6")]),
+                (ver("0.68.0"), vec![req("numpy<2.6")]),
+                (ver("0.68.1"), vec![req("numpy<2.6")]),
+            ],
+        );
+
+        let resolved = resolve_mock(vec!["numpy", "sparse"], vec![], packages.clone()).await;
+        assert_eq!(resolved[&"numpy".parse().unwrap()], ver("2.5.5"));
+        assert_eq!(resolved[&"numba".parse().unwrap()], ver("0.68.1"));
+
+        let resolved_constrained =
+            resolve_mock(vec!["numpy", "sparse"], vec!["numba>=0.61"], packages).await;
+        assert_eq!(
+            resolved_constrained[&"numpy".parse().unwrap()],
+            ver("2.5.5")
+        );
+        assert_eq!(
+            resolved_constrained[&"numba".parse().unwrap()],
+            ver("0.68.1")
+        );
+    }
 }

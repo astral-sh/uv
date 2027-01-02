@@ -4,4 +4,4 @@ expression: snapshot
 ---
 exit_code: 0 (success)
 ----- stderr -----
-Resolved 343 packages in [TIME]
+Resolved 338 packages in [TIME]
